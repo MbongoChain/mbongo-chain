@@ -15,7 +15,7 @@ use mbongo_core::{
     Transaction, TransactionPayload, TransactionType, COMPUTE_TASK_VERSION,
     MAX_EXECUTION_SPEC_BYTES, MAX_TRANSACTION_NONCE,
 };
-use mbongo_network::rpc::{BackendError, RpcBackend};
+use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend};
 use mbongo_network::BlockBroadcaster;
 use mbongo_storage::{BatchOp, ChainIdentity, Durability, Storage, StorageError};
 use mbongo_verification::{verify_receipt_signature, ReceiptError, ReceiptIndex, RECEIPT_VERSION};
@@ -277,10 +277,12 @@ pub(crate) enum Received {
 }
 
 /// The network a backend runs, from its genesis: the `chain_id` signatures
-/// are bound to, and the only authority that may produce blocks.
+/// are bound to, the hash of its block 0, and the only authority that may
+/// produce blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BoundChain {
     chain_id: ChainId,
+    genesis_hash: Hash,
     authority: Address,
 }
 
@@ -402,11 +404,14 @@ impl<S: Storage> NodeBackend<S> {
         self.chain.get().is_some_and(|chain| tx.verify_signature(&chain.chain_id))
     }
 
-    /// Records the network of `genesis` as this node's: its `chain_id` and
-    /// its authority. A backend runs one network for its whole life.
+    /// Records the network of `genesis` as this node's: its `chain_id`, the
+    /// hash of the block 0 it derives, and its authority. A backend runs one
+    /// network for its whole life.
     fn bind_chain(&self, genesis: &Genesis) -> Result<(), BackendError> {
+        let identity = chain_identity(genesis);
         let chain = BoundChain {
-            chain_id: genesis.chain_id,
+            chain_id: identity.chain_id,
+            genesis_hash: identity.genesis_hash,
             authority: genesis.authority(),
         };
         let bound = *self.chain.get_or_init(|| chain);
@@ -1938,6 +1943,41 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             serde_json::to_value(&block)
                 .map_err(|e| BackendError::Internal(format!("serialization error: {e}")))
         }
+    }
+
+    fn get_chain_info(
+        &self,
+    ) -> impl std::future::Future<Output = Result<ChainInfo, BackendError>> + Send {
+        std::future::ready(self.chain_info())
+    }
+}
+
+impl<S: Storage> NodeBackend<S> {
+    /// The network this node runs, for `get_chain_info` (RFC 0006 §7): the
+    /// chain identity stored with the genesis (storage schema 4), served
+    /// only if it is the whole identity of the chain this backend is bound
+    /// to. Anything missing or different is an error; there is no default.
+    fn chain_info(&self) -> Result<ChainInfo, BackendError> {
+        let unavailable =
+            |why: &str| BackendError::Internal(format!("chain identity unavailable: {why}"));
+        let bound = self.chain.get().ok_or_else(|| unavailable("no genesis is bound"))?;
+        let stored = self
+            .storage
+            .chain_identity()
+            .map_err(|e| BackendError::Internal(format!("storage error: {e}")))?
+            .ok_or_else(|| unavailable("the store records none"))?;
+        if stored.chain_id != bound.chain_id || stored.genesis_hash != bound.genesis_hash {
+            return Err(BackendError::Internal(
+                "chain identity inconsistent: the store records another chain than the one \
+                 this node runs"
+                    .to_string(),
+            ));
+        }
+        Ok(ChainInfo {
+            chain_id: stored.chain_id,
+            genesis_hash: stored.genesis_hash,
+            authorities: vec![bound.authority],
+        })
     }
 }
 
@@ -7902,3 +7942,8 @@ mod durability_tests;
 #[cfg(test)]
 #[path = "backend_producer_tests.rs"]
 mod producer_tests;
+
+/// S1-11: `get_chain_info` serves the stored identity of the bound chain.
+#[cfg(test)]
+#[path = "backend_chain_info_tests.rs"]
+mod chain_info_tests;

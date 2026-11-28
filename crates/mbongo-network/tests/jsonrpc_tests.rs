@@ -1,7 +1,7 @@
 use axum::body::to_bytes;
 use axum::http::StatusCode;
 use mbongo_core::Transaction;
-use mbongo_network::rpc::{BackendError, RpcBackend};
+use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend};
 use mbongo_network::server::router;
 use serde_json::{json, Value};
 use tower::ServiceExt; // for oneshot()
@@ -37,6 +37,10 @@ impl RpcBackend for MockBackend {
             },
             "body": { "transactions": [] }
         }))
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        Err(BackendError::Internal("no chain in this mock".to_string()))
     }
 }
 
@@ -340,6 +344,10 @@ impl RpcBackend for RecordingBackend {
     async fn get_block_by_height(&self, _height: u64) -> Result<Value, BackendError> {
         Ok(json!(null))
     }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        Err(BackendError::Internal("no chain in this mock".to_string()))
+    }
 }
 
 /// The canonical signed transaction used by these tests, as the node
@@ -562,6 +570,10 @@ impl RpcBackend for BlockBackend {
                 "block not found at height {height}"
             )))
         }
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        Err(BackendError::Internal("no chain in this mock".to_string()))
     }
 }
 
@@ -869,4 +881,307 @@ async fn receipt_task_id_on_the_wire_is_the_derived_task_identity() {
     assert_eq!(task.task_id(), receipt.task_id);
     assert_eq!(task.input_commitment, receipt.input_commitment);
     assert_eq!(task.executor, receipt.executor);
+}
+
+// ── rpc_v0.4 transition: get_chain_info (RFC 0006 §7, S1-11) ──────────
+//
+// One method is added, with no parameters, and nothing else changes. The
+// result is pinned by the neutral fixture `test-vectors/rpc/chain-info-rpc-v1.json`,
+// whose values come from `test-vectors/block/block-signature-v1.json`. The
+// node's own identity checks are in `mbongo-node` (backend_chain_info_tests).
+
+const CHAIN_INFO_FIXTURE: &str = include_str!("../../../test-vectors/rpc/chain-info-rpc-v1.json");
+
+fn chain_info_doc() -> Value {
+    let doc: Value = serde_json::from_str(CHAIN_INFO_FIXTURE).unwrap();
+    assert_eq!(
+        doc["fixture_version"],
+        json!(1),
+        "unsupported fixture version"
+    );
+    doc
+}
+
+/// `0x` and 64 hex characters, to 32 bytes.
+fn wire_32(v: &Value) -> [u8; 32] {
+    let s = v.as_str().expect("hex string");
+    let s = s.strip_prefix("0x").expect("0x prefix");
+    fixture_32(&json!(s))
+}
+
+/// The `ChainInfo` of the vector's chain `name`, from its genesis file: the
+/// identifier of the exact bytes, the authority the file names, and the
+/// genesis hash the block vector derived.
+fn chain_info_of(name: &str) -> ChainInfo {
+    let doc = chain_info_doc();
+    let chain = &doc["chains"][name];
+    let file = chain["genesis_file"].as_str().unwrap();
+    let genesis = mbongo_core::Genesis::from_file_bytes(file.as_bytes()).unwrap();
+    assert_eq!(genesis.chain_id, mbongo_core::chain_id(file.as_bytes()));
+    ChainInfo {
+        chain_id: genesis.chain_id,
+        genesis_hash: mbongo_core::Hash(wire_32(&chain["result"]["genesis_hash"])),
+        authorities: genesis.authorities.clone(),
+    }
+}
+
+/// A backend that answers `get_chain_info` with `info`, and the other
+/// methods as `MockBackend` does.
+#[derive(Clone)]
+struct ChainBackend {
+    info: Result<ChainInfo, String>,
+}
+
+impl RpcBackend for ChainBackend {
+    async fn get_block_height(&self) -> Result<u64, BackendError> {
+        MockBackend.get_block_height().await
+    }
+
+    async fn submit_transaction(&self, tx: Transaction) -> Result<String, BackendError> {
+        MockBackend.submit_transaction(tx).await
+    }
+
+    async fn produce_block(&self) -> Result<String, BackendError> {
+        MockBackend.produce_block().await
+    }
+
+    async fn get_latest_block_hash(&self) -> Result<String, BackendError> {
+        MockBackend.get_latest_block_hash().await
+    }
+
+    async fn get_block_by_height(&self, height: u64) -> Result<Value, BackendError> {
+        MockBackend.get_block_by_height(height).await
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        self.info.clone().map_err(BackendError::Internal)
+    }
+}
+
+fn serving(name: &str) -> ChainBackend {
+    ChainBackend {
+        info: Ok(chain_info_of(name)),
+    }
+}
+
+#[tokio::test]
+async fn get_chain_info_serves_the_pinned_result_for_each_genesis() {
+    let doc = chain_info_doc();
+    let chains = doc["chains"].as_object().unwrap();
+    assert_eq!(chains.len(), 2, "expected the dev and other chains");
+    for name in chains.keys() {
+        let (status, v) = post_rpc(
+            serving(name),
+            json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 60}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert!(v["error"].is_null(), "{name}: {}", v["error"]);
+        assert_eq!(v["id"], json!(60), "{name}");
+        assert_eq!(v["result"], doc["chains"][name]["result"], "{name}");
+        assert_eq!(
+            v["result"].as_object().unwrap().len(),
+            3,
+            "{name}: three keys"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_chain_info_serves_the_full_identifier_never_the_p2p_prefix() {
+    for name in ["dev", "other"] {
+        let info = chain_info_of(name);
+        let (_, v) = post_rpc(
+            serving(name),
+            json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 61}),
+        )
+        .await;
+        for field in ["chain_id", "genesis_hash"] {
+            let s = v["result"][field].as_str().unwrap();
+            assert_eq!(s.len(), 66, "{name}.{field}: 0x and 64 hex characters");
+            assert!(s.starts_with("0x"), "{name}.{field}");
+            assert!(
+                s[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{name}.{field}: lowercase hex"
+            );
+        }
+        assert_eq!(wire_32(&v["result"]["chain_id"]), info.chain_id.0, "{name}");
+        assert_eq!(
+            wire_32(&v["result"]["genesis_hash"]),
+            info.genesis_hash.0,
+            "{name}"
+        );
+        let authorities = v["result"]["authorities"].as_array().unwrap();
+        assert_eq!(
+            authorities.len(),
+            1,
+            "{name}: one authority in mbongo-genesis:v1"
+        );
+        assert_eq!(wire_32(&authorities[0]), info.authorities[0].0, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn get_chain_info_ignores_its_params_like_the_other_parameterless_methods() {
+    // No parameters (RFC 0006 §7). As for ping, get_block_height and
+    // get_latest_block_hash, the router never reads `params`: absent, null,
+    // empty and non-empty all give the same result. In particular a
+    // chain_id sent by the client changes nothing.
+    let doc = chain_info_doc();
+    let cases = [
+        None,
+        Some(json!(null)),
+        Some(json!([])),
+        Some(json!({})),
+        Some(json!([1])),
+        Some(json!({"chain_id": doc["chains"]["other"]["result"]["chain_id"]})),
+        Some(json!("dev")),
+    ];
+    assert_eq!(cases.len(), 7);
+    for params in cases {
+        let mut request = json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 62});
+        if let Some(params) = &params {
+            request["params"] = params.clone();
+        }
+        let (status, v) = post_rpc(serving("dev"), request).await;
+        assert_eq!(status, StatusCode::OK, "{params:?}");
+        assert_eq!(v["result"], doc["chains"]["dev"]["result"], "{params:?}");
+        assert_eq!(v["id"], json!(62), "{params:?}");
+    }
+}
+
+#[tokio::test]
+async fn get_chain_info_reports_an_unavailable_identity_as_an_internal_error() {
+    let backend = ChainBackend {
+        info: Err("chain identity unavailable: the store records none".to_string()),
+    };
+    let (status, v) = post_rpc(
+        backend,
+        json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 63}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["error"]["code"], json!(-32603));
+    assert!(v.get("result").is_none(), "no result next to an error: {v}");
+    assert_eq!(v["id"], json!(63));
+}
+
+#[tokio::test]
+async fn get_chain_info_takes_its_place_in_a_batch_with_the_other_methods() {
+    let doc = chain_info_doc();
+    let body = json!([
+        {"jsonrpc": "2.0", "method": "get_chain_info", "id": 1},
+        {"jsonrpc": "2.0", "method": "ping", "id": 2},
+        {"jsonrpc": "2.0", "method": "get_block_height", "id": 3},
+        {"jsonrpc": "2.0", "method": "nope", "id": 4},
+        {"jsonrpc": "2.0", "method": "get_compute_task", "params": {}, "id": 5},
+        {"jsonrpc": "2.0", "method": "get_latest_block_hash", "id": 6},
+        {"jsonrpc": "2.0", "method": "get_chain_info", "params": [], "id": 7},
+    ]);
+    let (status, v) = post_rpc(serving("dev"), body).await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = v.as_array().unwrap();
+    assert_eq!(responses.len(), 7);
+    for (i, r) in responses.iter().enumerate() {
+        assert_eq!(r["id"], json!(i + 1), "responses stay in request order");
+    }
+    assert_eq!(responses[0]["result"], doc["chains"]["dev"]["result"]);
+    assert_eq!(responses[1]["result"], json!("pong"));
+    assert_eq!(responses[2]["result"], json!(1234));
+    assert_eq!(responses[3]["error"]["code"], json!(-32601));
+    assert_eq!(responses[4]["error"]["code"], json!(-32601));
+    assert_eq!(responses[5]["result"], json!("0xmocktiphash"));
+    assert_eq!(responses[6]["result"], doc["chains"]["dev"]["result"]);
+}
+
+#[tokio::test]
+async fn adding_get_chain_info_changes_no_other_method() {
+    // The six methods answer as before on a backend that serves a chain.
+    let backend = serving("dev");
+    let calls = [
+        (
+            json!({"jsonrpc": "2.0", "method": "ping", "id": 1}),
+            json!("pong"),
+        ),
+        (
+            json!({"jsonrpc": "2.0", "method": "get_block_height", "id": 1}),
+            json!(1234),
+        ),
+        (
+            json!({"jsonrpc": "2.0", "method": "produce_block", "id": 1}),
+            json!("0xmockblockhash"),
+        ),
+        (
+            json!({"jsonrpc": "2.0", "method": "get_latest_block_hash", "id": 1}),
+            json!("0xmocktiphash"),
+        ),
+        (
+            json!({"jsonrpc": "2.0", "method": "submit_transaction", "params": signed_transaction_params(), "id": 1}),
+            json!("0xmockhash"),
+        ),
+    ];
+    assert_eq!(calls.len(), 5);
+    for (request, expected) in calls {
+        let (status, v) = post_rpc(backend.clone(), request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{request}");
+        assert_eq!(v["result"], expected, "{request}");
+    }
+    let (_, v) = post_rpc(
+        backend.clone(),
+        json!({"jsonrpc": "2.0", "method": "get_block_by_height", "params": {"height": 5}, "id": 1}),
+    )
+    .await;
+    assert_eq!(v["result"]["header"]["height"], json!(5));
+
+    // Names near the new one are not it, and the reserved names stay
+    // reserved.
+    let near = [
+        "getChainInfo",
+        "get_chaininfo",
+        "GET_CHAIN_INFO",
+        "get_chain_info ",
+        "chain_info",
+        "get_chain_id",
+    ];
+    for method in near.iter().chain(RESERVED_COMPUTE_METHODS.iter()) {
+        let (status, v) = post_rpc(
+            backend.clone(),
+            json!({"jsonrpc": "2.0", "method": method, "id": 8}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(v["error"]["code"], json!(-32601), "{method}");
+    }
+}
+
+#[test]
+fn the_chain_info_vector_agrees_with_the_block_signature_vector() {
+    let doc = chain_info_doc();
+    let blocks: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/block/block-signature-v1.json"
+    ))
+    .unwrap();
+    for name in ["dev", "other"] {
+        let source = &blocks["chains"][name];
+        let result = &doc["chains"][name]["result"];
+        assert_eq!(
+            doc["chains"][name]["genesis_file"], source["genesis_file"],
+            "{name}"
+        );
+        assert_eq!(
+            result["chain_id"],
+            json!(format!("0x{}", source["chain_id"].as_str().unwrap()))
+        );
+        assert_eq!(
+            result["genesis_hash"],
+            json!(format!(
+                "0x{}",
+                source["genesis_block_hash"].as_str().unwrap()
+            ))
+        );
+        assert_eq!(
+            result["authorities"],
+            json!([format!("0x{}", source["authority"].as_str().unwrap())])
+        );
+    }
 }

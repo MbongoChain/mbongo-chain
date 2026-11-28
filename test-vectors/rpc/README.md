@@ -142,3 +142,52 @@ The observation of `@mbongo/sdk` 0.1.0 recorded under `old_client` in versions
 **Consumers.** `crates/mbongo-network/tests/jsonrpc_tests.rs` and the SDK
 tests (`compute-task.test.mjs`, `bound-receipt.test.mjs`,
 `block-signature.test.mjs`) read version 3.
+
+## `chain-info-rpc-v1.json`: the network a node runs (RFC 0006 section 7, S1-11)
+
+Authority: RFC 0006 §7 (`get_chain_info`, and the rule that a client takes
+`chain_id` from its own configuration), §1 (exactly one authority in
+`mbongo-genesis:v1`) and `rpc_v0.3` §1 (`0x` and lowercase hex). The final
+`rpc_v0.4.md` document is a G4 deliverable. Until then, this file and the PR
+that added it pin the result. `rpc_v0.3.md` stays the historical v0.4
+contract.
+
+It pins:
+
+- **`chains`**: the exact result for the dev genesis and for a second genesis.
+  It has three keys: `chain_id` is the full 32 bytes, never the 16-character
+  P2P prefix; `genesis_hash` is the hash of block 0; `authorities` holds
+  exactly one entry.
+- **`prefix_twin`**: a `chain_id` equal to the dev one in its first 8 bytes,
+  and different after them. It shows that a comparison must cover all 32
+  bytes.
+- **`invalid_results`**: results a client must refuse: missing or extra keys,
+  hex that is not `0x` plus 64 lowercase characters, a truncated identity, a
+  byte array, and `authorities` that is not a list of exactly one.
+- **`unsupported`**: what a node answers when it does not serve the method,
+  as a v0.4 node does. A client must fail here, and never fall back to a
+  network of its own choosing.
+
+**What the comparison proves.** It detects an endpoint on another network,
+such as a misconfigured URL or a dev node. It does not authenticate the
+endpoint: a hostile endpoint can repeat the right values. The transaction
+signing domain (RFC 0006 §2) is what keeps a signature on its network. It
+uses the caller's own `chain_id`, which is never read from this answer.
+
+**Derivation.** No value was computed for this file. `chain_id`,
+`genesis_block_hash` and `authority` are copied from
+`../block/block-signature-v1.json` (`chains.dev`, `chains.other`), which
+derived them independently of the node. This file adds only the JSON form,
+and the invalid cases that are each one defect away from the dev result.
+
+**Consumers.**
+
+- `crates/mbongo-network/tests/jsonrpc_tests.rs`: the router's result and
+  the method's place among the others.
+- `crates/mbongo-node/src/backend_chain_info_tests.rs`: a real backend on
+  each genesis, and every refusal path.
+- `sdk/typescript/test/chain-info.test.mjs`: decoding, `verifyChain`, and
+  every refusal.
+
+Each consumer also checks that the values agree with
+`../block/block-signature-v1.json`.
