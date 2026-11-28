@@ -124,6 +124,13 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     producer_key_file: Option<std::path::PathBuf>,
 
+    /// Start producing without waiting for a peer to answer (RFC 0006 §3).
+    /// The value must equal the local height, or the node refuses to start.
+    /// Only with --producer, never with --dev. It belongs on a command line,
+    /// never in a configuration
+    #[arg(long, value_name = "HEIGHT")]
+    producer_start_alone: Option<u64>,
+
     /// Block production interval in seconds (only used with --producer)
     #[arg(long, default_value = "5")]
     block_time: u64,
@@ -244,6 +251,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &selected.genesis,
     )?;
+    // Refused before anything is opened; its height is checked once the
+    // directory is (RFC 0006 §3).
+    if args.producer_start_alone.is_some() {
+        if args.genesis.dev {
+            return Err(
+                "--producer-start-alone cannot be used with --dev, which does not wait \
+                        for peers"
+                    .into(),
+            );
+        }
+        if !args.producer {
+            return Err("--producer-start-alone is only used with --producer".into());
+        }
+    }
 
     println!("Starting Mbongo Chain node...");
     // Operator version visibility (not a protocol field, not negotiated):
@@ -271,9 +292,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, opened) = genesis_dir::open(std::path::Path::new(&args.data_dir), &selected)
         .map_err(|e| format!("data directory {}: {e}", args.data_dir))?;
 
+    // The local height before the genesis is written: 0 for a new or resumed
+    // directory. `--producer-start-alone` must name it, so a value left in a
+    // configuration stops matching once the chain advances (RFC 0006 §3).
+    if let Some(alone) = args.producer_start_alone {
+        let local = match opened {
+            genesis_dir::Opened::Reopened => {
+                mbongo_storage::Storage::get_latest_height(&storage)
+                    .map_err(|e| format!("data directory {}: {e}", args.data_dir))?
+            }
+            genesis_dir::Opened::Created | genesis_dir::Opened::Resumed => 0,
+        };
+        if alone != local {
+            return Err(format!(
+                "--producer-start-alone {alone} does not match the local height {local}: \
+                 refusing to start"
+            )
+            .into());
+        }
+    }
+
     let mut backend = NodeBackend::with_mempool_config(storage, args.producer, mempool_config);
     if let Some(seed) = &producer_seed {
         backend.set_producer_key(seed);
+    }
+    // An authority outside --dev waits to catch up, and stops on a signed
+    // block above its tip (RFC 0006 §3). --dev does neither.
+    if args.producer && !args.genesis.dev {
+        let alone_since = args.producer_start_alone.map(|_| tokio::time::Instant::now());
+        backend.set_producer_gate(backend::producer_gate::ProducerGate::waiting(alone_since));
     }
 
     // Writes the genesis block and allocations in one batch, or checks the
@@ -370,15 +417,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let producer_backend = backend.clone();
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(block_time));
+            // A refusal that repeats every tick (waiting to catch up, stopped)
+            // is logged when it changes, not at each tick.
+            let mut last_refusal: Option<String> = None;
             loop {
                 interval.tick().await;
                 match producer_backend.produce_block().await {
                     Ok(hash) => {
+                        last_refusal = None;
                         let height = producer_backend.get_block_height().await.unwrap_or(0);
                         log::info!("Produced block at height {height} ({hash})");
                     }
                     Err(e) => {
-                        log::warn!("Block production failed: {e}");
+                        let e = e.to_string();
+                        if last_refusal.as_deref() != Some(e.as_str()) {
+                            log::warn!("Block production failed: {e}");
+                        }
+                        last_refusal = Some(e);
                     }
                 }
             }
@@ -485,41 +540,38 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
                 let peer_id = inbound.peer;
                 let block = inbound.block;
                 let incoming_height = block.header.height;
-                let local_height = match backend.latest_height() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        log::warn!("Failed to read local height: {e}");
-                        continue;
-                    }
-                };
-
-                if incoming_height == local_height.saturating_add(1) {
-                    // Next expected block — apply directly.
-                    if let Some(applied) = backend.handle_incoming_block(block) {
-                        backend.after_block_committed(&applied).await;
+                // The tip is read, and the block applied if it is the next
+                // one, with the backend's writer held (plan D-6).
+                match backend.receive_block(&block).await {
+                    backend::Received::Applied(hash) => {
+                        log::info!("Applied incoming block: height={incoming_height}, hash={hash}");
                         tracker.peer_progressed(peer_id);
-                    } else {
+                    }
+                    backend::Received::Refused(e) => {
+                        log::warn!("Rejected incoming block at height {incoming_height}: {e}");
                         tracker.peer_failed(peer_id, tokio::time::Instant::now());
                     }
-                } else if incoming_height > local_height {
-                    // Gap: the peer may be ahead, so ask it. The announced
-                    // height itself proves nothing.
-                    // Logged at INFO only when it changes what is wanted of the
-                    // peer; further gaps while a request is already wanted add
-                    // nothing (S3 A2.5). Sync failures keep their own WARN lines.
-                    if tracker.ask_height(peer_id) {
-                        log::info!(
-                            "Gap detected: local={local_height}, incoming={incoming_height}; \
-                             asking {peer_id}"
-                        );
-                    } else {
-                        log::debug!(
-                            "Gap detected: local={local_height}, incoming={incoming_height}; \
-                             {peer_id} already being asked"
-                        );
+                    backend::Received::Ahead => {
+                        // Gap: the peer may be ahead, so ask it. The announced
+                        // height itself proves nothing.
+                        // Logged at INFO only when it changes what is wanted of
+                        // the peer; further gaps while a request is already
+                        // wanted add nothing (S3 A2.5). Sync failures keep their
+                        // own WARN lines.
+                        if tracker.ask_height(peer_id) {
+                            log::info!(
+                                "Gap detected: incoming={incoming_height}; asking {peer_id}"
+                            );
+                        } else {
+                            log::debug!(
+                                "Gap detected: incoming={incoming_height}; \
+                                 {peer_id} already being asked"
+                            );
+                        }
                     }
+                    // At or below the tip: already held, ignore.
+                    backend::Received::Held => {}
                 }
-                // else: incoming_height <= local_height → already have it, ignore.
             }
             // ── Sync events from P2P layer ──────────────
             Some(event) = sync_event_rx.recv() => {
@@ -539,6 +591,9 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
                     SyncEvent::ResponseReceived { peer_id, response } => match response {
                         SyncResponse::Height(remote_h) => {
                             log::info!("Peer {peer_id} height={remote_h}");
+                            // Catch-up timing only: a reported height never
+                            // stops production (RFC 0006 §3).
+                            backend.peer_answered(remote_h);
                             tracker.height_answered(peer_id, remote_h);
                         }
                         SyncResponse::Blocks(blocks) => {
@@ -580,21 +635,20 @@ async fn apply_synced_blocks<S: mbongo_storage::Storage + Send + Sync + 'static>
     let mut applied = 0usize;
     for (_hash, block) in blocks {
         let h = block.header.height;
-        match backend.latest_height() {
-            Ok(local) if h <= local => continue,
-            Ok(_) => {}
-            Err(e) => {
-                log::warn!("Failed to read local height: {e}");
-                return BatchOutcome::Refused;
-            }
-        }
-        match backend.apply_block(&block) {
-            Ok(bh) => {
+        // Each block is decided with the backend's writer held: a block
+        // produced or pushed meanwhile moves the tip, and this one is then
+        // held already, or no longer the next (plan D-6).
+        match backend.receive_block(&block).await {
+            backend::Received::Applied(bh) => {
                 log::info!("Applied synced block: height={h}, hash={bh}");
-                backend.after_block_committed(&block).await;
                 applied += 1;
             }
-            Err(e) => {
+            backend::Received::Held => {}
+            backend::Received::Ahead => {
+                log::warn!("Synced block at height {h} is not the next one");
+                return BatchOutcome::Refused;
+            }
+            backend::Received::Refused(e) => {
                 log::warn!("Failed to apply synced block at height {h}: {e}");
                 // Stop this batch — blocks are sequential.
                 return BatchOutcome::Refused;
@@ -1310,6 +1364,86 @@ mod tests {
         assert_silent(&mut h.commands, std::time::Duration::from_millis(900)).await;
         assert!(is_blocks_to(&next_command(&mut h.commands).await, peer));
         h.task.abort();
+    }
+
+    /// An authority outside --dev, waiting, with a genesis.
+    fn waiting_authority() -> NodeBackend<InMemoryStorage> {
+        let mut node = NodeBackend::new(InMemoryStorage::new(), true);
+        node.set_producer_key(&mbongo_core::genesis::dev_authority_seed());
+        node.set_producer_gate(backend::producer_gate::ProducerGate::waiting(None));
+        node.ensure_genesis(&mbongo_core::Genesis::dev()).unwrap();
+        node
+    }
+
+    async fn wait_for_refusal(node: &NodeBackend<InMemoryStorage>, wanted: &str) {
+        for _ in 0..500 {
+            if node.production_refusal().is_some_and(|r| r.contains(wanted)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "never refused with {wanted:?}: {:?}",
+            node.production_refusal()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_orchestrator_starts_the_catch_up_on_the_first_height_answer() {
+        let node = waiting_authority();
+        assert!(node.production_refusal().unwrap().contains("no peer has answered"));
+        let (_block_tx, block_rx) = tokio::sync::mpsc::channel(1);
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_sync_orchestrator(
+            node.clone(),
+            block_rx,
+            event_rx,
+            cmd_tx,
+        ));
+        let peer_id = libp2p::PeerId::random();
+        event_tx.send(SyncEvent::PeerConnected { peer_id }).unwrap();
+        event_tx
+            .send(SyncEvent::ResponseReceived {
+                peer_id,
+                response: SyncResponse::Height(0),
+            })
+            .unwrap();
+        wait_for_refusal(&node, "waiting to catch up").await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_orchestrator_stops_an_authority_on_a_pushed_signed_block_above_its_tip() {
+        // A peer holding the authority key, two blocks ahead.
+        let mut ahead = NodeBackend::new(InMemoryStorage::new(), true);
+        ahead.set_producer_key(&mbongo_core::genesis::dev_authority_seed());
+        ahead.ensure_genesis(&mbongo_core::Genesis::dev()).unwrap();
+        ahead.produce_block().await.unwrap();
+        ahead.produce_block().await.unwrap();
+        let block = mbongo_storage::Storage::get_block_by_height(&*ahead.storage, 2)
+            .unwrap()
+            .unwrap();
+
+        let node = waiting_authority();
+        let (block_tx, block_rx) = tokio::sync::mpsc::channel(1);
+        let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_sync_orchestrator(
+            node.clone(),
+            block_rx,
+            event_rx,
+            cmd_tx,
+        ));
+        block_tx
+            .try_send(InboundBlock::without_permit(
+                libp2p::PeerId::random(),
+                block,
+            ))
+            .unwrap();
+        wait_for_refusal(&node, "height 2").await;
+        assert_eq!(node.latest_height().unwrap(), 0);
+        task.abort();
     }
 
     /// A block with a parent this node does not have: refused by `apply_block`.

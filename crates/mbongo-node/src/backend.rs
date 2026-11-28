@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use log::{info, warn};
+use log::info;
 use mbongo_api::rest::{
     Account as RestAccount, ApiBackend, ApiError, BlockDetail, BlockSummary,
     Transaction as RestTransaction, Validator,
@@ -23,6 +23,10 @@ use parity_scale_codec::{Decode, Encode};
 use tokio::sync::RwLock;
 
 use crate::mempool::{Eviction, EvictionReason, Mempool, MempoolConfig, MempoolError};
+
+#[path = "producer_gate.rs"]
+pub(crate) mod producer_gate;
+use producer_gate::ProducerGate;
 
 /// Maximum transactions per block.
 const MAX_TX_PER_BLOCK: usize = 1000;
@@ -242,6 +246,34 @@ pub struct NodeBackend<S: Storage> {
     /// authority and `chain_id` (§5 rules t and u). Before it is set, nothing
     /// verifies.
     chain: Arc<std::sync::OnceLock<BoundChain>>,
+    /// The single writer (RFC 0006 §3, plan D-6). Production, from the timer
+    /// and from RPC, blocks applied from peers, the genesis and transaction
+    /// admission each hold it for their whole decision: reading the tip,
+    /// validating, building, committing, and updating the mempool and
+    /// announcing. Shared by every clone. Taken before the mempool lock,
+    /// never after it.
+    writer: Arc<tokio::sync::Mutex<()>>,
+    /// When this node may produce (RFC 0006 §3). Open unless set.
+    gate: Arc<ProducerGate>,
+}
+
+/// Held for as long as one commit decision runs; functions that commit take
+/// it as proof that the caller holds the writer.
+pub(crate) struct Writer<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+/// What became of a block received from a peer.
+#[derive(Debug)]
+pub(crate) enum Received {
+    /// Applied and committed, with this hash.
+    Applied(Hash),
+    /// At or below the tip: already held, or on another branch. Ignored.
+    Held,
+    /// Above the next height: the blocks between are missing.
+    Ahead,
+    /// The next height, refused.
+    Refused(ApplyBlockError),
 }
 
 /// The network a backend runs, from its genesis: the `chain_id` signatures
@@ -261,6 +293,8 @@ impl<S: Storage> Clone for NodeBackend<S> {
             is_producer: self.is_producer,
             producer_key: self.producer_key.clone(),
             chain: Arc::clone(&self.chain),
+            writer: Arc::clone(&self.writer),
+            gate: Arc::clone(&self.gate),
         }
     }
 }
@@ -284,6 +318,67 @@ impl<S: Storage> NodeBackend<S> {
             is_producer,
             producer_key: None,
             chain: Arc::new(std::sync::OnceLock::new()),
+            writer: Arc::default(),
+            gate: Arc::new(ProducerGate::open()),
+        }
+    }
+
+    /// Sets when this node may produce. An authority outside `--dev` starts
+    /// waiting (RFC 0006 §3); every other node keeps the open gate.
+    pub fn set_producer_gate(&mut self, gate: ProducerGate) {
+        self.gate = Arc::new(gate);
+    }
+
+    /// Waits for the single writer.
+    async fn lock_writer(&self) -> Writer<'_> {
+        Writer {
+            _guard: self.writer.lock().await,
+        }
+    }
+
+    /// The single writer, for the synchronous entry points: refused rather
+    /// than waited for when another commit holds it.
+    fn try_lock_writer(&self) -> Result<Writer<'_>, ApplyBlockError> {
+        self.writer
+            .try_lock()
+            .map(|guard| Writer { _guard: guard })
+            .map_err(|_| ApplyBlockError::WriterBusy)
+    }
+
+    /// How a block from a peer is committed. An authority node commits every
+    /// block synced (RFC 0006 §3): one it applies while catching up becomes
+    /// its tip, and losing it in a crash would let it sign another block at
+    /// that height. Other nodes stay buffered.
+    fn peer_durability(&self) -> Durability {
+        if self.is_producer {
+            Durability::Synced
+        } else {
+            Durability::Buffered
+        }
+    }
+
+    /// Whether `block` passes rules (t) and (u): produced by the authority,
+    /// with a strictly valid signature for this chain. It says nothing of the
+    /// rest of the block.
+    fn signed_by_authority(&self, block: &Block) -> bool {
+        self.chain.get().is_some_and(|chain| {
+            block.header.producer == chain.authority
+                && block.verify_producer_signature(&chain.chain_id)
+        })
+    }
+
+    /// Why this node may not produce now, if it may not. Tests only: it
+    /// reads the gate without producing.
+    #[cfg(test)]
+    pub(crate) fn production_refusal(&self) -> Option<String> {
+        self.gate.check(tokio::time::Instant::now()).err()
+    }
+
+    /// A peer answered with its height: catch-up timing only. A reported
+    /// height never stops production (RFC 0006 §3).
+    pub fn peer_answered(&self, remote_height: u64) {
+        if let Ok(tip) = self.storage.get_latest_height() {
+            self.gate.peer_answered(tokio::time::Instant::now(), remote_height, tip);
         }
     }
 
@@ -361,6 +456,7 @@ impl<S: Storage> NodeBackend<S> {
     pub fn ensure_genesis(&self, genesis: &Genesis) -> Result<(), BackendError> {
         let storage_err =
             |e: mbongo_storage::StorageError| BackendError::Internal(format!("storage error: {e}"));
+        let _writer = self.try_lock_writer().map_err(|e| BackendError::Internal(e.to_string()))?;
         let block = genesis_block(genesis);
         let block_hash = compute_block_hash(&block);
         let identity = chain_identity(genesis);
@@ -420,29 +516,80 @@ impl<S: Storage> NodeBackend<S> {
     ///    and from what the block changes (RFC 0006 §4, §5).
     ///
     /// On success the block, its transactions, and all account updates are
-    /// committed atomically, [`Durability::Buffered`]. On any failure,
-    /// including a `state_root` mismatch, nothing is written.
+    /// committed atomically: synced on an authority node, buffered on any
+    /// other (RFC 0006 §3). On any failure, including a `state_root`
+    /// mismatch, nothing is written.
     ///
-    /// The path for blocks received from peers. A block this node produced
-    /// goes through [`Self::apply_block_with`], synced.
+    /// The synchronous entry point, for the replay harness and tests. It
+    /// takes the single writer and is refused with
+    /// [`ApplyBlockError::WriterBusy`] while another commit holds it. A node
+    /// receives blocks through [`Self::receive_block`], and produces through
+    /// `produce_block`.
     ///
     /// # Errors
     ///
     /// Returns [`ApplyBlockError`] if validation or storage fails.
+    // The node binary receives through `receive_block`; the replay harness,
+    // which includes this file, and the tests call this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_block(&self, block: &Block) -> Result<Hash, ApplyBlockError> {
-        self.apply_block_with(block, Durability::Buffered)
+        let writer = self.try_lock_writer()?;
+        self.apply_locked(&writer, block, self.peer_durability())
     }
 
-    /// [`Self::apply_block`], committed with `durability`. `produce_block`
-    /// uses [`Durability::Synced`]: the block is on stable storage when this
-    /// returns `Ok`, before anything announces it (RFC 0006 §3).
+    /// Receives a block from a peer, pushed or synced: with the writer held,
+    /// reads the tip, applies the block if it is the next one, and brings the
+    /// mempool up to date, so no other commit can fall between.
+    ///
+    /// A block above the tip that passes rules (t) and (u) stops an
+    /// authority's production until the tip reaches it; if it is the next
+    /// block and cannot be applied, the authority stays stopped with an alert
+    /// (RFC 0006 §3). A block failing (t) or (u) stops nothing.
+    pub(crate) async fn receive_block(&self, block: &Block) -> Received {
+        let writer = self.lock_writer().await;
+        let tip = match self.storage.get_latest_height() {
+            Ok(h) => h,
+            Err(e) => return Received::Refused(ApplyBlockError::Storage(e.to_string())),
+        };
+        let height = block.header.height;
+        if height <= tip {
+            return Received::Held;
+        }
+        let signed = self.signed_by_authority(block);
+        if signed {
+            self.gate.signed_block_above_tip(tokio::time::Instant::now(), height);
+        }
+        if height != tip + 1 {
+            return Received::Ahead;
+        }
+        match self.apply_locked(&writer, block, self.peer_durability()) {
+            Ok(hash) => {
+                self.gate.block_applied(tokio::time::Instant::now(), height);
+                self.after_commit_locked(&writer, block).await;
+                Received::Applied(hash)
+            }
+            Err(e) => {
+                if signed {
+                    self.gate.cannot_apply(tokio::time::Instant::now(), height, &e.to_string());
+                }
+                Received::Refused(e)
+            }
+        }
+    }
+
+    /// Validates and commits `block` with `durability`. The caller holds the
+    /// writer from before it read anything this decision depends on.
+    /// `produce_block` uses [`Durability::Synced`]: the block is on stable
+    /// storage when this returns `Ok`, before anything announces it (RFC 0006
+    /// §3).
     ///
     /// # Errors
     ///
     /// Returns [`ApplyBlockError`] if validation or storage fails; on a
     /// storage failure nothing of the block is written.
-    pub fn apply_block_with(
+    fn apply_locked(
         &self,
+        _writer: &Writer<'_>,
         block: &Block,
         durability: Durability,
     ) -> Result<Hash, ApplyBlockError> {
@@ -554,11 +701,13 @@ impl<S: Storage> NodeBackend<S> {
     ///
     /// Does NOT return errors to the network layer. Returns the block when it
     /// was applied, so that the caller can run [`Self::after_block_committed`].
+    /// Tests only: a node receives blocks through [`Self::receive_block`].
+    #[cfg(test)]
     pub fn handle_incoming_block(&self, block: Block) -> Option<Block> {
         let local_height = match self.storage.get_latest_height() {
             Ok(h) => h,
             Err(e) => {
-                warn!("Failed to read local height: {e}");
+                log::warn!("Failed to read local height: {e}");
                 return None;
             }
         };
@@ -580,7 +729,7 @@ impl<S: Storage> NodeBackend<S> {
                 Some(block)
             }
             Err(e) => {
-                warn!(
+                log::warn!(
                     "Rejected incoming block at height {}: {e}",
                     block.header.height
                 );
@@ -589,11 +738,20 @@ impl<S: Storage> NodeBackend<S> {
         }
     }
 
+    /// [`Self::after_commit_locked`] for tests, which commit through the
+    /// synchronous entry points.
+    #[cfg(test)]
+    pub async fn after_block_committed(&self, block: &Block) {
+        let writer = self.lock_writer().await;
+        self.after_commit_locked(&writer, block).await;
+    }
+
     /// Brings the mempool up to date with a block that has just been committed.
     ///
-    /// Every commit path runs this: produced, pushed and synced. It changes
-    /// nothing on chain.
-    pub async fn after_block_committed(&self, block: &Block) {
+    /// Every commit path runs this, produced, pushed and synced, with the
+    /// writer still held from the commit, so the next commit starts from an
+    /// up-to-date pool. It changes nothing on chain.
+    async fn after_commit_locked(&self, _writer: &Writer<'_>, block: &Block) {
         let block_txs: Vec<(Hash, Transaction)> = block
             .body
             .transactions
@@ -616,7 +774,7 @@ impl<S: Storage> NodeBackend<S> {
 
     /// Evicts transactions that failed when this node executed them for a
     /// block it produced, and everything that depends on them (plan D-5).
-    async fn evict_failed(&self, failed: &[Hash]) {
+    async fn evict_failed(&self, _writer: &Writer<'_>, failed: &[Hash]) {
         if failed.is_empty() {
             return;
         }
@@ -1076,6 +1234,10 @@ impl<'a, S: Storage> BlockView<'a, S> {
 /// Errors from [`NodeBackend::apply_block`].
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyBlockError {
+    /// Another commit holds the single writer (plan D-6). Nothing was read
+    /// or written; only the synchronous entry points report this.
+    #[error("another block is being committed")]
+    WriterBusy,
     /// Parent hash does not match the current chain tip.
     #[error("bad parent: expected {expected}, got {got}")]
     BadParent {
@@ -1357,6 +1519,12 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // guard would let two concurrent same-node submissions each
             // conclude they own the same nonce slot. Everything from here
             // to insertion is one critical section.
+            //
+            // Admission writes the pool, so it takes the single writer first
+            // (plan D-6): no block commits between its read of the sender's
+            // committed account and its insertion. Writer, then mempool, as
+            // every path takes them.
+            let _writer = self.lock_writer().await;
             let mut pool = mempool.write().await;
 
             // Idempotent re-submission of an already pending transaction.
@@ -1593,6 +1761,20 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                 )));
             }
 
+            // The single writer (RFC 0006 §3, plan D-6), held from before the
+            // tip is read until the block is committed, the mempool updated
+            // and the block announced: the timer, RPC and blocks from peers
+            // cannot interleave, so there is one block per height. Nothing
+            // below waits on the network while it is held.
+            let writer = backend.lock_writer().await;
+
+            // Waiting to catch up, or stopped by a signed block above the tip:
+            // nothing is produced, through RPC and the timer alike.
+            backend
+                .gate
+                .check(tokio::time::Instant::now())
+                .map_err(BackendError::Internal)?;
+
             // Ensure genesis exists.
             if storage
                 .get_block_by_height(0)
@@ -1696,22 +1878,25 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // the mempool is untouched: every selected transaction is still
             // pending.
             let block_hash = backend
-                .apply_block_with(&block, Durability::Synced)
+                .apply_locked(&writer, &block, Durability::Synced)
                 .map_err(|e| BackendError::Internal(e.to_string()))?;
 
             // Applied and committed — only now do the included transactions
             // leave the mempool.
-            backend.after_block_committed(&block).await;
+            backend.after_commit_locked(&writer, &block).await;
 
             // A candidate that failed would be selected for every later
             // block and fail each time. It leaves the pool, with what
             // depends on it (plan D-5).
-            backend.evict_failed(&failed).await;
+            backend.evict_failed(&writer, &failed).await;
 
-            // Broadcast the newly produced block to connected peers.
+            // Broadcast the newly produced block to connected peers. Still
+            // under the writer, so announcements leave in height order. The
+            // broadcaster only queues, and never waits.
             if let Some(ref broadcaster) = backend.broadcaster {
                 broadcaster.broadcast(block);
             }
+            drop(writer);
 
             Ok(block_hash.to_string())
         }
@@ -7712,3 +7897,8 @@ mod block_tests;
 #[cfg(test)]
 #[path = "backend_durability_tests.rs"]
 mod durability_tests;
+
+/// S1-10: one writer, synced commits on an authority, catch-up and stopping.
+#[cfg(test)]
+#[path = "backend_producer_tests.rs"]
+mod producer_tests;

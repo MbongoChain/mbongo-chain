@@ -17,25 +17,55 @@ use mbongo_storage::{ChainIdentity, Durability, InMemoryStorage, StorageError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(super) type Log = Arc<Mutex<Vec<String>>>;
+
+/// `(height, block hash)` pairs, in the order they happened.
+pub(super) type Heights = Arc<Mutex<Vec<(u64, Hash)>>>;
 
 /// An in-memory store that logs every batch with its durability and the
 /// heights it indexes, and fails synced batches while `fail_synced` is set.
-struct Recording {
-    inner: InMemoryStorage,
+/// It also records every committed `(height, hash)`, and can hold the next
+/// block commit inside its write until released (S1-10 race tests).
+pub(super) struct Recording {
+    inner: Arc<InMemoryStorage>,
     log: Log,
     fail_synced: Arc<AtomicBool>,
+    /// Every height index committed, with its hash, in commit order.
+    pub(super) commits: Heights,
+    /// When set, the next write that commits a block says so on `entered`,
+    /// then waits on `release` before writing anything.
+    pub(super) pause: Arc<Mutex<Option<Pause>>>,
+}
+
+/// See [`Recording::pause`].
+pub(super) struct Pause {
+    pub(super) entered: std::sync::mpsc::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
 }
 
 impl Recording {
-    fn new(log: &Log) -> (Self, Arc<AtomicBool>) {
+    pub(super) fn new(log: &Log) -> (Self, Arc<AtomicBool>) {
         let fail = Arc::new(AtomicBool::new(false));
         let store = Self {
-            inner: InMemoryStorage::new(),
+            inner: Arc::new(InMemoryStorage::new()),
             log: Arc::clone(log),
             fail_synced: Arc::clone(&fail),
+            commits: Arc::default(),
+            pause: Arc::default(),
         };
         (store, fail)
+    }
+
+    /// The same data, log and switches: what a node restarted on this
+    /// directory would open.
+    pub(super) fn sharing(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            log: Arc::clone(&self.log),
+            fail_synced: Arc::clone(&self.fail_synced),
+            commits: Arc::clone(&self.commits),
+            pause: Arc::clone(&self.pause),
+        }
     }
 }
 
@@ -102,36 +132,60 @@ impl Storage for Recording {
         ops: Vec<BatchOp>,
         durability: Durability,
     ) -> Result<(), StorageError> {
-        let heights: Vec<u64> = ops
+        let indexed: Vec<(u64, Hash)> = ops
             .iter()
             .filter_map(|op| match op {
-                BatchOp::PutBlockHeightIndex(h, _) => Some(*h),
+                BatchOp::PutBlockHeightIndex(h, hash) => Some((*h, *hash)),
                 _ => None,
             })
             .collect();
+        let heights: Vec<u64> = indexed.iter().map(|(h, _)| *h).collect();
+        if !indexed.is_empty() {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause.release.recv().unwrap();
+            }
+        }
         if durability == Durability::Synced && self.fail_synced.load(Ordering::SeqCst) {
             self.log.lock().unwrap().push(format!("failed {durability:?} {heights:?}"));
             return Err(StorageError::Database);
         }
         self.inner.write_batch_with(ops, durability)?;
         self.log.lock().unwrap().push(format!("write {durability:?} {heights:?}"));
+        self.commits.lock().unwrap().extend(indexed);
         Ok(())
     }
 }
 
-/// Logs every broadcast, in the same log as the writes.
-struct Announcer(Log);
+/// Logs every broadcast, in the same log as the writes, and records the
+/// height and hash of each.
+pub(super) struct Announcer {
+    log: Log,
+    pub(super) sent: Heights,
+}
+
+impl Announcer {
+    pub(super) fn new(log: &Log) -> Self {
+        Self {
+            log: Arc::clone(log),
+            sent: Arc::default(),
+        }
+    }
+}
 
 impl mbongo_network::BlockBroadcaster for Announcer {
     fn broadcast(&self, block: Block) {
-        self.0.lock().unwrap().push(format!("broadcast {}", block.header.height));
+        let height = block.header.height;
+        self.sent.lock().unwrap().push((height, compute_block_hash(&block)));
+        self.log.lock().unwrap().push(format!("broadcast {height}"));
     }
 }
 
 fn producer(log: &Log) -> (NodeBackend<Recording>, Arc<AtomicBool>) {
     let (store, fail) = Recording::new(log);
     let mut backend = dev_producer(store);
-    backend.set_broadcaster(Arc::new(Announcer(Arc::clone(log))));
+    backend.set_broadcaster(Arc::new(Announcer::new(log)));
     (backend, fail)
 }
 
