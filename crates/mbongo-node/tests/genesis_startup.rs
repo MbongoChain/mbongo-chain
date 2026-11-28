@@ -580,3 +580,73 @@ fn a_producer_key_is_checked_against_the_genesis_before_anything_starts() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn producer_start_alone_is_refused_unless_an_authority_names_its_local_height() {
+    // RFC 0006 §3 (S1-10): --producer-start-alone is refused with --dev,
+    // without --producer, and with a value other than the local height. The
+    // first two are refused before the data directory is created; all of
+    // them before the network.
+    let dir = scratch("start-alone");
+    let data = dir.join("data");
+    let net = dir.join("private.json");
+    std::fs::write(&net, PRIVATE_GENESIS).unwrap();
+    let net = net.to_str().unwrap().to_string();
+    let key = dir.join("authority.key");
+    std::fs::write(
+        &key,
+        hex::encode(mbongo_core::genesis::dev_authority_seed()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let key = key.to_str().unwrap().to_string();
+
+    let flags: [(&[&str], &str); 2] = [
+        (
+            &["--dev", "--producer", "--producer-start-alone", "0"],
+            "--producer-start-alone cannot be used with --dev",
+        ),
+        (
+            &["--genesis", &net, "--producer-start-alone", "0"],
+            "--producer-start-alone is only used with --producer",
+        ),
+    ];
+    for (args, expected) in flags {
+        let out = refused(args, &data);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!data.exists(), "{args:?} created the data directory");
+    }
+
+    // A new directory is at height 0: any other value is refused, and the
+    // genesis is not written.
+    for value in ["5", "1"] {
+        let args = [
+            "--genesis",
+            &net,
+            "--producer",
+            "--producer-key-file",
+            &key,
+            "--producer-start-alone",
+            value,
+        ];
+        let out = refused(&args, &data);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "--producer-start-alone {value} does not match the local height 0"
+            )),
+            "{args:?}: {stderr}"
+        );
+        let storage = RocksDbStorage::open(&data).unwrap();
+        assert!(
+            storage.get_block_by_height(0).unwrap().is_none(),
+            "the genesis was written"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
