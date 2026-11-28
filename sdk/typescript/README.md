@@ -4,10 +4,25 @@
 
 ## Status
 
-**Published.** `@mbongo/sdk` is on the public npm registry. `0.2.0` is the
-first release with `ComputeTask` support — task construction, `task_id`,
-signing and submission, task-bearing block decoding, task-bound receipts and
-executor-authorised anchoring against protocol v0.4 (`rpc_v0.3`). `0.1.0`
+**`0.3.0` is prepared on `dev`, and not published.** It targets the protocol
+v0.5 surface of [RFC 0006](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/rfcs/0006-chain-identity-authenticated-blocks.md),
+which is **still under development** and not frozen: no v0.5 protocol lock
+exists yet. `0.3.0` adds, relative to `0.2.0`:
+
+- **chain-bound signing**: every transaction signer takes a required
+  `chainId`, the network the signature is for (RFC 0006 section 2);
+- **authenticated block fields**: blocks carry `header.producer` and
+  `producer_signature` (RFC 0006 section 3);
+- **`getChainInfo()` and `verifyChain()`**: what network a node runs, checked
+  against the one you configured (RFC 0006 section 7).
+
+These are breaking changes: a `0.2.0` caller must pass a `chainId` to every
+signer, and `0.2.0` signatures verify on no v0.5 node.
+
+**`0.2.0` is the published release**, on the public npm registry, for
+protocol v0.4 (`rpc_v0.3`) only. It was the first release with `ComputeTask`
+support — task construction, `task_id`, signing and submission, task-bearing
+block decoding, task-bound receipts and executor-authorised anchoring. `0.1.0`
 predates all of that: it is an `rpc_v0.2` client that cannot submit a task or
 decode a block that carries one, and it must not be used with a v0.4 node for
 Compute.
@@ -20,13 +35,15 @@ functionality.
 **Unstable, pre-1.0.** Breaking changes are allowed until v1.0. The SDK
 carries its own version and does not track the node or protocol version.
 
-Aligned with
-[`docs/specs/rpc_v0.3.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.3.md),
-which describes the RPC surface the node actually serves: the six methods of
-the frozen `rpc_v0.2.md`, with the transaction payload union widened by the
-`ComputeTask` variant of RFC 0005. A client built against `rpc_v0.2.md` still
-sends valid requests, but cannot decode a block that carries a task; this
-version can.
+Aligned with the `rpc_v0.4` transition that RFC 0006 section 7 defines: the
+six methods of
+[`docs/specs/rpc_v0.3.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.3.md)
+(the frozen `rpc_v0.2.md` methods, with the transaction payload union widened
+by the `ComputeTask` variant of RFC 0005), block results with the two
+producer fields, and the new `get_chain_info`. The normative `rpc_v0.4.md`
+document is written when the v0.5 protocol is locked (gate G4); until then
+RFC 0006 and the shared vectors under `test-vectors/rpc/` are the contract.
+`rpc_v0.3.md` stays the record of the v0.4 surface.
 
 Earlier versions of this package targeted `docs/specs/jsonrpc_v0.1.md`, an
 aspirational `mbg_*` surface the node has never implemented — every call it
@@ -72,21 +89,29 @@ not tested and are not claimed.
 npm install @mbongo/sdk
 ```
 
+This installs the published `0.2.0`, for protocol v0.4. `0.3.0` is not on the
+registry; until it is, use it from a clone of this repository.
+
 To work on the SDK itself rather than consume it, see
 [Working on the SDK](#working-on-the-sdk).
 
 ## Supported methods
 
-All six RPC v0.3 methods, and only those:
+Seven methods, and only those: the six of `rpc_v0.3` and `get_chain_info`.
 
 | Client method | RPC method | Params | Result |
 |---|---|---|---|
 | `ping()` | `ping` | none | `"pong"` |
-| `getBlockHeight()` | `get_block_height` | none | number |
+| `getBlockHeight()` | `get_block_height` | none | `bigint` |
 | `submitTransaction(tx)` | `submit_transaction` | `Transaction` object | hash string |
 | `produceBlock()` | `produce_block` | none | hash string |
 | `getLatestBlockHash()` | `get_latest_block_hash` | none | hash string |
-| `getBlockByHeight(n)` | `get_block_by_height` | `{"height": n}` | `{header, body}` |
+| `getBlockByHeight(n)` | `get_block_by_height` | `{"height": n}` | `{header, body, producer_signature}` |
+| `getChainInfo()` | `get_chain_info` | none | `{chain_id, genesis_hash, authorities}` |
+
+`verifyChain(expectedChainId, options?)` calls `get_chain_info` and compares
+the answer with your own configuration; see
+[Checking the network](#checking-the-network).
 
 ## Usage
 
@@ -96,11 +121,61 @@ import { MbongoClient, MbongoRpcError } from "@mbongo/sdk";
 const client = new MbongoClient("http://127.0.0.1:9944/rpc");
 
 await client.ping();                  // "pong"
-await client.getBlockHeight();        // 0
+await client.getBlockHeight();        // 0n — always a bigint
 const block = await client.getBlockByHeight(0);
-block.header.height;                  // 0
+block.header.height;                  // 0n
 block.body.transactions;              // []
 ```
+
+### Block fields
+
+A block result carries the header fields `parent_hash`, `state_root`,
+`transactions_root`, `timestamp`, `height` and, last, `producer`: the
+authority that produced the block. The block carries `body` and, last,
+`producer_signature`: that authority's Ed25519 signature over
+`BLAKE3("mbongo-block:v1" || chain_id || SCALE(header))` (RFC 0006 section 3).
+Both are `0x` hex; both are zero in the genesis block. The node verifies the
+signature before accepting a block; this client decodes the two fields and
+does not verify them.
+
+## Checking the network
+
+`getChainInfo()` returns what the node says it runs: the full 32-byte
+`chain_id`, the `genesis_hash` of its block 0, and its one `authorities`
+entry, each `0x` and 64 lowercase hex characters. Anything else — a missing or
+extra key, another case, a truncated identifier — is refused with
+`MbongoTransportError`, never repaired.
+
+`verifyChain(expectedChainId, options?)` checks that answer against **your
+own configuration**:
+
+```typescript
+import { MbongoChainMismatchError } from "@mbongo/sdk";
+
+// chainId: Uint8Array(32), the chain_id of the genesis you mean to use, from
+// your own configuration. Never take it from a node.
+const info = await client.verifyChain(chainId);
+
+// Optionally, also the hash of block 0 you expect.
+await client.verifyChain(chainId, { genesisHash });
+```
+
+- All 32 bytes are compared, never the 8-byte prefix that P2P identifiers
+  carry. `options.genesisHash`, when given, is compared too.
+- A difference throws **`MbongoChainMismatchError`**, with `field`
+  (`"chain_id"` or `"genesis_hash"`), `expected` and `reported`. Do not sign
+  for, or submit to, that endpoint.
+- An expected value that is not a 32-byte `Uint8Array` throws `RangeError`
+  before any request is sent.
+- A node that does not serve the method, such as a v0.4 node, answers
+  `-32601`: `MbongoRpcError` with `isMethodUnavailable`. There is no
+  fallback.
+
+**This detects an endpoint on the wrong network, such as a misconfigured URL
+or a dev node. It does not authenticate the endpoint:** an endpoint can repeat
+the right values. What keeps a signature on its network is the signing domain,
+which uses the `chainId` you pass to the signer — never the one a node reports
+(see [Committing a compute task](#committing-a-compute-task)).
 
 ## Signing: `ComputeTask` and `AnchorReceipt`
 
@@ -130,7 +205,7 @@ await client.submitTransaction({
   amount: 100,
   nonce: 0,
   payload: "None",
-  signature: "0x1c37…",  // 64 bytes, over the SCALE signing payload
+  signature: "0x1c37…",  // 64 bytes, over "mbongo-tx:v2" || chain_id || fields
 });
 ```
 
@@ -271,6 +346,9 @@ Two error classes, kept apart on purpose:
 - **`MbongoTransportError`** — no usable response: unreachable host,
   unsuccessful HTTP status with an unreadable body, or a body that is not a
   JSON-RPC 2.0 object.
+
+`MbongoChainMismatchError` is different from both: the node answered well,
+and named another network. See [Checking the network](#checking-the-network).
 
 `-32601` means **the method is unavailable**, never that a resource was not
 found. `err.isMethodUnavailable` reads it correctly; do not translate it into
