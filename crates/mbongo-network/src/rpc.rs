@@ -1,9 +1,40 @@
 use std::future::Future;
 
 use axum::http::StatusCode;
-use mbongo_core::Transaction;
+use mbongo_core::{Address, ChainId, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// The network a node runs, as `get_chain_info` reports it (RFC 0006 §7).
+///
+/// A client compares it with the network it has configured itself, and
+/// never takes the network it signs for from this answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainInfo {
+    /// The full 32-byte chain identifier, not the P2P prefix.
+    pub chain_id: ChainId,
+    /// The hash of block 0.
+    pub genesis_hash: Hash,
+    /// The block producers of the genesis: exactly one in `mbongo-genesis:v1`.
+    pub authorities: Vec<Address>,
+}
+
+impl ChainInfo {
+    /// The `get_chain_info` result: three keys, each value `0x` and lowercase
+    /// hex, as `rpc_v0.3` §1 encodes hashes and addresses.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "chain_id": format!("0x{}", self.chain_id),
+            "genesis_hash": self.genesis_hash.to_string(),
+            "authorities": self
+                .authorities
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        })
+    }
+}
 
 /// Trait for the RPC server backend. Implementors supply chain data.
 pub trait RpcBackend: Clone + Send + Sync + 'static {
@@ -33,6 +64,11 @@ pub trait RpcBackend: Clone + Send + Sync + 'static {
         &self,
         height: u64,
     ) -> impl Future<Output = Result<serde_json::Value, BackendError>> + Send;
+
+    /// Returns the network this node runs, from its stored chain identity
+    /// (RFC 0006 §7). Read-only. An error if the identity is unavailable or
+    /// inconsistent: never a default network.
+    fn get_chain_info(&self) -> impl Future<Output = Result<ChainInfo, BackendError>> + Send;
 }
 
 /// Errors returned by [`RpcBackend`] implementations.

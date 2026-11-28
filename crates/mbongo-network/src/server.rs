@@ -219,6 +219,17 @@ async fn process_single<B: RpcBackend>(backend: &B, raw: Value) -> JsonRpcRespon
                 ),
             }
         }
+        // No parameters (RFC 0006 §7). Like the other parameterless methods,
+        // any `params` is ignored.
+        "get_chain_info" => match backend.get_chain_info().await {
+            Ok(info) => JsonRpcResponse::success(req.id.clone(), info.to_json()),
+            Err(e) => JsonRpcResponse::error(
+                req.id.clone(),
+                RpcErrorCode::InternalError,
+                e.to_string(),
+                None,
+            ),
+        },
         _ => JsonRpcResponse::error(
             req.id.clone(),
             RpcErrorCode::MethodNotFound,

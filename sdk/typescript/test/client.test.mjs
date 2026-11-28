@@ -258,10 +258,11 @@ test("a failed fetch is a transport error", async () => {
 
 // ── No stale surface ─────────────────────────────────────────────────
 
-test("the exported method map contains exactly the six v0.2 methods", () => {
+test("the exported method map contains exactly the six v0.2 methods and get_chain_info", () => {
   assert.deepEqual(Object.values(RPC_METHODS).sort(), [
     "get_block_by_height",
     "get_block_height",
+    "get_chain_info",
     "get_latest_block_hash",
     "ping",
     "produce_block",

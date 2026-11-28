@@ -1,0 +1,77 @@
+{
+  "fixture_version": 1,
+  "purpose": "Neutral vectors for the get_chain_info result of RFC 0006 section 7: the exact JSON a node serves for two genesis files, results a client must refuse, and an answer from a node that does not serve the method.",
+  "authority": {
+    "method": "docs/rfcs/0006-chain-identity-authenticated-blocks.md, section 7: get_chain_info, no parameters, returning {\"chain_id\": \"0x…\", \"genesis_hash\": \"0x…\", \"authorities\": [\"0x…\"]}",
+    "client_rule": "RFC 0006 section 7: a client takes chain_id from its own configuration, and uses get_chain_info only to compare. An endpoint must not choose the network a user signs for.",
+    "encoding": "docs/specs/rpc_v0.3.md section 1: 32-byte values as \"0x\" followed by 64 lowercase hex characters",
+    "authorities": "RFC 0006 section 1: exactly one authority in mbongo-genesis:v1"
+  },
+  "derivation": {
+    "method": "No value here is computed for this file. chain_id, genesis_block_hash and authority are copied from test-vectors/block/block-signature-v1.json (chains.dev and chains.other), which derived them independently of the node; this file only adds the JSON form. Rust and the SDK each check that the two files agree.",
+    "source": "test-vectors/block/block-signature-v1.json"
+  },
+  "conventions": {
+    "genesis_file": "the exact file bytes as a JSON string; no newline is implied",
+    "result": "the JSON-RPC result object, exactly: three keys, nothing else",
+    "params": "the method takes none; like the other parameterless methods, a node ignores any params"
+  },
+  "chains": {
+    "dev": {
+      "genesis_file": "{\"allocations\":[{\"address\":\"25fc32c478a5a4f84e4557a0342e08278c883641b6149bdb0b4a986ab6c2cb78\",\"amount\":\"0\"},{\"address\":\"e734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58\",\"amount\":\"1000000000\"}],\"authorities\":[\"b1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15\"],\"name\":\"dev\",\"schema\":\"mbongo-genesis:v1\",\"timestamp\":0}",
+      "genesis_file_source": "crates/mbongo-core/genesis/dev.json",
+      "result": {
+        "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+        "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1",
+        "authorities": [
+          "0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"
+        ]
+      }
+    },
+    "other": {
+      "genesis_file": "{\"allocations\":[],\"authorities\":[\"b1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15\"],\"name\":\"block-signature-v1\",\"schema\":\"mbongo-genesis:v1\",\"timestamp\":1700000000}",
+      "genesis_file_source": "test-vectors/block/block-signature-v1.json",
+      "result": {
+        "chain_id": "0xd643a1c16d76e66088dd73d3e3d18a812309d89a6f64b09f2044476cdd38e6fc",
+        "genesis_hash": "0x55e1ded73fc0728d785a51e83ac116fac5080c1b79ef8186335c813d8cbc30f8",
+        "authorities": [
+          "0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"
+        ]
+      }
+    }
+  },
+  "prefix_twin": {
+    "purpose": "A chain_id equal to the dev one in its first 8 bytes, the 16 hex characters the P2P identifiers carry (RFC 0006 section 7), and different after them. A comparison of the prefix alone would accept it; a client must refuse it.",
+    "of": "dev",
+    "chain_id": "0x2fd700acc09b3d17000000000000000000000000000000000000000000000000"
+  },
+  "invalid_results": [
+    { "name": "result not an object", "result": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4" },
+    { "name": "result null", "result": null },
+    { "name": "result an array", "result": [] },
+    { "name": "chain_id missing", "result": { "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "genesis_hash missing", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "authorities missing", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1" } },
+    { "name": "an extra key", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"], "name": "dev" } },
+    { "name": "chain_id uppercase hex", "result": { "chain_id": "0x2FD700ACC09B3D1752CA6FE21E7D6F4844917C5A9FCD41A34FE1D13D7DEED1A4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id without 0x", "result": { "chain_id": "2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id with 0X", "result": { "chain_id": "0X2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id the P2P prefix only", "result": { "chain_id": "0x2fd700acc09b3d17", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id of 63 hex characters", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id of 65 hex characters", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a40", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id with a non-hex character", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1ag", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "chain_id a byte array", "result": { "chain_id": [47, 215, 0, 172, 192, 155, 61, 23, 82, 202, 111, 226, 30, 125, 111, 72, 68, 145, 124, 90, 159, 205, 65, 163, 79, 225, 209, 61, 125, 238, 209, 164], "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "genesis_hash uppercase hex", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7E51BDF2873376651F7A38F83AAEBBB516592B505B677F17AD1AAC475DFA6AA1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "genesis_hash of 62 hex characters", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6a", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "authorities empty", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": [] } },
+    { "name": "authorities of two", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15", "0xe734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58"] } },
+    { "name": "authorities a string", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": "0xb1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15" } },
+    { "name": "authority uppercase hex", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["0xB1C2C08E2E372F831CA40E2A6E442DDC18F1DC1B6E0B39A0A32B41D6E5541C15"] } },
+    { "name": "authority without 0x", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": ["b1c2c08e2e372f831ca40e2a6e442ddc18f1dc1b6e0b39a0a32b41d6e5541c15"] } },
+    { "name": "authority not a string", "result": { "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", "genesis_hash": "0x7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1", "authorities": [null] } }
+  ],
+  "unsupported": {
+    "purpose": "The answer of a node that does not serve get_chain_info, such as a v0.4 node (rpc_v0.3: -32601 for every other name). A client must fail, and never fall back to a network of its own choosing.",
+    "response": { "jsonrpc": "2.0", "error": { "code": -32601, "message": "Method not found: get_chain_info" }, "id": 1 }
+  }
+}

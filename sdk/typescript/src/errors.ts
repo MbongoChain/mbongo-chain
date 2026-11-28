@@ -231,3 +231,28 @@ export class MbongoReceiptBindingError extends Error {
     this.binding = binding;
   }
 }
+
+/**
+ * The node runs another network than the one the caller configured: the
+ * `get_chain_info` it returned has a different `chain_id`, or a different
+ * `genesis_hash` when the caller supplied one (RFC 0006 section 7).
+ *
+ * The answer was well formed; it names the wrong network. Do not sign for,
+ * or submit to, this endpoint.
+ */
+export class MbongoChainMismatchError extends Error {
+  /** The field that differs. */
+  readonly field: "chain_id" | "genesis_hash";
+  /** What the caller configured, as `0x` and lowercase hex. */
+  readonly expected: string;
+  /** What the node reported, as `0x` and lowercase hex. */
+  readonly reported: string;
+
+  constructor(field: "chain_id" | "genesis_hash", expected: string, reported: string) {
+    super(`${field}: the node reports ${reported}, the caller expects ${expected}`);
+    this.name = "MbongoChainMismatchError";
+    this.field = field;
+    this.expected = expected;
+    this.reported = reported;
+  }
+}

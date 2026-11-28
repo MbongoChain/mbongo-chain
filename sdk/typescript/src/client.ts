@@ -1,9 +1,10 @@
 /**
  * Baseline JSON-RPC client for the Mbongo Chain node.
  *
- * Covers exactly the six methods specified by `docs/specs/rpc_v0.3.md`,
- * which are the six of the frozen `rpc_v0.2.md` with the transaction payload
- * union widened by one variant. Nothing else is exposed: reserved compute
+ * Covers the six methods specified by `docs/specs/rpc_v0.3.md`, which are
+ * the six of the frozen `rpc_v0.2.md` with the transaction payload union
+ * widened by one variant, and `get_chain_info`, which RFC 0006 section 7 adds
+ * for `rpc_v0.4`. Nothing else is exposed: reserved compute
  * methods are unavailable on the node and are not wrapped here. Receipt,
  * anchoring and compute-task helpers live in their own modules and compose
  * this client.
@@ -22,13 +23,15 @@
  * `timestamp` stay exact.
  */
 
-import { MbongoRpcError, MbongoTransportError } from "./errors.js";
+import { MbongoChainMismatchError, MbongoRpcError, MbongoTransportError } from "./errors.js";
 import { MbongoJsonError, parseExact, stringifyExact } from "./json-exact.js";
 import { normalizeAmount, normalizeU64 } from "./numeric.js";
+import { CHAIN_ID_BYTES } from "./signing.js";
 import type {
   Block,
   BlockBody,
   BlockHeader,
+  ChainInfo,
   Hash,
   JSONRPCRequest,
   Transaction,
@@ -50,6 +53,7 @@ export const RPC_METHODS = {
   produceBlock: "produce_block",
   getLatestBlockHash: "get_latest_block_hash",
   getBlockByHeight: "get_block_by_height",
+  getChainInfo: "get_chain_info",
 } as const;
 
 /**
@@ -248,6 +252,63 @@ function normalizeBlock(path: string, value: unknown): Block {
   };
 }
 
+/** `0x` and exactly 64 lowercase hex characters: 32 bytes, the only form accepted. */
+const HEX_32 = /^0x[0-9a-f]{64}$/;
+
+function expectHex32(path: string, value: unknown): string {
+  const s = expectString(path, value);
+  if (!HEX_32.test(s)) fail(path, `is not 0x and 64 lowercase hex characters`);
+  return s;
+}
+
+const CHAIN_INFO_KEYS = ["authorities", "chain_id", "genesis_hash"];
+
+/**
+ * The `get_chain_info` result (RFC 0006 section 7): exactly three keys, each
+ * value 32 bytes in `0x` and lowercase hex, and exactly one authority, as
+ * `mbongo-genesis:v1` defines. Anything else is refused, not repaired: a
+ * truncated identifier, another case, a byte array or an extra key.
+ */
+function normalizeChainInfo(path: string, value: unknown): ChainInfo {
+  const o = expectObject(path, value);
+  const keys = Object.keys(o).sort();
+  if (keys.length !== CHAIN_INFO_KEYS.length || keys.some((k, i) => k !== CHAIN_INFO_KEYS[i])) {
+    fail(path, `does not have exactly the keys ${CHAIN_INFO_KEYS.join(", ")}`);
+  }
+  const authorities = o.authorities;
+  if (!Array.isArray(authorities)) fail(`${path}.authorities`, `is not an array`);
+  if (authorities.length !== 1) {
+    fail(`${path}.authorities`, `does not hold exactly one authority (mbongo-genesis:v1)`);
+  }
+  return {
+    chain_id: expectHex32(`${path}.chain_id`, o.chain_id),
+    genesis_hash: expectHex32(`${path}.genesis_hash`, o.genesis_hash),
+    authorities: [expectHex32(`${path}.authorities[0]`, authorities[0])],
+  };
+}
+
+/** A caller's expected 32-byte value, checked before any request is sent. */
+function requireExpected32(name: string, value: unknown): Uint8Array {
+  if (!(value instanceof Uint8Array) || value.length !== CHAIN_ID_BYTES) {
+    throw new RangeError(`${name}: expected ${CHAIN_ID_BYTES} bytes`);
+  }
+  return value;
+}
+
+function hex0x(bytes: Uint8Array): string {
+  return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Whether all 32 bytes are equal. Never a prefix. */
+function sameBytes(expected: Uint8Array, reported: string): boolean {
+  const theirs = reported.slice(2);
+  let differ = 0;
+  for (let i = 0; i < CHAIN_ID_BYTES; i++) {
+    differ |= expected[i] ^ parseInt(theirs.slice(2 * i, 2 * i + 2), 16);
+  }
+  return differ === 0;
+}
+
 /** Converts a caller's transaction into the exact form that goes on the wire. */
 function normalizeTransactionInput(tx: TransactionInput): Transaction {
   return {
@@ -350,6 +411,65 @@ export class MbongoClient {
     const exact = normalizeU64("height", height);
     const block = await this.call(RPC_METHODS.getBlockByHeight, { height: exact });
     return normalizeBlock("block", block);
+  }
+
+  /**
+   * The network the node says it runs (RFC 0006 section 7): its full
+   * `chain_id`, the hash of its block 0, and its authority.
+   *
+   * What a node reports is not a configuration. Compare it with the network
+   * you configured, with {@link verifyChain}; never sign for the `chain_id`
+   * it returns.
+   *
+   * @throws {MbongoTransportError} the result is not exactly the three keys,
+   * each `0x` and 64 lowercase hex characters, with one authority.
+   * @throws {MbongoRpcError} the node answered with an error. `-32601`
+   * ({@link MbongoRpcError.isMethodUnavailable}) means it does not serve the
+   * method, as a v0.4 node does not; there is no fallback.
+   */
+  async getChainInfo(): Promise<ChainInfo> {
+    return normalizeChainInfo("get_chain_info result", await this.call(RPC_METHODS.getChainInfo));
+  }
+
+  /**
+   * Checks that the node runs the network the caller configured, and returns
+   * what it reported.
+   *
+   * `expectedChainId` is the caller's own: the `chain_id` of the genesis it
+   * means to use, from its configuration, never from a node. All 32 bytes
+   * are compared, not the 8-byte prefix that P2P identifiers carry. When
+   * `options.genesisHash` is given, the hash of block 0 is compared too.
+   *
+   * This detects an endpoint on another network. It does not authenticate
+   * the endpoint: an endpoint can repeat the right values. A signature stays
+   * on its network because it is made for the caller's own `chainId`
+   * (RFC 0006 section 2), which this method does not change.
+   *
+   * @throws {RangeError} `expectedChainId` or `options.genesisHash` is not
+   * 32 bytes. Checked before any request is sent.
+   * @throws {MbongoChainMismatchError} the node reports another `chain_id`,
+   * or another `genesis_hash` when one was given.
+   * @throws {MbongoTransportError} the result is malformed.
+   * @throws {MbongoRpcError} the node answered with an error, `-32601`
+   * included.
+   */
+  async verifyChain(
+    expectedChainId: Uint8Array,
+    options: { genesisHash?: Uint8Array } = {},
+  ): Promise<ChainInfo> {
+    const chainId = requireExpected32("expectedChainId", expectedChainId);
+    const genesisHash =
+      options.genesisHash === undefined
+        ? undefined
+        : requireExpected32("options.genesisHash", options.genesisHash);
+    const info = await this.getChainInfo();
+    if (!sameBytes(chainId, info.chain_id)) {
+      throw new MbongoChainMismatchError("chain_id", hex0x(chainId), info.chain_id);
+    }
+    if (genesisHash !== undefined && !sameBytes(genesisHash, info.genesis_hash)) {
+      throw new MbongoChainMismatchError("genesis_hash", hex0x(genesisHash), info.genesis_hash);
+    }
+    return info;
   }
 
   /**

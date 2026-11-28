@@ -209,6 +209,23 @@ export interface GetBlockByHeightParams {
   height: bigint;
 }
 
+/**
+ * The network a node says it runs: the `get_chain_info` result
+ * (RFC 0006 section 7), exactly three keys.
+ *
+ * Only ever compared with the network the caller configured itself, through
+ * {@link MbongoClient.verifyChain}. It is never the network to sign for: an
+ * endpoint must not choose that.
+ */
+export interface ChainInfo {
+  /** The full 32-byte chain identifier: `0x` + 64 lowercase hex characters. */
+  chain_id: Hash;
+  /** The hash of block 0: `0x` + 64 lowercase hex characters. */
+  genesis_hash: Hash;
+  /** The block producers of the genesis: exactly one in `mbongo-genesis:v1`. */
+  authorities: [Address];
+}
+
 /** JSON-RPC 2.0 request envelope. `params` is omitted for methods that take none. */
 export interface JSONRPCRequest {
   jsonrpc: "2.0";
