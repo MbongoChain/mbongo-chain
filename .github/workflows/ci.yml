@@ -647,3 +647,103 @@ jobs:
 
           # Direct node, exactly as the release workflow does it.
           env -u npm_execpath node scripts/consumer-smoke.mjs --tarball "$tarball"
+
+  # ---------------------------------------------------------
+  # Mbongo Explorer (mbongo-explorer/)
+  # ---------------------------------------------------------
+  # The Explorer is a Next.js app that reads the node over JSON-RPC, on the
+  # server only, through a fixed allow-list of read methods. This job builds it
+  # and runs its own tests. It never contacts a real node: the security tests
+  # use a stub fetch and local servers, and the route check serves the built
+  # app against a local stub node. The build itself makes no RPC call.
+  #
+  # The Explorer depends on nothing outside mbongo-explorer/: no SDK link, no
+  # shared vectors. Like every job here, this one runs on every pull request
+  # and push to dev.
+  explorer:
+    name: Mbongo Explorer (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    env:
+      # An address nothing listens on, set for the whole job. A build or test
+      # that tried to reach a node it should not would fail on it, and the
+      # bundle scan below proves this value never reaches browser code.
+      MBONGO_RPC_URL: http://127.0.0.1:59123
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          # The floor the Explorer declares (engines >=20.0.0), tested at the
+          # same exact patch as the SDK job, and the current line.
+          - '20.19.0'
+          - '24'
+
+    defaults:
+      run:
+        working-directory: mbongo-explorer
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Report Node version
+        run: |
+          node -e '
+            const want = process.argv[1];
+            const got = process.versions.node;
+            const ok = want.includes(".") ? got === want : got.split(".")[0] === want;
+            if (!ok) {
+              console.error("requested Node " + want + " but running " + got);
+              process.exit(1);
+            }
+            console.log("runtime confirmed: " + got + " (requested " + want + ")");
+          ' '${{ matrix.node-version }}'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lockfile unchanged by npm ci
+        run: git diff --exit-code -- package-lock.json
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # The RPC boundary: allow-list, refusals before any request, timeouts,
+      # safe errors, exact u64 values and strict height input.
+      - name: Security tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      # The configured RPC address must stay on the server. Anything under
+      # .next/static is sent to browsers.
+      - name: No RPC address in browser bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .next/static
+          files=$(find .next/static -type f | wc -l)
+          [ "$files" -gt 0 ] || { echo "::error::no files under .next/static"; exit 1; }
+          # With their colons, so that a random hex chunk hash cannot match.
+          for needle in :59123 :9944 127.0.0.1 MBONGO_RPC_URL NEXT_PUBLIC_RPC_URL submit_transaction produce_block get_block_by_height; do
+            if grep -rqF -- "$needle" .next/static; then
+              echo "::error::'$needle' found in a browser bundle"
+              grep -rlF -- "$needle" .next/static
+              exit 1
+            fi
+          done
+          echo "scanned $files browser files: no RPC address, variable or write method"
+
+      # next start against a local stub node: the existing routes render,
+      # invalid heights are refused, a missing block and a down node are told
+      # apart, and only allow-listed methods reach the node.
+      - name: Route check
+        run: npm run test:routes

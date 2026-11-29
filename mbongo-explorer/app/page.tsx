@@ -1,22 +1,25 @@
 import Link from "next/link";
-import { getBlockHeight, getBlockByHeight } from "@/lib/rpc";
+import { getBlockHeight, getBlockByHeight, RpcError } from "@/lib/rpc";
 import type { Block } from "@/types/block";
 
+// Rendered per request, never at build time: a build must not call the node.
+export const dynamic = "force-dynamic";
+
 interface BlockEntry {
-  height: number;
+  height: bigint;
   stateRoot: string;
-  timestamp: number;
+  timestamp: bigint;
 }
 
 async function fetchRecentBlocks(): Promise<{
-  height: number;
+  height: bigint;
   blocks: BlockEntry[];
 } | null> {
   try {
     const height = await getBlockHeight();
-    const count = Math.min(10, height + 1);
+    const count = height + 1n < 10n ? height + 1n : 10n;
     const fetches: Promise<Block | null>[] = [];
-    for (let i = 0; i < count; i++) {
+    for (let i = 0n; i < count; i++) {
       fetches.push(
         getBlockByHeight(height - i).catch(() => null),
       );
@@ -33,7 +36,13 @@ async function fetchRecentBlocks(): Promise<{
       }
     }
     return { height, blocks };
-  } catch {
+  } catch (err) {
+    // Server log only: the kind and code, never the node's message or URL.
+    console.error(
+      err instanceof RpcError
+        ? `explorer: ${err.method} ${err.kind}${err.code === undefined ? "" : ` ${err.code}`}`
+        : "explorer: unexpected failure",
+    );
     return null;
   }
 }
@@ -41,11 +50,6 @@ async function fetchRecentBlocks(): Promise<{
 function truncateHash(hash: string): string {
   if (hash.length <= 20) return hash;
   return `${hash.slice(0, 10)}...${hash.slice(-8)}`;
-}
-
-function formatTimestamp(ts: number): string {
-  if (ts === 0) return "genesis";
-  return new Date(ts * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC");
 }
 
 export default async function HomePage() {
@@ -67,15 +71,15 @@ export default async function HomePage() {
     <>
       <div className="stat-card">
         <div className="stat-label">Current Block Height</div>
-        <div className="stat-value">{data.height}</div>
+        <div className="stat-value">{data.height.toString()}</div>
       </div>
 
       <h2 className="page-title">Recent Blocks</h2>
       <div className="block-list">
         {data.blocks.map((block) => (
-          <div key={block.height} className="block-row">
+          <div key={block.height.toString()} className="block-row">
             <Link href={`/block/${block.height}`} className="block-link">
-              <span className="block-height">#{block.height}</span>
+              <span className="block-height">#{block.height.toString()}</span>
               <span className="block-hash" title={block.stateRoot}>
                 {truncateHash(block.stateRoot)}
               </span>
