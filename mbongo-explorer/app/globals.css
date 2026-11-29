@@ -121,6 +121,7 @@ a:hover {
 
 .detail-row {
   display: flex;
+  gap: 16px;
   padding: 12px 20px;
   border-bottom: 1px solid var(--border);
 }
@@ -132,7 +133,9 @@ a:hover {
 .detail-label {
   font-size: 13px;
   color: var(--text-muted);
-  min-width: 160px;
+  /* A fixed column: values line up, and a long label wraps inside it
+     rather than running into its value. */
+  width: 160px;
   flex-shrink: 0;
 }
 
@@ -446,6 +449,10 @@ button:focus-visible,
 
 /* Block table */
 .table-scroll {
+  /* Positioned, so the absolutely positioned screen-reader texts inside the
+     table (caption, copy-button announcements) are contained by this scroll
+     region instead of widening the page on narrow screens. */
+  position: relative;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -544,7 +551,7 @@ button:focus-visible,
   }
 
   .detail-label {
-    min-width: 0;
+    width: auto;
   }
 
   .error-card {

@@ -794,3 +794,13 @@ jobs:
       # apart, and only allow-listed methods reach the node.
       - name: Route check
         run: npm run test:routes
+
+      # The built pages in headless Chrome (preinstalled on the runner, driven
+      # over the DevTools pipe, no added dependency) at 375, 640, 768 and
+      # 1280 px: no page-wide overflow, tables scroll inside their region,
+      # screen-reader texts contained, focus visible, detail labels clear of
+      # their values. A missing browser fails the step rather than skipping it.
+      - name: Rendered layout check
+        run: npm run test:layout
+        env:
+          LAYOUT_REQUIRE_BROWSER: '1'
