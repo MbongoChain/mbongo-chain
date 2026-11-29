@@ -1,9 +1,20 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import Link from "next/link";
+import { Suspense } from "react";
+import { NetworkBadge } from "@/components/network-badge";
 import "./globals.css";
+
+// Rendered per request, never at build time: a build must not call the node.
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "Mbongo Explorer",
-  description: "Block explorer for Mbongo Chain devnet",
+  description: "Read-only block explorer for Mbongo Chain",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
 };
 
 export default function RootLayout({
@@ -14,15 +25,32 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body>
+        <a href="#content" className="skip-link">
+          Skip to content
+        </a>
         <header className="header">
           <div className="container header-inner">
             <h1>
-              <a href="/">Mbongo Explorer</a>
+              <Link href="/">Mbongo Explorer</Link>
             </h1>
-            <span className="header-tag">devnet</span>
+            <nav aria-label="Main" className="header-nav">
+              <Link href="/">Overview</Link>
+              <Link href="/blocks">Blocks</Link>
+            </nav>
+            <Suspense
+              fallback={
+                <span className="network-badge">
+                  <span className="badge badge-neutral">Checking network…</span>
+                </span>
+              }
+            >
+              <NetworkBadge />
+            </Suspense>
           </div>
         </header>
-        <main className="container">{children}</main>
+        <main id="content" className="container">
+          {children}
+        </main>
       </body>
     </html>
   );

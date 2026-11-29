@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --import ./test/esm-test-build.mjs --test test/security.test.mjs test/data.test.mjs",
+    "test": "tsc -p tsconfig.test.json && node --import ./test/esm-test-build.mjs --test test/security.test.mjs test/data.test.mjs test/ui.test.mjs",
     "test:routes": "node test/routes.mjs"
   },
   "dependencies": {
