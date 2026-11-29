@@ -309,6 +309,27 @@ function gatedFetch() {
 }
 const tick = () => new Promise((r) => setTimeout(r, 20));
 
+/**
+ * Awaits `promise`, and fails if it has not settled within `ms`.
+ *
+ * The deadline is a referenced timer, so it also keeps the event loop alive
+ * meanwhile, as an Explorer server's sockets do. `AbortSignal.timeout`'s own
+ * timer is unreferenced, and before Node 24 the test runner lets the loop
+ * drain when nothing else is pending: a call waiting only on that timer would
+ * be cancelled as "still pending" instead of timing out.
+ */
+async function settlesWithin(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test("at most two RPC calls run at once, and the others wait their turn", async () => {
   const limiter = new ConcurrencyLimiter(2, 8);
   const g = gatedFetch();
@@ -350,7 +371,7 @@ test("a waiting call that times out leaves the queue, and never runs later", asy
   const waiting = rpc.getBlockHeight({ url: URL_A, fetch: g.fetch, limiter, timeoutMs: 100 });
   await tick();
   assert.deepEqual(limiter.stats(), { active: 1, queued: 1 });
-  await assert.rejects(waiting, { kind: "timeout" });
+  await assert.rejects(settlesWithin(waiting, 2000, "the waiting call"), { kind: "timeout" });
   assert.deepEqual(limiter.stats(), { active: 1, queued: 0 }, "removed from the queue");
   g.releaseAll();
   assert.equal(await first, 7n);
