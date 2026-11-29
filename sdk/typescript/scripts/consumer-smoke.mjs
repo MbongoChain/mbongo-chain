@@ -126,6 +126,34 @@ function runNpm(args, cwd) {
   return run([npmCli(), ...args], cwd);
 }
 
+/**
+ * The three places this repository records the package version: `version` in
+ * package.json, and `version` and `packages[""].version` in package-lock.json
+ * (lockfileVersion 3). They must be one value. `npm ci` does not enforce this
+ * — npm 11.9.0 installs with package.json at 0.3.1 and the lockfile at 0.3.0 —
+ * so the smoke does, before any artifact is accepted. The release workflow
+ * compares the same values against its tag.
+ */
+function recordedVersions() {
+  const read = (file) => {
+    try {
+      return { doc: JSON.parse(readFileSync(path.join(PKG_DIR, file), "utf8")) };
+    } catch (err) {
+      return { error: `${file}: ${err.message}` };
+    }
+  };
+  const manifest = read("package.json");
+  const lock = read("package-lock.json");
+  return {
+    errors: [manifest.error, lock.error].filter(Boolean),
+    versions: [
+      ["package.json version", manifest.doc?.version],
+      ["package-lock.json version", lock.doc?.version],
+      ['package-lock.json packages[""].version', lock.doc?.packages?.[""]?.version],
+    ],
+  };
+}
+
 function firstLine(text) {
   return String(text ?? "").trim().split("\n")[0] ?? "";
 }
@@ -468,6 +496,25 @@ try {
       tmpRoot +
       (suppliedTarball === null ? "" : " — supplied tarball, packing nothing"),
   );
+
+  // --- the recorded versions must be one version ------------------------
+  // Not tied to any particular version: whatever the manifest says, the
+  // lockfile must say it twice too.
+  const recorded = recordedVersions();
+  const missing = recorded.versions.filter(([, v]) => typeof v !== "string" || v === "");
+  check(
+    "package.json and package-lock.json each record a version",
+    recorded.errors.length === 0 && missing.length === 0,
+    [...recorded.errors, ...missing.map(([where]) => where + " is missing")].join("; "),
+  );
+  check(
+    "package.json, package-lock.json and its root package record the same version",
+    missing.length === 0 && new Set(recorded.versions.map(([, v]) => v)).size === 1,
+    recorded.versions.map(([where, v]) => `${where} = ${v ?? "<missing>"}`).join(", "),
+  );
+  if (failed > 0) {
+    throw new Error("the recorded package versions disagree: nothing is packed or installed");
+  }
 
   // --- the artifact must come from a fresh build ------------------------
   check(
