@@ -1,33 +1,28 @@
 import Link from "next/link";
+import { BlockHash, FullHash } from "@/components/hash";
+import { loadIdentity } from "@/components/identity";
+import { FailureCard, StateCard } from "@/components/states";
+import { getBlockWithHash } from "@/lib/blocks";
 import { stringifyExact } from "@/lib/exact-json";
 import { formatTimestamp } from "@/lib/format";
 import { parseHeight, U64_MAX } from "@/lib/height";
-import { getBlockByHeight, getBlockHeight, RpcError } from "@/lib/rpc";
-import type { Block } from "@/types/block";
+import { compareProducer, describeFailure, failureLogLine, PRODUCER_LABELS } from "@/lib/view";
 import { RawJson } from "./raw-json";
+
+export const dynamic = "force-dynamic";
 
 interface PageProps {
   params: Promise<{ height: string }>;
 }
 
-/** Server log only: the kind and code, never the node's message or URL. */
-function logFailure(err: unknown): void {
-  if (err instanceof RpcError) {
-    console.error(`explorer: ${err.method} ${err.kind}${err.code === undefined ? "" : ` ${err.code}`}`);
-  } else {
-    console.error("explorer: unexpected failure");
-  }
-}
+const BACK = { href: "/blocks", label: "Back to blocks" };
 
-function errorCard(title: string, message: string) {
+function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <>
-      <Link href="/" className="back-link">&larr; Back to blocks</Link>
-      <div className="error-card">
-        <h2>{title}</h2>
-        <p>{message}</p>
-      </div>
-    </>
+    <div className="detail-row">
+      <dt className="detail-label">{label}</dt>
+      <dd className="detail-value">{children}</dd>
+    </div>
   );
 }
 
@@ -36,80 +31,115 @@ export default async function BlockDetailPage({ params }: PageProps) {
   const parsed = parseHeight(heightParam);
 
   if (!parsed.ok) {
-    return errorCard(
-      "Invalid block height",
-      parsed.reason === "out-of-range"
-        ? `Block height must be at most ${U64_MAX}.`
-        : "Block height must be a non-negative integer, in decimal digits only.",
+    return (
+      <StateCard
+        title="Invalid block height"
+        message={
+          parsed.reason === "out-of-range"
+            ? `Block height must be at most ${U64_MAX}.`
+            : "Block height must be a non-negative integer, in decimal digits only."
+        }
+        back={BACK}
+      />
     );
   }
   const height = parsed.height;
 
-  // The tip first, so that a height not produced yet is "not found", and an
+  // The tip is read first, so a height not produced yet is "not found" and an
   // unreachable node is "unavailable": the node answers both with -32603.
-  let tip: bigint;
+  let read;
   try {
-    tip = await getBlockHeight();
+    read = await getBlockWithHash(height);
   } catch (err) {
-    logFailure(err);
-    return errorCard(
-      "Node unavailable",
-      `Could not fetch block at height ${height}. The node may be offline.`,
-    );
+    console.error(failureLogLine(err));
+    return <FailureCard failure={describeFailure(err)} back={BACK} />;
   }
-  if (height > tip) {
-    return errorCard(
-      "Block not found",
-      `There is no block at height ${height}. The chain tip is at height ${tip}.`,
+  if (!read.found) {
+    return (
+      <StateCard
+        title="Block not found"
+        message={`There is no block at height ${height}. The chain tip is at height ${read.tip}.`}
+        back={BACK}
+      />
     );
   }
 
-  let block: Block;
-  try {
-    block = await getBlockByHeight(height);
-  } catch (err) {
-    logFailure(err);
-    const answered = err instanceof RpcError && (err.kind === "rpc-error" || err.kind === "malformed");
-    return errorCard(
-      answered ? "Block unavailable" : "Node unavailable",
-      answered
-        ? `The node could not serve block ${height}.`
-        : `Could not fetch block at height ${height}. The node may be offline.`,
-    );
-  }
+  const identity = await loadIdentity();
+  const { block, hash, tip } = read;
+  const { header } = block;
+  const check = compareProducer(height, header.producer, identity);
 
   return (
     <>
-      <Link href="/" className="back-link">&larr; Back to blocks</Link>
+      <Link href="/blocks" className="back-link">
+        &larr; Back to blocks
+      </Link>
 
       <h2 className="page-title">Block #{height.toString()}</h2>
 
-      <div className="detail-table">
-        <div className="detail-row">
-          <span className="detail-label">Height</span>
-          <span className="detail-value">{block.header.height.toString()}</span>
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">State Root</span>
-          <span className="detail-value">{block.header.state_root}</span>
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">Parent Hash</span>
-          <span className="detail-value">{block.header.parent_hash}</span>
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">Transactions Root</span>
-          <span className="detail-value">{block.header.transactions_root}</span>
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">Timestamp</span>
-          <span className="detail-value">{formatTimestamp(block.header.timestamp)}</span>
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">Transaction Count</span>
-          <span className="detail-value">{block.body.transactions.length}</span>
-        </div>
-      </div>
+      <dl className="detail-table">
+        <Row label="Height">{header.height.toString()}</Row>
+        <Row label="Block hash">
+          <BlockHash hash={hash} full />
+          {hash.status !== "OK" && (
+            <p className="detail-note">
+              {hash.reason === "inconsistent"
+                ? "The node's statements about this block's hash did not agree, so no hash is shown."
+                : "The hash could not be read from the node."}
+            </p>
+          )}
+        </Row>
+        <Row label="Parent hash">
+          <FullHash value={header.parent_hash} label="parent hash" />
+          {height > 0n && (
+            <p className="detail-note">
+              <Link href={`/block/${height - 1n}`}>Block #{(height - 1n).toString()}</Link>
+            </p>
+          )}
+        </Row>
+        <Row label="State root (not the block hash)">
+          <FullHash value={header.state_root} label="state root" />
+        </Row>
+        <Row label="Transactions root">
+          <FullHash value={header.transactions_root} label="transactions root" />
+        </Row>
+        <Row label="Timestamp (UTC)">{formatTimestamp(header.timestamp)}</Row>
+        <Row label="Producer">
+          <FullHash value={header.producer} label="producer address" />
+          <p className="detail-note">
+            <span className={`badge badge-${check === "MATCHES" ? "ok" : check === "DIFFERS" ? "error" : "neutral"}`} data-producer-check={check}>
+              <span aria-hidden="true">{check === "MATCHES" ? "=" : check === "DIFFERS" ? "≠" : "–"}</span>{" "}
+              {PRODUCER_LABELS[check]}
+            </span>
+          </p>
+        </Row>
+        <Row label="Producer signature">
+          <FullHash value={block.producer_signature} label="producer signature" />
+        </Row>
+        <Row label="Transactions">{block.body.transactions.length}</Row>
+      </dl>
+      <p className="page-note">
+        The authority check compares the block&apos;s producer with the authorities the node declares in its chain
+        information. It is a consistency check of the node&apos;s own statements, not a cryptographic verification of
+        this block.
+      </p>
+
+      <nav className="pager" aria-label="Neighbouring blocks">
+        {height > 0n ? (
+          <Link href={`/block/${height - 1n}`} rel="prev">
+            &larr; Block #{(height - 1n).toString()}
+          </Link>
+        ) : (
+          <span className="muted">Genesis block</span>
+        )}
+        {height < tip ? (
+          <Link href={`/block/${height + 1n}`} rel="next">
+            Block #{(height + 1n).toString()} &rarr;
+          </Link>
+        ) : (
+          <span className="muted">Chain tip</span>
+        )}
+      </nav>
 
       <RawJson data={stringifyExact(block, 2)} />
     </>

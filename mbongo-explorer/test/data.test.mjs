@@ -12,10 +12,14 @@ import * as rpc from "../.test-build/lib/rpc.js";
 import { ConcurrencyLimiter } from "../.test-build/lib/limiter.js";
 import { BoundedCache, MAX_CACHE_TTL_MS } from "../.test-build/lib/cache.js";
 import { readExpectedIdentity, ExplorerConfigError } from "../.test-build/lib/config.js";
-import { getChainIdentityStatus } from "../.test-build/lib/chain.js";
+import { getChainIdentityStatus as identityStatus } from "../.test-build/lib/chain.js";
 import { blockContents, getBlockWithHash, getRecentBlocks, normalizeBlock } from "../.test-build/lib/blocks.js";
 import { parseExact, stringifyExact } from "../.test-build/lib/exact-json.js";
 import { formatInteger, shortHash } from "../.test-build/lib/format.js";
+
+// Identity answers are cached per endpoint (EXP-2): each call here gets its own
+// cache, so one stub node's answer is never served for another's.
+const getChainIdentityStatus = (o) => identityStatus({ cache: new BoundedCache(), ...o });
 
 const vector = (p) => JSON.parse(readFileSync(new URL(`../../test-vectors/${p}`, import.meta.url), "utf8"));
 const CHAIN_INFO = vector("rpc/chain-info-rpc-v1.json");

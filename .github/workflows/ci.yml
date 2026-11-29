@@ -734,11 +734,21 @@ jobs:
 
       - name: Production build
         run: npm run build
+        env:
+          # Sentinels for the server-only identity settings (lib/config.ts),
+          # set while browser bundles are built so the scan below can prove
+          # neither value reaches them. Well-formed, and no real network's.
+          MBONGO_EXPECTED_CHAIN_ID: '0x5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e'
+          MBONGO_EXPECTED_GENESIS_HASH: '0x0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d'
 
       # The configured RPC address must stay on the server. Anything under
       # .next/static is sent to browsers.
       - name: No RPC address in browser bundles
         shell: bash
+        env:
+          # The same sentinels the production build ran with.
+          MBONGO_EXPECTED_CHAIN_ID: '0x5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e'
+          MBONGO_EXPECTED_GENESIS_HASH: '0x0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d0ddba11d'
         run: |
           set -euo pipefail
           test -d .next/static
@@ -753,6 +763,31 @@ jobs:
             fi
           done
           echo "scanned $files browser files: no RPC address, variable or write method"
+          # The server-only identity settings: neither their names nor the
+          # sentinel values reach browser code. Each value is matched in full,
+          # 64 hex digits in either case, so a chunk hash or public chain data
+          # (a node's real chain id) cannot match it by accident. The needles
+          # are letters, digits and underscores only, so they are safe as
+          # patterns. Fails closed: grep's exit 1 is "absent", 0 is a leak, and
+          # anything else is an error, never a pass.
+          for value in "$MBONGO_EXPECTED_CHAIN_ID" "$MBONGO_EXPECTED_GENESIS_HASH"; do
+            [[ "$value" =~ ^0x[0-9a-f]{64}$ ]] || { echo "::error::identity sentinel missing or malformed"; exit 1; }
+          done
+          leaks=0
+          for needle in MBONGO_EXPECTED_CHAIN_ID MBONGO_EXPECTED_GENESIS_HASH "${MBONGO_EXPECTED_CHAIN_ID#0x}" "${MBONGO_EXPECTED_GENESIS_HASH#0x}"; do
+            found=0
+            grep -rqi -- "$needle" .next/static || found=$?
+            if [ "$found" -eq 0 ]; then
+              echo "::error::server-only identity configuration found in a browser bundle: $needle"
+              grep -rli -- "$needle" .next/static
+              leaks=$((leaks + 1))
+            elif [ "$found" -ne 1 ]; then
+              echo "::error::the scan for $needle failed (grep exit $found)"
+              exit 1
+            fi
+          done
+          [ "$leaks" -eq 0 ] || exit 1
+          echo "scanned $files browser files: no expected-identity setting name or value"
 
       # next start against a local stub node: the existing routes render,
       # invalid heights are refused, a missing block and a down node are told

@@ -1,9 +1,11 @@
-// EXP-0 route check: the built Explorer (`npm run build` first) served by
+// Route check: the built Explorer (`npm run build` first) served by
 // `next start`, against a local stub node. No real node is contacted.
 //
-// It checks that the existing routes still render, that heights are strict,
-// that missing blocks and an unreachable node are told apart, and that the
-// Explorer sent the stub nothing but allow-listed read methods.
+// EXP-0: the routes render, heights are strict, missing blocks and an
+// unreachable node are told apart, and the stub receives only allow-listed read
+// methods. EXP-2: the network badge in each identity state, the overview,
+// /blocks pagination, block details with the producer check, a hash that cannot
+// be established, the busy state, responsive and accessible markup.
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -15,27 +17,35 @@ const PORT = Number(process.env.EXPLORER_TEST_PORT ?? 27391);
 const TIP = 3n;
 const READ = new Set(["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
 const H = (b) => "0x" + b.repeat(32);
+const CHAIN_ID = H("2f");
+const AUTHORITY = H("33");
+const OTHER_PRODUCER = H("34");
 
 const seen = [];
 // A chain the node states consistently: block h is HASH(h), and its parent is
-// HASH(h - 1). State roots are distinct values that must never be shown as hashes.
+// HASH(h - 1). State roots are distinct values that must never be shown as
+// hashes. Block 2 has a producer that is not the declared authority.
 const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
 const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
+
+// What a test may change: the genesis hash get_chain_info reports, and a delay.
+const node = { genesis: HASH(0n), delayMs: 0 };
 
 const stub = createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
-  req.on("end", () => {
+  req.on("end", async () => {
     const m = /"method":"([^"]*)"/.exec(body)?.[1] ?? "?";
     const id = /"id":(\d+)/.exec(body)?.[1] ?? "null";
     seen.push(m);
+    if (node.delayMs) await new Promise((r) => setTimeout(r, node.delayMs));
     const h = /"height":(\d+)/.exec(body)?.[1];
     let payload;
     if (m === "get_block_height") payload = `"result":${TIP}`;
     else if (m === "get_latest_block_hash") payload = `"result":"${HASH(TIP)}"`;
-    else if (m === "get_chain_info") payload = `"result":{"chain_id":"${H("2f")}","genesis_hash":"${HASH(0n)}","authorities":["${H("33")}"]}`;
+    else if (m === "get_chain_info") payload = `"result":{"chain_id":"${CHAIN_ID}","genesis_hash":"${node.genesis}","authorities":["${AUTHORITY}"]}`;
     else if (m === "get_block_by_height" && h !== undefined && BigInt(h) <= TIP) payload = `"result":${block(BigInt(h))}`;
     else if (m === "get_block_by_height") payload = `"error":{"code":-32603,"message":"internal backend error: block not found at height ${h}"}`;
     else payload = `"error":{"code":-32601,"message":"Method not found: ${m}"}`;
@@ -45,51 +55,132 @@ const stub = createServer((req, res) => {
 });
 
 let failed = 0;
+let checks = 0;
 function check(label, ok, detail = "") {
+  checks++;
   console.log(`  ${ok ? "ok  " : "FAIL"} ${label}${ok || !detail ? "" : " -- " + detail}`);
   if (!ok) failed++;
 }
 
 await new Promise((r) => stub.listen(0, "127.0.0.1", r));
 const stubUrl = `http://127.0.0.1:${stub.address().port}`;
-const next = spawn(
-  process.execPath,
-  [path.join(DIR, "node_modules", "next", "dist", "bin", "next"), "start", "-p", String(PORT), "-H", "127.0.0.1"],
-  { cwd: DIR, env: { ...process.env, MBONGO_RPC_URL: stubUrl }, stdio: ["ignore", "pipe", "pipe"] },
-);
-let serverLog = "";
-next.stdout.on("data", (d) => (serverLog += d));
-next.stderr.on("data", (d) => (serverLog += d));
-
 const base = `http://127.0.0.1:${PORT}`;
-async function page(p) {
-  const res = await fetch(base + p);
-  return { status: res.status, html: await res.text() };
-}
-const text = (html) => html.replace(/<!-- -->/g, "");
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-try {
+/** Starts `next start` with this identity configuration; returns a stop function. */
+async function startExplorer(identityEnv) {
+  const next = spawn(
+    process.execPath,
+    [path.join(DIR, "node_modules", "next", "dist", "bin", "next"), "start", "-p", String(PORT), "-H", "127.0.0.1"],
+    {
+      cwd: DIR,
+      env: { ...process.env, MBONGO_RPC_URL: stubUrl, MBONGO_EXPECTED_CHAIN_ID: "", MBONGO_EXPECTED_GENESIS_HASH: "", ...identityEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let serverLog = "";
+  next.stdout.on("data", (d) => (serverLog += d));
+  next.stderr.on("data", (d) => (serverLog += d));
+  const exited = new Promise((r) => next.once("exit", r));
   const deadline = Date.now() + 60_000;
   for (;;) {
     try {
       if ((await fetch(base + "/")).status === 200) break;
     } catch {}
     if (Date.now() > deadline) throw new Error("next start did not come up:\n" + serverLog);
-    await new Promise((r) => setTimeout(r, 300));
+    await wait(300);
   }
+  return {
+    log: () => serverLog,
+    stop: async () => {
+      next.kill();
+      await exited;
+    },
+  };
+}
+
+async function page(p) {
+  const res = await fetch(base + p);
+  return { status: res.status, html: await res.text() };
+}
+const text = (html) => html.replace(/<!-- -->/g, "");
+const short = (x) => `${x.slice(0, 10)}…${x.slice(-8)}`;
+const badge = (html) => /data-identity="([A-Z]+)"/.exec(html)?.[1];
+// Heights as rendered cell text, `>#3<`, each present and in this order: a bare
+// "#0" would also match a colour such as #000 in the framework's own styles.
+const inOrder = (t, heights) => {
+  const at = heights.map((h) => t.indexOf(`>#${h}<`));
+  return at.every((i, k) => i >= 0 && (k === 0 || i > at[k - 1]));
+};
+
+let explorer;
+try {
+  // ── Verified: the stub's chain id is the configured one ────────────────
+  explorer = await startExplorer({ MBONGO_EXPECTED_CHAIN_ID: CHAIN_ID });
   console.log(`explorer route check (next start on ${PORT}, stub node at tip ${TIP})`);
+  console.log(" configured identity matches the node");
 
   let r = await page("/");
-  check("/ renders the tip height", r.status === 200 && text(r.html).includes(">3<") && r.html.includes("Current Block Height"));
-  check("/ lists the 4 blocks, newest first", ["#3", "#2", "#1", "#0"].every((s) => text(r.html).includes(s)) && text(r.html).indexOf("#3") < text(r.html).indexOf("#0"));
-  const short = (x) => `${x.slice(0, 10)}…${x.slice(-8)}`;
-  check("/ shows each block hash the node states", [0n, 1n, 2n, 3n].every((h) => r.html.includes(HASH(h)) && text(r.html).includes(short(HASH(h)))));
+  let t = text(r.html);
+  check("/ renders the tip height", r.status === 200 && t.includes(">3<") && t.includes("Current block height"));
+  check("/ lists the 4 blocks, newest first", inOrder(t, [3, 2, 1, 0]));
+  check("/ shows each block hash the node states", [0n, 1n, 2n, 3n].every((h) => r.html.includes(HASH(h)) && t.includes(short(HASH(h)))));
   check("/ never shows a state root as a hash", [0n, 1n, 2n, 3n].every((h) => !r.html.includes(STATE(h))));
+  check("/ badge is Verified, and the old devnet tag is gone", badge(r.html) === "VERIFIED" && t.includes("Verified") && !t.includes(">devnet<"));
+  check("/ shows the tip hash in full, with a copy control", t.includes(`>${HASH(TIP)}</code>`) && r.html.includes('aria-label="Copy block hash"'));
+  check("/ shows the latest producer and block time", t.includes(`>${AUTHORITY}</code>`) && t.includes("2023-11-14 22:13:23 UTC"));
+  check("/ shows the network status with its explanation", t.includes("Network status") && t.includes("chain ID matches the configured network"));
+  check("/ invents no statistics", !/peers|throughput|TPS|block time avg|interval/i.test(t));
+  check(
+    "/ table is a labelled, focusable scroll region with header cells",
+    /class="table-scroll" role="region" aria-label="[^"]+" tabindex="0"/.test(r.html) &&
+      r.html.includes("<caption") &&
+      r.html.includes('scope="col"') &&
+      r.html.includes('scope="row"'),
+  );
+  check(
+    "/ has a viewport, a skip link, navigation and a main landmark",
+    r.html.includes('name="viewport" content="width=device-width, initial-scale=1"') &&
+      r.html.includes('href="#content"') &&
+      r.html.includes('aria-label="Main"') &&
+      r.html.includes('<main id="content"'),
+  );
+  check("/ links every block to its page", [0n, 1n, 2n, 3n].every((h) => r.html.includes(`href="/block/${h}"`)));
+
+  r = await page("/blocks");
+  t = text(r.html);
+  check("/blocks lists the chain newest first, at the current tip", t.includes("Blocks 3 to 0") && inOrder(t, [3, 2, 1, 0]));
+  check("/blocks shows block hashes, never state roots", [0n, 1n, 2n, 3n].every((h) => r.html.includes(HASH(h)) && !r.html.includes(STATE(h))));
+  check("/blocks at genesis offers no older or newer page", !r.html.includes('rel="next"') && !r.html.includes('rel="prev"') && r.html.includes('aria-label="Pagination"'));
+  r = await page("/blocks?tip=2&page=0");
+  t = text(r.html);
+  check("/blocks?tip=2 keeps its snapshot and reports the newer block", t.includes("Blocks 2 to 0") && inOrder(t, [2, 1, 0]) && !t.includes(">#3<") && t.includes("1 newer block has been produced"));
+  r = await page("/blocks?tip=9");
+  check("/blocks above the tip is unavailable", text(r.html).includes("Page unavailable") && text(r.html).includes("tip at height 3"));
+  r = await page("/blocks?page=1");
+  check("/blocks past block 0 is not found", text(r.html).includes("Page not found"));
+  for (const bad of ["page=abc", "tip=-1", "tip=18446744073709551616", "page=1&page=2"]) {
+    r = await page(`/blocks?${bad}`);
+    check(`/blocks?${bad} is an invalid page`, text(r.html).includes("Invalid page"));
+  }
 
   r = await page("/block/0");
-  check("/block/0 renders the genesis block", r.status === 200 && text(r.html).includes("Block #0") && r.html.includes("genesis"));
+  t = text(r.html);
+  check("/block/0 renders the genesis block", r.status === 200 && t.includes("Block #0") && t.includes("genesis"));
+  check("/block/0 has no producer to compare", t.includes("Not applicable: the genesis block has no producer"));
   r = await page("/block/3");
-  check("/block/3 renders the tip block with its raw JSON control", text(r.html).includes("Block #3") && r.html.includes("raw JSON"));
+  t = text(r.html);
+  check("/block/3 renders the tip block with its raw JSON control", t.includes("Block #3") && t.includes("raw JSON"));
+  check("/block/3 shows its hash in full, and the parent hash", t.includes(`>${HASH(3n)}</code>`) && t.includes(`>${HASH(2n)}</code>`));
+  check("/block/3 labels the state root as not the block hash", t.includes("State root (not the block hash)") && t.includes(`>${STATE(3n)}</code>`));
+  check("/block/3 producer matches the declared authority", t.includes("Matches declared authority") && r.html.includes('data-producer-check="MATCHES"'));
+  check("/block/3 shows the producer signature", t.includes("Producer signature") && t.includes(`0x${"44".repeat(64)}`));
+  check(
+    "/block/3 calls the check consistency, never cryptographic verification",
+    t.includes("not a cryptographic verification") && !/cryptographically verified|signature verified/i.test(t),
+  );
+  r = await page("/block/2");
+  check("/block/2 producer differs from the declared authority", text(r.html).includes("Differs from declared authority"));
 
   for (const bad of ["12abc", "1e3", "-1", "0x1", "%20"]) {
     r = await page(`/block/${bad}`);
@@ -101,24 +192,79 @@ try {
   check("/block/u64::MAX is valid, and not found here", text(r.html).includes("Block not found") && text(r.html).includes("18446744073709551615"));
   r = await page("/block/4");
   check("/block/4 above the tip is not found", text(r.html).includes("Block not found") && text(r.html).includes("tip is at height 3"));
+  check("no node message text reached a page", !r.html.includes("internal backend error"));
+
+  // A genesis hash the node's chain information contradicts: block 0's hash
+  // cannot be established, and nothing stands in for it.
+  node.genesis = HASH(99n);
+  await wait(2_100); // the recent-blocks cache (lib/cache.ts) expires
+  r = await page("/block/0");
+  t = text(r.html);
+  check("/block/0 with a contradicted genesis hash shows Hash unavailable", t.includes("Hash unavailable") && !r.html.includes(HASH(0n)) && t.includes("did not agree"));
+  r = await page("/");
+  t = text(r.html);
+  check("/ shows Hash unavailable for block 0, never its state root", t.includes("Hash unavailable") && !r.html.includes(STATE(0n)));
+  node.genesis = HASH(0n);
+
+  // Too many reads at once: the process-wide limiter (2 running, 8 waiting)
+  // refuses the excess at once, and those pages say the Explorer is busy.
+  node.delayMs = 100;
+  const burst = await Promise.all(Array.from({ length: 14 }, () => page("/block/1")));
+  node.delayMs = 0;
+  const busy = burst.filter((p) => text(p.html).includes("Explorer busy")).length;
+  const served = burst.filter((p) => text(p.html).includes("Block #1")).length;
+  check(`a burst of 14 reads: some served, the excess busy (${served} served, ${busy} busy)`, busy > 0 && served > 0 && busy + served === 14);
+  check("busy pages carry no internal detail", burst.every((p) => !/127\.0\.0\.1|MBONGO_|-32603/.test(text(p.html))));
 
   const forbidden = seen.filter((m) => !READ.has(m));
   check("only allow-listed read methods reached the node", seen.length > 0 && forbidden.length === 0, forbidden.join(","));
-  check("no node message text reached a page", !r.html.includes("internal backend error"));
 
+  // ── Node down ───────────────────────────────────────────────────────────
   await new Promise((res) => stub.close(res));
   stub.closeAllConnections?.();
   r = await page("/block/1");
   check("/block/1 with the node down is unavailable", text(r.html).includes("Node unavailable"));
-  // Recent blocks are cached for up to 2 s (lib/cache.ts): wait that out, so
-  // the page has to ask the node again.
-  await new Promise((res) => setTimeout(res, 2_100));
+  // The recent-blocks and identity caches hold good answers for up to 2 s:
+  // wait that out, so the page has to ask the node again.
+  await wait(2_100);
   r = await page("/");
-  check("/ with the node down is unavailable", text(r.html).includes("Node unavailable"));
+  check("/ with the node down is unavailable", text(r.html).includes("Node unavailable") && badge(r.html) === "UNAVAILABLE");
+  r = await page("/blocks");
+  check("/blocks with the node down is unavailable", text(r.html).includes("Node unavailable"));
+  await explorer.stop();
+  explorer = undefined;
+  await new Promise((r) => stub.listen(Number(new URL(stubUrl).port), "127.0.0.1", r));
+
+  // ── The other identity states, each on a fresh process ──────────────────
+  const scenarios = [
+    { name: "no identity configured", env: {}, status: "UNVERIFIED", label: "Unverified", producer: "Matches declared authority" },
+    { name: "another chain id configured", env: { MBONGO_EXPECTED_CHAIN_ID: H("3f") }, status: "MISMATCH", label: "Chain mismatch", producer: "Authority unavailable" },
+    { name: "a malformed chain id configured", env: { MBONGO_EXPECTED_CHAIN_ID: "0x1234" }, status: "MISCONFIGURED", label: "Configuration error", producer: "Authority unavailable" },
+  ];
+  for (const s of scenarios) {
+    explorer = await startExplorer(s.env);
+    console.log(` ${s.name}`);
+    r = await page("/");
+    t = text(r.html);
+    check(`/ badge is ${s.label}`, badge(r.html) === s.status && t.includes(s.label));
+    check(`/ is never Verified here`, !t.includes(">Verified<") && !r.html.includes("badge-ok"));
+    if (s.status === "MISMATCH") check("/ warns that the node is on another chain", t.includes("not on the configured network"));
+    if (s.status === "MISCONFIGURED") {
+      check("/ names no configuration value or variable", !r.html.includes("0x1234") && !r.html.includes("MBONGO_"));
+      check("/ is not reported as a mismatch", !t.includes("Chain mismatch"));
+    }
+    r = await page("/block/3");
+    check(`/block/3 producer check: ${s.producer}`, text(r.html).includes(s.producer));
+    await explorer.stop();
+    explorer = undefined;
+  }
+
+  const forbiddenAll = seen.filter((m) => !READ.has(m));
+  check("across every scenario, only read methods reached the node", forbiddenAll.length === 0, forbiddenAll.join(","));
 } finally {
-  next.kill();
+  await explorer?.stop();
   stub.close();
 }
 
-console.log(failed ? `\nexplorer route check FAILED (${failed})` : "\nexplorer route check passed");
+console.log(failed ? `\nexplorer route check FAILED (${failed} of ${checks})` : `\nexplorer route check passed (${checks} checks)`);
 process.exit(failed ? 1 : 0);

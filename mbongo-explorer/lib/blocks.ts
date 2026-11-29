@@ -320,8 +320,24 @@ export async function getRecentBlocks(count = MAX_RECENT_BLOCKS, options: DataOp
   if (hit !== undefined) return hit;
 
   const tip = await getBlockHeight(options);
+  const result = await readRange(tip, count, tip, options);
+  const recent: RecentBlocks = { tip, blocks: result };
+
+  if (result.every((b) => b.hash.status === "OK")) {
+    cache.set(key, recent, approximateSize(recent, cache.limits.maxEntryBytes + 1));
+  }
+  return recent;
+}
+
+/**
+ * Blocks `top` down to `top - count + 1` (never below 0), newest first, with
+ * their hashes, given the chain tip `currentTip >= top`. Blocks are read at
+ * most 2 at a time. The top block's hash comes from block `top + 1` when
+ * there is one, else from the tip check.
+ */
+async function readRange(top: bigint, count: number, currentTip: bigint, options: RpcOptions): Promise<BlockWithHash[]> {
   const heights: bigint[] = [];
-  for (let h = tip; heights.length < count; h--) {
+  for (let h = top; heights.length < count; h--) {
     heights.push(h);
     if (h === 0n) break;
   }
@@ -330,17 +346,75 @@ export async function getRecentBlocks(count = MAX_RECENT_BLOCKS, options: DataOp
   const result: BlockWithHash[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const h = heights[i];
-    // blocks[i - 1] is block h + 1 (newest first).
-    let hashResult = i === 0 ? await tipHash(tip, options) : hashFromSuccessor(h, blocks[i - 1]);
+    let hashResult: BlockHashResult;
+    if (i > 0) {
+      // blocks[i - 1] is block h + 1 (newest first).
+      hashResult = hashFromSuccessor(h, blocks[i - 1]);
+    } else if (top < currentTip) {
+      try {
+        hashResult = hashFromSuccessor(h, await blockAt(h + 1n, options));
+      } catch (err) {
+        hashResult = asHashFailure(err);
+      }
+    } else {
+      hashResult = await tipHash(top, options);
+    }
     if (h === 0n) hashResult = await checkGenesis(hashResult, options);
     result.push({ block: blocks[i], hash: hashResult });
   }
-  const recent: RecentBlocks = { tip, blocks: result };
+  return result;
+}
 
-  if (result.every((b) => b.hash.status === "OK")) {
-    cache.set(key, recent, approximateSize(recent, cache.limits.maxEntryBytes + 1));
-  }
-  return recent;
+// ── Pages of blocks, against a snapshot tip ──────────────────────────────
+
+/** The most blocks one page holds. */
+export const BLOCKS_PAGE_SIZE = 20;
+
+export type BlockPage =
+  | {
+      status: "OK";
+      /** The tip the page numbering is fixed to. */
+      snapshot: bigint;
+      /** The chain tip when the page was read; at least `snapshot`. */
+      currentTip: bigint;
+      page: bigint;
+      /** Newest first: `snapshot - 20 × page` down, at most 20, never below 0. */
+      blocks: BlockWithHash[];
+      /** Page `page + 1` exists: this page does not reach block 0. */
+      hasOlder: boolean;
+    }
+  /** The snapshot is above the chain tip: no such page on this node. */
+  | { status: "AHEAD"; snapshot: bigint; currentTip: bigint }
+  /** Page `page` starts below block 0. */
+  | { status: "OUT_OF_RANGE"; snapshot: bigint; currentTip: bigint; page: bigint };
+
+/**
+ * Page `page` (0 is newest) of the chain as it stood at `snapshot` (the current
+ * tip when `undefined`): blocks
+ * `snapshot - 20 × page` down to `snapshot - 20 × page - 19`, never below 0.
+ *
+ * The heights depend only on `snapshot` and `page`, never on the current tip,
+ * so a chain that grows between two pages neither repeats nor skips a height.
+ * All arithmetic is `bigint`, so it holds up to `u64::MAX`.
+ *
+ * @throws {RangeError} a negative or out-of-range argument.
+ * @throws {RpcError} the tip or a block could not be read.
+ */
+export async function getBlockPage(
+  requested: bigint | undefined,
+  page: bigint,
+  options: RpcOptions = {},
+): Promise<BlockPage> {
+  if (requested !== undefined && (requested < 0n || requested > U64_MAX)) throw new RangeError("snapshot must be a u64");
+  if (page < 0n || page > U64_MAX) throw new RangeError("page must be a u64");
+  const currentTip = await getBlockHeight(options);
+  const snapshot = requested ?? currentTip;
+  if (snapshot > currentTip) return { status: "AHEAD", snapshot, currentTip };
+  const top = snapshot - BigInt(BLOCKS_PAGE_SIZE) * page;
+  if (top < 0n) return { status: "OUT_OF_RANGE", snapshot, currentTip, page };
+  const blocks = await readRange(top, BLOCKS_PAGE_SIZE, currentTip, options);
+  const bottom = blocks[blocks.length - 1].block.header.height;
+  return { status: "OK", snapshot, currentTip, page, blocks, hasOlder: bottom > 0n };
 }
 
 // ── Contents, through the SDK's pure helpers ─────────────────────────────

@@ -14,10 +14,16 @@
  * Only `get_chain_info`, an allow-listed read method, is called. A network
  * failure is `UNAVAILABLE` and never `MISMATCH`: a wrong network and an
  * unreachable one are different facts.
+ *
+ * Cache. `VERIFIED` and `UNVERIFIED` answers are kept for at most 2 s, keyed
+ * by the endpoint and the configured identity, so two nodes or two
+ * configurations never share an answer. `MISMATCH`, `UNAVAILABLE` and
+ * `MISCONFIGURED` are never stored: each request asks again.
  */
 
+import { BoundedCache, DEFAULT_CACHE_LIMITS } from "./cache";
 import { ExplorerConfigError, readExpectedIdentity } from "./config";
-import { getChainInfo, RpcError, type RpcFailure, type RpcOptions } from "./rpc";
+import { getChainInfo, rpcEndpoint, RpcError, type RpcFailure, type RpcOptions } from "./rpc";
 
 export interface ReportedChain {
   chainId: string;
@@ -35,7 +41,11 @@ export type ChainIdentityStatus =
 export interface ChainOptions extends RpcOptions {
   /** For tests: the environment to read instead of `process.env`. */
   env?: Record<string, string | undefined>;
+  /** For tests: the cache to use instead of the process-wide one. */
+  cache?: BoundedCache<ChainIdentityStatus>;
 }
+
+const identityCache = new BoundedCache<ChainIdentityStatus>(DEFAULT_CACHE_LIMITS);
 
 export async function getChainIdentityStatus(options: ChainOptions = {}): Promise<ChainIdentityStatus> {
   let expected;
@@ -46,6 +56,33 @@ export async function getChainIdentityStatus(options: ChainOptions = {}): Promis
     throw err;
   }
 
+  let key: string;
+  try {
+    key = [
+      rpcEndpoint(options),
+      expected.configured ? expected.chainId : "",
+      expected.configured ? (expected.genesisHash ?? "") : "",
+      "identity",
+    ].join("|");
+  } catch (err) {
+    if (err instanceof RpcError) return { status: "UNAVAILABLE", reason: err.kind };
+    throw err;
+  }
+  const cache = options.cache ?? identityCache;
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  const status = await askNode(expected, options);
+  if (status.status === "VERIFIED" || status.status === "UNVERIFIED") {
+    // 32-byte hex strings: a few hundred bytes, whatever the authority count.
+    cache.set(key, status, 256 + 80 * status.authorities.length);
+  }
+  return status;
+}
+
+async function askNode(
+  expected: ReturnType<typeof readExpectedIdentity>,
+  options: ChainOptions,
+): Promise<ChainIdentityStatus> {
   let info;
   try {
     info = await getChainInfo(options);
