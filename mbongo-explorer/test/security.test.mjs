@@ -1,7 +1,7 @@
 // EXP-0 security boundary: the read-only RPC allow-list, timeouts, safe
 // errors, exact integers and strict height input.
 //
-// Runs against lib/ compiled to .test-build/ (`npm test` compiles first), with
+// Runs against lib/ compiled to .test-build/ as ESM (`npm test` compiles first), with
 // a stub fetch or a local HTTP server. No real node is contacted.
 
 import { test } from "node:test";
@@ -9,13 +9,11 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { gzipSync } from "node:zlib";
-import { createRequire } from "node:module";
 
-const require = createRequire(import.meta.url);
-const rpc = require("../.test-build/lib/rpc.js");
-const { parseHeight, U64_MAX } = require("../.test-build/lib/height.js");
-const { parseExact, stringifyExact } = require("../.test-build/lib/exact-json.js");
-const { formatTimestamp } = require("../.test-build/lib/format.js");
+import * as rpc from "../.test-build/lib/rpc.js";
+import { parseHeight, U64_MAX } from "../.test-build/lib/height.js";
+import { parseExact, stringifyExact } from "../.test-build/lib/exact-json.js";
+import { formatTimestamp } from "../.test-build/lib/format.js";
 
 const URL = "http://127.0.0.1:1"; // never reached: every network test injects fetch or a local server
 const H = (b) => "0x" + b.repeat(32);
@@ -112,6 +110,7 @@ test("no export passes an arbitrary method through", () => {
     "DEFAULT_TIMEOUT_MS",
     "MAX_RPC_RESPONSE_BYTES",
     "READ_METHODS",
+    "RPC_LIMITER",
     "RpcError",
     "getBlockByHeight",
     "getBlockHeight",
@@ -119,6 +118,7 @@ test("no export passes an arbitrary method through", () => {
     "getLatestBlockHash",
     "ping",
     "rpcCall",
+    "rpcEndpoint",
   ]);
   // rpcCall is the only one that takes a method name, and it checks the allow-list.
   assert.equal(rpc.rpcCall.length, 2);

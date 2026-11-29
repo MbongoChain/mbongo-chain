@@ -7,10 +7,11 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test test/security.test.mjs",
+    "test": "tsc -p tsconfig.test.json && node --import ./test/esm-test-build.mjs --test test/security.test.mjs test/data.test.mjs",
     "test:routes": "node test/routes.mjs"
   },
   "dependencies": {
+    "@mbongo/sdk": "file:../sdk/typescript",
     "next": "15.5.29",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -22,6 +23,6 @@
     "typescript": "^5.6.3"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.19.0"
   }
 }

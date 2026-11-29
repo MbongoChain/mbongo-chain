@@ -657,9 +657,11 @@ jobs:
   # use a stub fetch and local servers, and the route check serves the built
   # app against a local stub node. The build itself makes no RPC call.
   #
-  # The Explorer depends on nothing outside mbongo-explorer/: no SDK link, no
-  # shared vectors. Like every job here, this one runs on every pull request
-  # and push to dev.
+  # The Explorer uses the repository's own SDK, linked as
+  # "file:../sdk/typescript" (unpublished, so never fetched from a registry):
+  # the SDK is installed and built first, and npm does not install a linked
+  # package's dependencies for it. Its tests also read test-vectors/. Like every
+  # job here, this one runs on every pull request and push to dev.
   explorer:
     name: Mbongo Explorer (Node ${{ matrix.node-version }})
     runs-on: ubuntu-24.04
@@ -675,8 +677,8 @@ jobs:
       fail-fast: false
       matrix:
         node-version:
-          # The floor the Explorer declares (engines >=20.0.0), tested at the
-          # same exact patch as the SDK job, and the current line.
+          # The floor the Explorer declares (engines >=20.19.0, the SDK's), at
+          # the same exact patch as the SDK job, and the current line.
           - '20.19.0'
           - '24'
 
@@ -706,11 +708,21 @@ jobs:
             console.log("runtime confirmed: " + got + " (requested " + want + ")");
           ' '${{ matrix.node-version }}'
 
+      # The linked SDK first: its own dependencies, then dist/, which the
+      # Explorer imports.
+      - name: Install SDK dependencies
+        run: npm ci
+        working-directory: sdk/typescript
+
+      - name: Build SDK
+        run: npm run build
+        working-directory: sdk/typescript
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Lockfile unchanged by npm ci
-        run: git diff --exit-code -- package-lock.json
+      - name: Lockfiles unchanged by npm ci
+        run: git diff --exit-code -- package-lock.json ../sdk/typescript/package-lock.json
 
       - name: Typecheck
         run: npm run typecheck

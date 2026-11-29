@@ -17,8 +17,12 @@ const READ = new Set(["ping", "get_block_height", "get_latest_block_hash", "get_
 const H = (b) => "0x" + b.repeat(32);
 
 const seen = [];
+// A chain the node states consistently: block h is HASH(h), and its parent is
+// HASH(h - 1). State roots are distinct values that must never be shown as hashes.
+const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
+const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${H("00")}","state_root":"${H("1" + h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
 
 const stub = createServer((req, res) => {
   let body = "";
@@ -30,6 +34,8 @@ const stub = createServer((req, res) => {
     const h = /"height":(\d+)/.exec(body)?.[1];
     let payload;
     if (m === "get_block_height") payload = `"result":${TIP}`;
+    else if (m === "get_latest_block_hash") payload = `"result":"${HASH(TIP)}"`;
+    else if (m === "get_chain_info") payload = `"result":{"chain_id":"${H("2f")}","genesis_hash":"${HASH(0n)}","authorities":["${H("33")}"]}`;
     else if (m === "get_block_by_height" && h !== undefined && BigInt(h) <= TIP) payload = `"result":${block(BigInt(h))}`;
     else if (m === "get_block_by_height") payload = `"error":{"code":-32603,"message":"internal backend error: block not found at height ${h}"}`;
     else payload = `"error":{"code":-32601,"message":"Method not found: ${m}"}`;
@@ -76,6 +82,9 @@ try {
   let r = await page("/");
   check("/ renders the tip height", r.status === 200 && text(r.html).includes(">3<") && r.html.includes("Current Block Height"));
   check("/ lists the 4 blocks, newest first", ["#3", "#2", "#1", "#0"].every((s) => text(r.html).includes(s)) && text(r.html).indexOf("#3") < text(r.html).indexOf("#0"));
+  const short = (x) => `${x.slice(0, 10)}…${x.slice(-8)}`;
+  check("/ shows each block hash the node states", [0n, 1n, 2n, 3n].every((h) => r.html.includes(HASH(h)) && text(r.html).includes(short(HASH(h)))));
+  check("/ never shows a state root as a hash", [0n, 1n, 2n, 3n].every((h) => !r.html.includes(STATE(h))));
 
   r = await page("/block/0");
   check("/block/0 renders the genesis block", r.status === 200 && text(r.html).includes("Block #0") && r.html.includes("genesis"));
@@ -101,6 +110,9 @@ try {
   stub.closeAllConnections?.();
   r = await page("/block/1");
   check("/block/1 with the node down is unavailable", text(r.html).includes("Node unavailable"));
+  // Recent blocks are cached for up to 2 s (lib/cache.ts): wait that out, so
+  // the page has to ask the node again.
+  await new Promise((res) => setTimeout(res, 2_100));
   r = await page("/");
   check("/ with the node down is unavailable", text(r.html).includes("Node unavailable"));
 } finally {

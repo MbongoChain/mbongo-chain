@@ -19,6 +19,7 @@
 import type { Block } from "../types/block";
 import { parseExact, stringifyExact, type ExactJson } from "./exact-json";
 import { U64_MAX } from "./height";
+import { ConcurrencyLimiter, LimiterOverloadedError } from "./limiter";
 
 /** The read methods the Explorer may call. Nothing else is ever sent. */
 export const READ_METHODS = Object.freeze([
@@ -63,7 +64,9 @@ export type RpcFailure =
   /** The node answered with a JSON-RPC error object (see `code`). */
   | "rpc-error"
   /** The answer is not the JSON-RPC response this request expects. */
-  | "malformed";
+  | "malformed"
+  /** Not sent: this process already has as many RPC calls running and waiting as it allows. */
+  | "overloaded";
 
 export class RpcError extends Error {
   constructor(
@@ -87,6 +90,8 @@ export interface RpcOptions {
   fetch?: typeof fetch;
   /** For tests: overrides `MAX_RPC_RESPONSE_BYTES`. */
   maxResponseBytes?: number;
+  /** For tests: a limiter to use instead of the process-wide one. */
+  limiter?: ConcurrencyLimiter;
 }
 
 /**
@@ -151,6 +156,23 @@ async function readBounded(
 
 const allowed: ReadonlySet<string> = new Set(READ_METHODS);
 
+/**
+ * The process-wide limit on RPC calls: 2 running, 8 waiting, the rest refused
+ * as `overloaded`. A call keeps its own timeout while it waits, and leaves the
+ * queue when that timeout fires. See `lib/limiter.ts` for what this does not
+ * protect.
+ */
+export const RPC_LIMITER = new ConcurrencyLimiter(2, 8);
+
+/**
+ * The endpoint calls go to, for keys that must not mix data from two nodes.
+ *
+ * @throws {RpcError} `refused`: the configured URL is not http or https.
+ */
+export function rpcEndpoint(options: RpcOptions = {}): string {
+  return endpoint("endpoint", options.url);
+}
+
 function endpoint(method: string, url: string | undefined): string {
   const raw = url ?? process.env.MBONGO_RPC_URL ?? DEFAULT_RPC_URL;
   let parsed: URL;
@@ -171,7 +193,8 @@ let nextId = 1;
  * Calls one allow-listed read method and returns its exact `result`.
  *
  * @throws {RpcError} `refused` before any request for a method outside
- * {@link READ_METHODS}; otherwise `unavailable`, `timeout`, `rpc-error` or
+ * {@link READ_METHODS}, and `overloaded` when this process has too many calls
+ * running and waiting; otherwise `unavailable`, `timeout`, `rpc-error` or
  * `malformed`.
  */
 export async function rpcCall(
@@ -202,7 +225,18 @@ export async function rpcCall(
   const abort = new AbortController();
   const signal = AbortSignal.any([timeout, abort.signal]);
 
+  // A slot first: the timeout already runs, so a call that waits too long
+  // leaves the queue as a timeout.
+  let release: () => void;
+  try {
+    release = await (options.limiter ?? RPC_LIMITER).acquire(signal);
+  } catch (err) {
+    if (err instanceof LimiterOverloadedError) throw new RpcError("overloaded", method);
+    throw new RpcError(timeout.aborted ? "timeout" : "unavailable", method);
+  }
+
   let res: Response;
+  let text: string;
   try {
     res = await doFetch(target, {
       method: "POST",
@@ -213,10 +247,16 @@ export async function rpcCall(
       signal,
     });
   } catch {
+    release();
     throw new RpcError(timeout.aborted ? "timeout" : "unavailable", method);
   }
+  try {
+    // The slot is held while the body is read: that is when memory is used.
+    text = await readBounded(res, limit, abort, timeout, method);
+  } finally {
+    release();
+  }
   const status = res.status;
-  const text = await readBounded(res, limit, abort, timeout, method);
 
   let response: ExactJson;
   try {
