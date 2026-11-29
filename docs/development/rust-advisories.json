@@ -140,17 +140,6 @@
       "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
     },
     {
-      "id": "RUSTSEC-2026-0037",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Denial of service in Quinn endpoints",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
       "id": "RUSTSEC-2026-0097",
       "kind": "unsound",
       "package": "rand",
@@ -242,17 +231,6 @@
       "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
     },
     {
-      "id": "RUSTSEC-2026-0185",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Remote memory exhaustion in quinn-proto from unbounded out-of-order stream reassembly",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
       "id": "RUSTSEC-2026-0190",
       "kind": "unsound",
       "package": "anyhow",
@@ -326,50 +304,6 @@
         "mbongo-node"
       ],
       "title": "h2 unbounded empty DATA frames",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
-      "id": "RUSTSEC-2026-0338",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Remote peer can panic quinn-proto with zero-length STREAM frames during unordered reads",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
-      "id": "RUSTSEC-2026-0339",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Unbounded growth of pending connection ID retirements in quinn-proto",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
-      "id": "RUSTSEC-2026-0340",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Peer minimum ACK delay can panic quinn-proto when ACK_FREQUENCY transmission is enabled",
-      "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
-    },
-    {
-      "id": "RUSTSEC-2026-0342",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Zero-length DATAGRAM frames bypass the receive buffer limit in quinn-proto",
       "status": "open",
       "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
     },
@@ -752,48 +686,6 @@
         "GHSA-5j98-2g5x-46v6"
       ],
       "path": "listed by libp2p-dns 0.41.1, which nothing compiles: the dns feature of libp2p 0.53.2 is not enabled"
-    },
-    {
-      "id": "RUSTSEC-2026-0523",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "MAX_STREAM_DATA frame can open streams beyond the stream limit",
-      "status": "open",
-      "decision": "Recorded on 2026-11-22 from the RustSec database at commit 8b75c83c (cargo-audit 0.22.2, dev 85818434). Not assessed, not accepted.",
-      "patched": [
-        ">= 0.11.19"
-      ],
-      "unaffected": [
-        "< 0.11.0"
-      ],
-      "aliases": [
-        "GHSA-53rm-773f-4q8c"
-      ],
-      "path": "listed by quinn 0.11.9 <- libp2p-quic 0.10.3, which nothing compiles"
-    },
-    {
-      "id": "RUSTSEC-2026-0524",
-      "kind": "vulnerability",
-      "package": "quinn-proto",
-      "version": "0.11.13",
-      "scope": "lock-only",
-      "reached_by": [],
-      "title": "Long Retry token can panic or exhaust memory in a QUIC client",
-      "status": "open",
-      "decision": "Recorded on 2026-11-22 from the RustSec database at commit 8b75c83c (cargo-audit 0.22.2, dev 85818434). Not assessed, not accepted.",
-      "patched": [
-        ">= 0.11.19"
-      ],
-      "unaffected": [
-        "< 0.11.0"
-      ],
-      "aliases": [
-        "GHSA-wppq-2f6r-wfvm"
-      ],
-      "path": "listed by quinn 0.11.9 <- libp2p-quic 0.10.3, which nothing compiles"
     },
     {
       "id": "RUSTSEC-2026-0525",
