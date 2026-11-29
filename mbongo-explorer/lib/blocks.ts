@@ -1,0 +1,375 @@
+/**
+ * The Explorer's block data layer, over the read-only RPC of `lib/rpc.ts`.
+ *
+ * Shapes. A block is normalized, strictly, into the SDK's `Block` type: every
+ * `u64` and `u128` stays a `bigint`, byte arrays become `number[]` only after a
+ * 0..255 range check, and hashes and signatures must be `0x` lowercase hex of
+ * their exact length. Anything else is `malformed`, never repaired.
+ *
+ * Block hashes. A block result carries no hash, and the node exposes no way to
+ * compute one here. A hash is therefore taken only from what the node states:
+ *
+ * - block n below the tip: the `parent_hash` of block n+1, which must report
+ *   height n+1;
+ * - the tip: `get_latest_block_hash`, accepted only if the height read after it
+ *   is still the same tip. If the tip moved on, block n+1's `parent_hash` is
+ *   used instead; if the height went back, nothing is accepted;
+ * - block 0: whichever of those applies, and it must equal the genesis hash
+ *   `get_chain_info` reports.
+ *
+ * Otherwise the hash is `HASH_UNAVAILABLE`, never guessed. These are the
+ * node's statements, cross-checked for consistency, not a cryptographic
+ * verification of block contents.
+ *
+ * Contents. ComputeTasks and AnchorReceipts are read with the SDK's pure helpers
+ * (`computeTasksInBlock`, `computeTaskId`, `receiptsInBlock`,
+ * `verifyReceiptSignature`). The SDK's network client is never used.
+ */
+
+import {
+  computeTaskId,
+  computeTasksInBlock,
+  receiptsInBlock,
+  verifyReceiptSignature,
+  type Block as ChainBlock,
+  type Transaction,
+  type TransactionPayload,
+  type TransactionType,
+  type WireComputeTask,
+  type WireReceipt,
+} from "@mbongo/sdk";
+
+import { BoundedCache, DEFAULT_CACHE_LIMITS } from "./cache";
+import type { ExactJson } from "./exact-json";
+import { U64_MAX } from "./height";
+import {
+  getBlockByHeight,
+  getBlockHeight,
+  getChainInfo,
+  getLatestBlockHash,
+  rpcEndpoint,
+  RpcError,
+  type RpcOptions,
+} from "./rpc";
+
+export type { ChainBlock };
+
+export type BlockHashResult =
+  | { status: "OK"; hash: string }
+  | { status: "HASH_UNAVAILABLE"; reason: "inconsistent" | "unavailable" };
+
+export interface BlockWithHash {
+  block: ChainBlock;
+  hash: BlockHashResult;
+}
+
+export interface RecentBlocks {
+  tip: bigint;
+  /** Newest first. */
+  blocks: BlockWithHash[];
+}
+
+export interface DataOptions extends RpcOptions {
+  /** For tests: the cache to use instead of the process-wide one. */
+  cache?: BoundedCache<RecentBlocks>;
+  /** For tests: the environment that keys the cache, instead of `process.env`. */
+  env?: Record<string, string | undefined>;
+}
+
+/** The most recent blocks one call returns. */
+export const MAX_RECENT_BLOCKS = 10;
+
+const U128_MAX = (1n << 128n) - 1n;
+const HASH = /^0x[0-9a-f]{64}$/;
+const SIGNATURE = /^0x[0-9a-f]{128}$/;
+const TX_TYPES: ReadonlySet<string> = new Set<TransactionType>(["Transfer", "ComputeTask", "Stake", "AnchorReceipt"]);
+
+// ── Normalization ────────────────────────────────────────────────────────
+
+function malformed(): never {
+  throw new RpcError("malformed", "get_block_by_height");
+}
+const object = (v: ExactJson | undefined): { [k: string]: ExactJson } =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? v : malformed();
+const hash = (v: ExactJson | undefined): string => (typeof v === "string" && HASH.test(v) ? v : malformed());
+const signature = (v: ExactJson | undefined): string =>
+  typeof v === "string" && SIGNATURE.test(v) ? v : malformed();
+const u64 = (v: ExactJson | undefined): bigint => (typeof v === "bigint" && v >= 0n && v <= U64_MAX ? v : malformed());
+const u128 = (v: ExactJson | undefined): bigint => (typeof v === "bigint" && v >= 0n && v <= U128_MAX ? v : malformed());
+const u8 = (v: ExactJson | undefined): number => (typeof v === "bigint" && v >= 0n && v <= 255n ? Number(v) : malformed());
+const bytes = (v: ExactJson | undefined, length?: number): number[] =>
+  Array.isArray(v) && (length === undefined || v.length === length) ? v.map((b) => u8(b)) : malformed();
+
+function receipt(v: ExactJson | undefined): WireReceipt {
+  const r = object(v);
+  return {
+    version: u8(r.version),
+    task_id: bytes(r.task_id, 32),
+    input_commitment: bytes(r.input_commitment, 32),
+    output_commitment: bytes(r.output_commitment, 32),
+    executor: hash(r.executor),
+    metadata: bytes(r.metadata),
+    signature: signature(r.signature),
+  };
+}
+
+function computeTask(v: ExactJson | undefined): WireComputeTask {
+  const t = object(v);
+  return {
+    version: u8(t.version),
+    submitter: hash(t.submitter),
+    executor: hash(t.executor),
+    salt: bytes(t.salt, 32),
+    input_commitment: bytes(t.input_commitment, 32),
+    execution_spec: bytes(t.execution_spec),
+  };
+}
+
+function payload(v: ExactJson | undefined): TransactionPayload {
+  if (v === "None") return "None";
+  const p = object(v);
+  const keys = Object.keys(p);
+  if (keys.length !== 1) malformed();
+  if (keys[0] === "AnchorReceipt") return { AnchorReceipt: receipt(p.AnchorReceipt) };
+  if (keys[0] === "ComputeTask") return { ComputeTask: computeTask(p.ComputeTask) };
+  return malformed();
+}
+
+function transaction(v: ExactJson): Transaction {
+  const t = object(v);
+  const type = t.tx_type;
+  if (typeof type !== "string" || !TX_TYPES.has(type)) malformed();
+  return {
+    tx_type: type as TransactionType,
+    sender: hash(t.sender),
+    receiver: hash(t.receiver),
+    amount: u128(t.amount),
+    nonce: u64(t.nonce),
+    payload: payload(t.payload),
+    signature: signature(t.signature),
+  };
+}
+
+/**
+ * A block as the node serves it, in the SDK's `Block` shape, exactly.
+ *
+ * @throws {RpcError} `malformed`: any field is missing, mistyped or out of range.
+ */
+export function normalizeBlock(value: ExactJson | undefined): ChainBlock {
+  const b = object(value);
+  const header = object(b.header);
+  const body = object(b.body);
+  if (!Array.isArray(body.transactions)) malformed();
+  return {
+    header: {
+      parent_hash: hash(header.parent_hash),
+      state_root: hash(header.state_root),
+      transactions_root: hash(header.transactions_root),
+      timestamp: u64(header.timestamp),
+      height: u64(header.height),
+      producer: hash(header.producer),
+    },
+    body: { transactions: body.transactions.map(transaction) },
+    producer_signature: signature(b.producer_signature),
+  };
+}
+
+/** Fetches and normalizes the block at `height`, which must report that height. */
+async function blockAt(height: bigint, options: RpcOptions): Promise<ChainBlock> {
+  const block = normalizeBlock((await getBlockByHeight(height, options)) as unknown as ExactJson);
+  if (block.header.height !== height) malformed();
+  return block;
+}
+
+// ── Hashes ───────────────────────────────────────────────────────────────
+
+const ok = (h: string): BlockHashResult => ({ status: "OK", hash: h });
+const unavailable = (reason: "inconsistent" | "unavailable"): BlockHashResult => ({
+  status: "HASH_UNAVAILABLE",
+  reason,
+});
+const asHashFailure = (err: unknown): BlockHashResult => {
+  if (err instanceof RpcError) return unavailable(err.kind === "malformed" ? "inconsistent" : "unavailable");
+  throw err;
+};
+
+/** The hash of block `height`, given its successor block. */
+function hashFromSuccessor(height: bigint, successor: ChainBlock): BlockHashResult {
+  return successor.header.height === height + 1n ? ok(successor.header.parent_hash) : unavailable("inconsistent");
+}
+
+/**
+ * The hash of the tip block at `tip`: `get_latest_block_hash`, if the tip did
+ * not move while it was read, else the next block's `parent_hash`.
+ */
+async function tipHash(tip: bigint, options: RpcOptions): Promise<BlockHashResult> {
+  try {
+    const latest = await getLatestBlockHash(options);
+    const after = await getBlockHeight(options);
+    // The height never decreases: if it was `tip` before and after, the hash
+    // read in between is the hash of the block at `tip`.
+    if (after === tip) return ok(latest);
+    if (after < tip) return unavailable("inconsistent");
+    return hashFromSuccessor(tip, await blockAt(tip + 1n, options));
+  } catch (err) {
+    return asHashFailure(err);
+  }
+}
+
+/** Block 0's hash must be the genesis hash the node reports. */
+async function checkGenesis(result: BlockHashResult, options: RpcOptions): Promise<BlockHashResult> {
+  if (result.status !== "OK") return result;
+  try {
+    const info = await getChainInfo(options);
+    return info.genesis_hash === result.hash ? result : unavailable("inconsistent");
+  } catch (err) {
+    return asHashFailure(err);
+  }
+}
+
+/** Runs `fn` over `items`, at most `limit` at a time, keeping order. */
+async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+/**
+ * The block at `height` and its hash, or `null` if `height` is above the tip.
+ *
+ * @throws {RpcError} the tip or the block itself could not be read. A hash
+ * that cannot be established is `HASH_UNAVAILABLE`, not an error.
+ */
+export async function getBlockWithHash(
+  height: bigint,
+  options: RpcOptions = {},
+): Promise<{ tip: bigint; found: false } | ({ tip: bigint; found: true } & BlockWithHash)> {
+  const tip = await getBlockHeight(options);
+  if (height > tip) return { tip, found: false };
+  const block = await blockAt(height, options);
+  let result: BlockHashResult;
+  if (height < tip) {
+    try {
+      result = hashFromSuccessor(height, await blockAt(height + 1n, options));
+    } catch (err) {
+      result = asHashFailure(err);
+    }
+  } else {
+    result = await tipHash(tip, options);
+  }
+  if (height === 0n) result = await checkGenesis(result, options);
+  return { tip, found: true, block, hash: result };
+}
+
+// ── Recent blocks, cached ────────────────────────────────────────────────
+
+const recentCache = new BoundedCache<RecentBlocks>(DEFAULT_CACHE_LIMITS);
+
+/** Keys never mix two endpoints, or two configured identities. */
+function cacheKey(kind: string, options: DataOptions): string {
+  const env = options.env ?? process.env;
+  return [
+    rpcEndpoint(options),
+    env.MBONGO_EXPECTED_CHAIN_ID ?? "",
+    env.MBONGO_EXPECTED_GENESIS_HASH ?? "",
+    kind,
+  ].join("|");
+}
+
+/**
+ * Approximate retained size of a value, in bytes, counting no further than
+ * `cap`: strings by length, other scalars as 8, plus a small overhead per
+ * container. Enough to keep the cache bounded without serializing anything.
+ */
+export function approximateSize(value: unknown, cap: number): number {
+  let total = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0 && total <= cap) {
+    const v = stack.pop();
+    if (typeof v === "string") total += v.length + 8;
+    else if (v === null || typeof v !== "object") total += 8;
+    else {
+      total += 16;
+      for (const child of Array.isArray(v) ? v : Object.values(v)) stack.push(child);
+    }
+  }
+  return total;
+}
+
+/**
+ * The `count` most recent blocks (at most 10), newest first, with their
+ * hashes. Blocks are read at most 2 at a time. The result is cached for up to
+ * 2 s, and only when every hash was established: an inconsistent read is
+ * returned, never stored.
+ */
+export async function getRecentBlocks(count = MAX_RECENT_BLOCKS, options: DataOptions = {}): Promise<RecentBlocks> {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_RECENT_BLOCKS) {
+    throw new RangeError(`count must be 1 to ${MAX_RECENT_BLOCKS}`);
+  }
+  const cache = options.cache ?? recentCache;
+  const key = cacheKey(`recent:${count}`, options);
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+
+  const tip = await getBlockHeight(options);
+  const heights: bigint[] = [];
+  for (let h = tip; heights.length < count; h--) {
+    heights.push(h);
+    if (h === 0n) break;
+  }
+  const blocks = await mapLimited(heights, 2, (h) => blockAt(h, options));
+
+  const result: BlockWithHash[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const h = heights[i];
+    // blocks[i - 1] is block h + 1 (newest first).
+    let hashResult = i === 0 ? await tipHash(tip, options) : hashFromSuccessor(h, blocks[i - 1]);
+    if (h === 0n) hashResult = await checkGenesis(hashResult, options);
+    result.push({ block: blocks[i], hash: hashResult });
+  }
+  const recent: RecentBlocks = { tip, blocks: result };
+
+  if (result.every((b) => b.hash.status === "OK")) {
+    cache.set(key, recent, approximateSize(recent, cache.limits.maxEntryBytes + 1));
+  }
+  return recent;
+}
+
+// ── Contents, through the SDK's pure helpers ─────────────────────────────
+
+const hex = (b: Uint8Array): string => "0x" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+export interface BlockContents {
+  tasks: { taskId: string; submitter: string; executor: string }[];
+  receipts: { taskId: string; executor: string; signatureValid: boolean }[];
+}
+
+/**
+ * The ComputeTasks and AnchorReceipts a block commits, with each task's
+ * derived `task_id` and each receipt's strict signature check.
+ *
+ * @throws the SDK's error, when a task or receipt cannot be decoded: the SDK
+ * fails rather than under-report a block.
+ */
+export function blockContents(block: ChainBlock): BlockContents {
+  return {
+    tasks: computeTasksInBlock(block).map((t) => ({
+      taskId: hex(computeTaskId(t)),
+      submitter: hex(t.submitter),
+      executor: hex(t.executor),
+    })),
+    receipts: receiptsInBlock(block).map((r) => ({
+      taskId: hex(r.taskId),
+      executor: hex(r.executor),
+      signatureValid: verifyReceiptSignature(r),
+    })),
+  };
+}
