@@ -7,6 +7,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -29,7 +31,7 @@ function stubFetch(results) {
     const sent = parseExact(init.body);
     const result = typeof results === "function" ? results(sent) : results[sent.method];
     if (result === undefined) throw new Error(`stub has no answer for ${sent.method}`);
-    return { status: 200, text: async () => `{"jsonrpc":"2.0","id":${sent.id},${result}}` };
+    return new Response(`{"jsonrpc":"2.0","id":${sent.id},${result}}`, { status: 200 });
   };
   return { fetch, calls };
 }
@@ -108,6 +110,7 @@ test("no export passes an arbitrary method through", () => {
   assert.deepEqual(exported, [
     "DEFAULT_RPC_URL",
     "DEFAULT_TIMEOUT_MS",
+    "MAX_RPC_RESPONSE_BYTES",
     "READ_METHODS",
     "RpcError",
     "getBlockByHeight",
@@ -225,7 +228,7 @@ test("RPC errors are safe: a kind and a code, never the node's text", async () =
   });
 
   // A non-JSON 500 with a body: unavailable, and the body is not carried.
-  const html = async () => ({ status: 502, text: async () => "<html>upstream 10.0.0.5 failed</html>" });
+  const html = async () => new Response("<html>upstream 10.0.0.5 failed</html>", { status: 502 });
   await assert.rejects(rpc.ping({ url: URL, fetch: html }), (e) => {
     assert.equal(e.kind, "unavailable");
     assert.ok(!e.message.includes("10.0.0.5"));
@@ -241,7 +244,7 @@ test("RPC errors are safe: a kind and a code, never the node's text", async () =
     `{"jsonrpc":"2.0","id":1,"result":1} trailing`,
   ];
   for (const text of cases) {
-    const f = async () => ({ status: 200, text: async () => text });
+    const f = async () => new Response(text, { status: 200 });
     await assert.rejects(rpc.getBlockHeight({ url: URL, fetch: f }), { kind: "malformed" }, text);
   }
 });
@@ -276,5 +279,202 @@ test("the exact parser keeps integers exact and object keys ordinary", () => {
   assert.equal(stringifyExact({ a: { b: [] } }, 2), JSON.stringify({ a: { b: [] } }, null, 2));
   for (const bad of ["", "{", "[1,]", "01", "1.", "tru", '"unterminated', "{} {}"]) {
     assert.throws(() => parseExact(bad), /invalid JSON/, bad);
+  }
+});
+
+// ── Bounded answers (MAX_RPC_RESPONSE_BYTES) ──────────────────────────
+//
+// A small limit is injected through `maxResponseBytes`, so no test allocates
+// anything near the real 64 MiB.
+
+const LIMIT = 1024;
+const reply = (id, result) => `{"jsonrpc":"2.0","id":${id},"result":${result}}`;
+/** A JSON-RPC answer padded with trailing spaces (valid JSON) to exactly `size` bytes. */
+const padded = (text, size) => text + " ".repeat(size - Buffer.byteLength(text));
+const idIn = (body) => /"id":(\d+)/.exec(body)?.[1] ?? "0";
+
+/** A local HTTP server. `handler(req, res, id, state)`; `state.closes` counts closed responses. */
+async function localServer(handler) {
+  const state = { closes: 0, chunks: 0 };
+  const s = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => handler(req, res, idIn(body), state));
+    res.on("close", () => state.closes++);
+  });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  return {
+    url: `http://127.0.0.1:${s.address().port}`,
+    state,
+    close: async () => {
+      s.closeAllConnections?.();
+      await new Promise((r) => s.close(r));
+    },
+  };
+}
+
+/** A raw TCP server that answers the first request with `reply(id)` bytes, then closes. */
+async function rawServer(replyFor) {
+  const s = createTcpServer((sock) => {
+    let got = "";
+    sock.on("data", (d) => {
+      got += d;
+      if (got.includes("\r\n\r\n") && /"id":\d+/.test(got)) sock.end(replyFor(idIn(got)));
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${s.address().port}`, close: () => new Promise((r) => s.close(r)) };
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 150));
+
+test("the response limit is 64 MiB", () => {
+  assert.equal(rpc.MAX_RPC_RESPONSE_BYTES, 64 * 1024 * 1024);
+});
+
+test("an answer below or exactly at the limit is read; one byte over is refused", async () => {
+  for (const [size, ok] of [[100, true], [LIMIT, true], [LIMIT + 1, false]]) {
+    const fetch = async (_url, init) => new Response(padded(reply(idIn(init.body), 7), size));
+    const call = rpc.getBlockHeight({ url: URL, fetch, maxResponseBytes: LIMIT });
+    if (ok) assert.equal(await call, 7n, `size ${size}`);
+    else await assert.rejects(call, { kind: "malformed" }, `size ${size}`);
+  }
+});
+
+test("an oversized Content-Length is refused before the body is read", async () => {
+  const srv = await localServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": String(1_000_000) });
+    res.write("{"); // and then nothing: only the header could decide
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: srv.url, maxResponseBytes: LIMIT, timeoutMs: 5000 }), { kind: "malformed" });
+    assert.ok(Date.now() - started < 2000, "refused at once, not at the timeout");
+    await settle();
+    assert.ok(srv.state.closes >= 1, "the request was aborted");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a chunked answer with no Content-Length is refused once it passes the limit, and the connection closed", async () => {
+  const srv = await localServer((req, res, id, state) => {
+    res.writeHead(200, { "content-type": "application/json" }); // chunked
+    res.write(`{"jsonrpc":"2.0","id":${id},"result":`);
+    const timer = setInterval(() => {
+      if (state.chunks >= 10_000) return clearInterval(timer); // ~2.5 MB if never cancelled
+      state.chunks++;
+      res.write(" ".repeat(256));
+    }, 1);
+    res.on("close", () => clearInterval(timer));
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: srv.url, maxResponseBytes: LIMIT, timeoutMs: 5000 }), { kind: "malformed" });
+    assert.ok(Date.now() - started < 2000, "refused at the limit, not at the timeout");
+    await settle();
+    assert.ok(srv.state.closes >= 1, "the connection was closed");
+    assert.ok(srv.state.chunks < 200, `the server stopped early (${srv.state.chunks} chunks sent)`);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a misleading Content-Length never lets more than the limit through", async () => {
+  // Smaller than the body: fetch reads the declared bytes only, a broken answer.
+  const smaller = await rawServer(
+    (id) => `HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 10\r\nconnection: close\r\n\r\n${padded(reply(id, 7), 5000)}`,
+  );
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: smaller.url, maxResponseBytes: LIMIT }), { kind: "malformed" });
+  } finally {
+    await smaller.close();
+  }
+  // Larger than the body, then the connection closes: an interrupted answer.
+  const larger = await rawServer(
+    (id) => `HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\nconnection: close\r\n\r\n${reply(id, 7)}`,
+  );
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: larger.url, maxResponseBytes: LIMIT }), { kind: "unavailable" });
+  } finally {
+    await larger.close();
+  }
+});
+
+test("a compressed answer is counted after decoding", async () => {
+  // 64 KiB of answer gzips to about a hundred bytes: the header is far below
+  // the limit, the decoded body far above it.
+  for (const [decoded, ok] of [[200, true], [64 * 1024, false]]) {
+    const srv = await localServer((req, res, id) => {
+      const gz = gzipSync(Buffer.from(padded(reply(id, 7), decoded)));
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip", "content-length": String(gz.length) });
+      res.end(gz);
+    });
+    try {
+      const call = rpc.getBlockHeight({ url: srv.url, maxResponseBytes: LIMIT });
+      if (ok) assert.equal(await call, 7n);
+      else await assert.rejects(call, { kind: "malformed" });
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+test("invalid UTF-8 is refused; valid UTF-8 split across chunks is not", async () => {
+  const bytes = (id, middle) =>
+    Buffer.concat([Buffer.from(`{"jsonrpc":"2.0","id":${id},"result":"`), Buffer.from(middle), Buffer.from(`"}`)]);
+  for (const middle of [[0xff], [0xc3, 0x28], [0xed, 0xa0, 0x80]]) {
+    const fetch = async (_url, init) => new Response(bytes(idIn(init.body), middle));
+    await assert.rejects(rpc.ping({ url: URL, fetch, maxResponseBytes: LIMIT }), { kind: "malformed" }, JSON.stringify(middle));
+  }
+  // A body that ends inside a multi-byte sequence.
+  const cut = async (_url, init) =>
+    new Response(Buffer.concat([Buffer.from(`{"jsonrpc":"2.0","id":${idIn(init.body)},"result":"x"}`), Buffer.from([0xe2, 0x82])]));
+  await assert.rejects(rpc.ping({ url: URL, fetch: cut, maxResponseBytes: LIMIT }), { kind: "malformed" });
+  // "€" (e2 82 ac) split between two chunks decodes as one character.
+  const split = async (_url, init) => {
+    const all = bytes(idIn(init.body), [0xe2, 0x82, 0xac]);
+    const at = all.indexOf(0x82);
+    return new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(all.subarray(0, at));
+          c.enqueue(all.subarray(at));
+          c.close();
+        },
+      }),
+    );
+  };
+  assert.equal(await rpc.ping({ url: URL, fetch: split, maxResponseBytes: LIMIT }), "€");
+});
+
+test("an answer interrupted mid-body is unavailable", async () => {
+  const srv = await localServer((req, res, id) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write(`{"jsonrpc":"2.0","id":${id},"res`);
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: srv.url, maxResponseBytes: LIMIT, timeoutMs: 5000 }), { kind: "unavailable" });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a body that stalls after its headers times out, within the limit", async () => {
+  const srv = await localServer((req, res, id) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write(`{"jsonrpc":"2.0","id":${id},`); // then nothing
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(rpc.getBlockHeight({ url: srv.url, maxResponseBytes: LIMIT, timeoutMs: 300 }), { kind: "timeout" });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 250 && elapsed < 3000, `took ${elapsed} ms`);
+    await settle();
+    assert.ok(srv.state.closes >= 1, "the request was aborted");
+  } finally {
+    await srv.close();
   }
 });

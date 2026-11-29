@@ -9,6 +9,8 @@
  *   `submit_transaction` and `produce_block`, is refused before any request is
  *   made. There is no browser-facing proxy and no way to pass a method name in.
  * - Every request has a timeout, follows no redirect, and is never cached.
+ * - The answer is read as a stream and refused once its decoded bytes pass
+ *   `MAX_RPC_RESPONSE_BYTES`, whatever `Content-Length` says.
  * - Integers are read exactly, as `bigint`.
  * - Errors carry a kind and a JSON-RPC code, never the node's message text, so
  *   nothing internal can reach a page.
@@ -34,6 +36,22 @@ export const DEFAULT_RPC_URL = "http://127.0.0.1:9944";
 
 /** How long one request may take before it is abandoned. */
 export const DEFAULT_TIMEOUT_MS = 5_000;
+
+/**
+ * The largest answer the Explorer reads: 64 MiB of decoded body bytes.
+ *
+ * A block reaches a node over P2P in one frame of at most 16 MiB of SCALE
+ * (`MAX_FRAME_SIZE`), and its `get_block_by_height` JSON is under 4 times its
+ * SCALE size: a byte array element costs at most 4 characters ("255,") for 1
+ * byte, and every fixed field less. For the largest block such a frame can
+ * carry, the whole JSON-RPC answer is at most 67,104,941 bytes. So every block
+ * a reference node can receive, or produce (1000 transactions at most), fits.
+ *
+ * Not covered: consensus sets no block size, so a producer other than the
+ * reference one could store a larger block on its own node. That node's
+ * answer for it is refused here as `malformed`, a bounded failure.
+ */
+export const MAX_RPC_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 export type RpcFailure =
   /** Not sent: a method outside the allow-list, bad parameters or configuration. */
@@ -67,6 +85,68 @@ export interface RpcOptions {
   timeoutMs?: number;
   /** For tests: a `fetch` to use instead of the global one. */
   fetch?: typeof fetch;
+  /** For tests: overrides `MAX_RPC_RESPONSE_BYTES`. */
+  maxResponseBytes?: number;
+}
+
+/**
+ * Reads `res`'s body as UTF-8, refusing it once more than `limit` decoded bytes
+ * arrive. `fetch` has already undone any `Content-Encoding`, so the count is of
+ * the bytes that would be held, not of what crossed the wire.
+ *
+ * Each chunk is decoded as it arrives and then dropped, so the raw bytes are
+ * never held twice. On refusal the reader is cancelled and the request aborted.
+ */
+async function readBounded(
+  res: Response,
+  limit: number,
+  abort: AbortController,
+  timeout: AbortSignal,
+  method: string,
+): Promise<string> {
+  const refuse = (reader?: ReadableStreamDefaultReader<Uint8Array>): never => {
+    reader?.cancel().catch(() => {});
+    abort.abort();
+    throw new RpcError("malformed", method);
+  };
+
+  // Without a content coding, Content-Length is the body's own length: an
+  // oversized declaration is refused before a byte is read. A smaller or
+  // missing one proves nothing, so the bytes are counted regardless.
+  const declared = res.headers.get("content-length");
+  const coding = res.headers.get("content-encoding")?.trim().toLowerCase();
+  if (declared !== null && /^[0-9]+$/.test(declared) && (!coding || coding === "identity")) {
+    if (declared.length > 15 || Number(declared) > limit) refuse();
+  }
+  if (res.body === null) return "";
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parts: string[] = [];
+  let received = 0;
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch {
+      // The stream broke: the timeout fired, or the connection was lost.
+      throw new RpcError(timeout.aborted ? "timeout" : "unavailable", method);
+    }
+    if (chunk.done) break;
+    received += chunk.value.byteLength;
+    if (received > limit) refuse(reader);
+    try {
+      parts.push(decoder.decode(chunk.value, { stream: true }));
+    } catch {
+      refuse(reader); // not UTF-8
+    }
+  }
+  try {
+    parts.push(decoder.decode()); // a sequence cut off at the end is not UTF-8 either
+  } catch {
+    throw new RpcError("malformed", method);
+  }
+  return parts.join("");
 }
 
 const allowed: ReadonlySet<string> = new Set(READ_METHODS);
@@ -115,23 +195,28 @@ export async function rpcCall(
       : { jsonrpc: "2.0", method, params, id },
   );
 
-  let text: string;
-  let status: number;
+  const limit = options.maxResponseBytes ?? MAX_RPC_RESPONSE_BYTES;
+  // One signal for the whole exchange, headers and body: the timeout, or this
+  // function giving up on an answer it refuses.
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const abort = new AbortController();
+  const signal = AbortSignal.any([timeout, abort.signal]);
+
+  let res: Response;
   try {
-    const res = await doFetch(target, {
+    res = await doFetch(target, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
-    status = res.status;
-    text = await res.text();
-  } catch (err) {
-    const name = (err as { name?: string } | null)?.name;
-    throw new RpcError(name === "TimeoutError" || name === "AbortError" ? "timeout" : "unavailable", method);
+  } catch {
+    throw new RpcError(timeout.aborted ? "timeout" : "unavailable", method);
   }
+  const status = res.status;
+  const text = await readBounded(res, limit, abort, timeout, method);
 
   let response: ExactJson;
   try {
