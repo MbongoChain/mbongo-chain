@@ -117,7 +117,7 @@ Each step is its own pull request, and removes its entries from the register. No
 | Test or build only | `time`, `ring` 0.16, `zip`, `webpki-roots` | Through `rcgen` and build scripts. Lower priority, still open |
 | Held by `libp2p` 0.53 | `hickory-proto`, `core2`, `instant`, `lru`, and others | Needs a `libp2p` upgrade, which is planned work. `hickory-proto` needs mDNS: `--no-mdns` narrows it |
 | No fixed version | `rsa` | Timing side channel. Whether private-key operations occur here is not assessed |
-| Not compiled | `quinn-proto`, `rustls-webpki` 0.101.7, `h2` 0.3 | Nothing to do unless a feature enables them |
+| Not compiled | `rustls-webpki` 0.101.7, `h2` 0.3 | Nothing to do unless a feature enables them. `quinn-proto` was here: see [Resolved 2026-11-29](#resolved-2026-11-29) |
 | Unmaintained or unsound, no action yet | `anyhow`, `paste`, `pin-utils`, `proc-macro-error`, `rand`, `tokio` | Assess each advisory's condition against how the code uses it |
 
 These groups are a first reading from dependency paths, not assessments. Each finding stays `open` until one is recorded.
@@ -139,6 +139,26 @@ The scheduled run of 2026-11-16 on `dev` (`90f3350b`) failed with 15 findings mi
 | `quinn-udp` 0.5.14 | RUSTSEC-2026-0538 | `lock-only` | `>= 0.5.16, < 0.6.0`, `>= 0.6.3` |
 
 The `hickory-proto` entries join RUSTSEC-2026-0119 under "Held by `libp2p` 0.53" in the remediation plan. `url` and `rustix` have patches in the same line. No reachability is assessed here.
+
+## Resolved 2026-11-29
+
+`quinn-proto` 0.11.13 → 0.11.19 in `Cargo.lock` (SEC-DEP-1). Eight entries leave the register,
+59 → 51: RUSTSEC-2026-0037, 0185, 0338, 0339, 0340, 0342, 0523, 0524. All eight were `lock-only`,
+and that is unchanged:
+
+- Nothing in the workspace enables QUIC. `libp2p` has no `quic` feature, and `reqwest` has no
+  `http3`. `cargo tree --workspace --all-features --target all -i quinn-proto` prints nothing,
+  before and after, while `-i libp2p-tcp` resolves.
+- No `Cargo.toml` changes. `quinn` stays at 0.11.9, which requires `quinn-proto` `^0.11.12`.
+  `quinn-proto` 0.11.19 declares `rust-version` 1.85.
+- Seven packages join `Cargo.lock`, all dependencies of `quinn-proto` alone, and all built by
+  nothing: `chacha20` 0.10.2, `cpufeatures` 0.3.1, `getrandom` 0.4.3, `r-efi` 6.0.0, `rand` 0.10.4,
+  `rand_core` 0.10.1, `rand_pcg` 0.10.3. No other package changes version.
+- `Cargo.lock` keeps format version 3. Cargo 1.85.1 and 1.94.0 write version 4 when they update
+  it; the line was set back to 3, and `cargo metadata --locked` accepts the file unchanged on both.
+
+Still open, and still `lock-only`: `quinn-udp` 0.5.14 (RUSTSEC-2026-0538) and `libp2p-quic` 0.10.3
+(RUSTSEC-2026-0525). This change does not enable QUIC, and it accepts no risk.
 
 ## Baseline
 
