@@ -1,7 +1,9 @@
-// EXP-3 Phase 1: transactions by position. Runs against lib/ compiled to
-// .test-build/ as ESM, with an in-process stub node serving blocks built from
-// the shared wire fixture test-vectors/rpc/compute-task-rpc-v3.json (a real
-// rpc_v0.3 block: Transfer, ComputeTask, AnchorReceipt, in body order).
+// EXP-3 Phase 1: transactions by position. EXP-4A2: the canonical transaction
+// hash a detail page shows, derived by the SDK, against the shared vectors.
+// Runs against lib/ compiled to .test-build/ as ESM, with an in-process stub
+// node serving blocks built from the shared wire fixture
+// test-vectors/rpc/compute-task-rpc-v3.json (a real rpc_v0.3 block: Transfer,
+// ComputeTask, AnchorReceipt, in body order).
 // No real node is contacted, and nothing is submitted.
 
 import { test } from "node:test";
@@ -14,6 +16,7 @@ import { parseExact, stringifyExact } from "../.test-build/lib/exact-json.js";
 import { formatInteger } from "../.test-build/lib/format.js";
 import { normalizeBlock } from "../.test-build/lib/blocks.js";
 import {
+  canonicalTransactionHash,
   getTransactionAt,
   MAX_POSITION,
   parseBlockRef,
@@ -262,4 +265,181 @@ test("concurrent transaction reads stay within the limiter, read-only, and never
   for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
   assert.ok(!node.calls.includes("submit_transaction") && !node.calls.includes("produce_block"));
   assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+});
+
+// ── EXP-4A2: canonical transaction hashes ────────────────────────────────
+
+const NB = JSON.parse(read("transaction/nonce-boundary-v2.json"));
+const RX = JSON.parse(read("receipt/receipt-v1.json"));
+assert.equal(NB.fixture_version, 2);
+assert.equal(RX.fixture_version, 1);
+const TX_HASH = /^0x[0-9a-f]{64}$/;
+
+/** A nonce-boundary-v2 plain vector as a wire transaction, built from its declared fields. */
+const plainVector = (name) => {
+  const c = NB.plain.find((v) => v.name === name);
+  assert.ok(c, `vector ${name} exists`);
+  const t = c.transaction;
+  assert.equal(t.sender, "<test_key>");
+  return {
+    tx: {
+      tx_type: t.tx_type,
+      sender: "0x" + RX.test_key.public_key,
+      receiver: "0x" + t.receiver,
+      amount: BigInt(t.amount),
+      nonce: BigInt(t.nonce),
+      payload: "None",
+      signature: "0x" + c.expected.transaction_signature,
+    },
+    hash: "0x" + c.expected.transaction_hash,
+  };
+};
+
+// The shared vectors with an authoritative transaction hash used here: the
+// three transactions of the rpc_v0.3 block (as a node serves them), and three
+// nonce-boundary-v2 cases for Stake and the u128 and u64 extremes. The SDK's
+// own suite covers every vector; these check the Explorer's path to it.
+const HASH_VECTORS = [
+  ...FIXTURE_TXS.map((tx, i) => ({
+    name: `rpc-v3 block ${V3.block.transactions[i]}`,
+    tx: clone(tx),
+    hash: "0x" + V3.block.expected.transaction_hashes[i],
+  })),
+  ...["stake-nonce-seven", "transfer-amount-u128-max", "transfer-nonce-u64-max"].map((name) => ({ name, ...plainVector(name) })),
+];
+
+test("each transaction type's hash, read through the block data layer, equals the shared vector", async () => {
+  assert.equal(HASH_VECTORS.length, 6, "six vector transactions");
+  const node = stubNode({ tip: 3n, bodies: (h) => (h === 2n ? HASH_VECTORS.map((v) => clone(v.tx)) : []) });
+  const seen = [];
+  for (const [i, v] of HASH_VECTORS.entries()) {
+    const r = await getTransactionAt(2n, i, H(2n), opts(node));
+    assert.equal(r.status, "OK", v.name);
+    assert.equal(r.reference, "SAME");
+    assert.match(r.tx.hash, TX_HASH, `${v.name}: 0x and 64 lowercase hex`);
+    assert.equal(r.tx.hash.length, 66);
+    assert.equal(r.tx.hash, v.hash, `${v.name}: the vector's transaction hash`);
+    seen.push([r.tx.type, r.tx.hash]);
+  }
+  assert.deepEqual([...new Set(seen.map(([type]) => type))].sort(), ["AnchorReceipt", "ComputeTask", "Stake", "Transfer"], "all four types");
+  assert.equal(new Set(seen.map(([, h]) => h)).size, 6, "six distinct hashes");
+  assert.equal(HASH_VECTORS[4].tx.amount, U128_MAX, "u128::MAX amount, not truncated");
+  assert.equal(HASH_VECTORS[5].tx.nonce, U64_MAX);
+  for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
+});
+
+test("the transaction hash is never a task id, a block hash, a header root or a signature", async () => {
+  const node = stubNode({ tip: 3n, bodies: (h) => (h === 2n ? clone(FIXTURE_TXS) : []) });
+  const [transfer, task, anchor] = await Promise.all([0, 1, 2].map((i) => getTransactionAt(2n, i, undefined, opts(node))));
+  assert.equal(task.tx.payload.taskId, MINIMAL_TASK_ID);
+  assert.notEqual(task.tx.hash, task.tx.payload.taskId, "not the ComputeTask id");
+  assert.notEqual(anchor.tx.hash, anchor.tx.payload.taskId, "not the receipt's task id");
+  for (const r of [transfer, task, anchor]) {
+    assert.match(r.tx.hash, TX_HASH);
+    const header = r.block.header;
+    for (const other of [r.hash.hash, header.parent_hash, header.state_root, header.transactions_root, ZERO, r.tx.sender, r.tx.receiver]) {
+      assert.notEqual(r.tx.hash, other);
+    }
+    assert.ok(!r.tx.signature.startsWith(r.tx.hash), "not a slice of the signature");
+  }
+});
+
+test("a transaction the SDK cannot encode is shown with every field and its hash unavailable", async () => {
+  const task = (change) => {
+    const t = clone(FIXTURE_TXS[1]);
+    change(t.payload.ComputeTask);
+    return t;
+  };
+  const anchor = (change) => {
+    const t = clone(FIXTURE_TXS[2]);
+    change(t.payload.AnchorReceipt);
+    return t;
+  };
+  const cases = [
+    ["ComputeTask version 2", task((p) => (p.version = 2n))],
+    ["ComputeTask version 0", task((p) => (p.version = 0n))],
+    ["ComputeTask execution_spec of 1025 bytes", task((p) => (p.execution_spec = new Array(1025).fill(7n)))],
+    ["AnchorReceipt version 2", anchor((p) => (p.version = 2n))],
+    ["AnchorReceipt metadata of 4097 bytes", anchor((p) => (p.metadata = new Array(4097).fill(1n)))],
+  ];
+  assert.equal(cases.length, 5);
+  for (const [name, bad] of cases) {
+    // The refused transaction sits between two the SDK encodes.
+    const node = stubNode({ tip: 3n, bodies: (h) => (h === 2n ? [clone(FIXTURE_TXS[0]), bad, clone(FIXTURE_TXS[0])] : []) });
+    const r = await getTransactionAt(2n, 1, H(2n), opts(node));
+    assert.equal(r.status, "OK", `${name}: the transaction is still shown`);
+    assert.strictEqual(r.tx.hash, null, `${name}: unavailable, never invented`);
+    assert.equal(r.tx.type, bad.tx_type);
+    assert.equal(r.tx.sender, bad.sender);
+    assert.equal(r.tx.receiver, bad.receiver);
+    assert.equal(r.tx.amount, bad.amount);
+    assert.equal(r.tx.nonce, bad.nonce);
+    assert.equal(r.tx.signature, bad.signature);
+    assert.equal(r.tx.payload.kind, Object.keys(bad.payload)[0]);
+    assert.equal(r.reference, "SAME", `${name}: the block reference is still checked`);
+    assert.deepEqual(r.hash, { status: "OK", hash: H(2n) }, "the block hash is unaffected");
+    const neighbour = await getTransactionAt(2n, 0, H(2n), opts(node));
+    assert.equal(neighbour.tx.hash, "0x" + V3.block.expected.transaction_hashes[0], `${name}: its neighbours still hash`);
+  }
+});
+
+test("structurally malformed input is refused as unavailable, never hashed into a value", () => {
+  const base = clone(FIXTURE_TXS[0]);
+  assert.equal(canonicalTransactionHash(base), "0x" + V3.block.expected.transaction_hashes[0], "the control hashes");
+  const multi = clone(FIXTURE_TXS[1]);
+  multi.payload.AnchorReceipt = clone(FIXTURE_TXS[2].payload.AnchorReceipt);
+  const missing = clone(base);
+  delete missing.receiver;
+  const bad = [
+    ["unknown type", { ...base, tx_type: "Mint" }],
+    ["uppercase sender", { ...base, sender: base.sender.toUpperCase().replace("0X", "0x") }],
+    ["short receiver", { ...base, receiver: "0x1234" }],
+    ["amount as a number", { ...base, amount: 5 }],
+    ["amount above u128", { ...base, amount: U128_MAX + 1n }],
+    ["nonce above u64", { ...base, nonce: U64_MAX + 1n }],
+    ["two payload variants", multi],
+    ["short signature", { ...base, signature: "0x12" }],
+    ["missing receiver", missing],
+  ];
+  assert.equal(bad.length, 9);
+  for (const [name, tx] of bad) {
+    const before = stringifyExact(tx);
+    assert.strictEqual(canonicalTransactionHash(tx), null, name);
+    assert.equal(stringifyExact(tx), before, `${name}: input unchanged`);
+  }
+});
+
+test("a failure that is not an SDK refusal is thrown, not shown as an unavailable hash", () => {
+  const tx = clone(FIXTURE_TXS[0]);
+  Object.defineProperty(tx, "sender", {
+    enumerable: true,
+    get() {
+      throw new Error("unrelated failure");
+    },
+  });
+  assert.throws(() => canonicalTransactionHash(tx), { message: "unrelated failure" });
+});
+
+test("hashes change nothing else: table rows are not hashed, links stay positional, a changed block is still reported", async () => {
+  const many = Array.from({ length: 120 }, (_, i) => ({ ...clone(FIXTURE_TXS[0]), nonce: BigInt(i) }));
+  const pages = [0, 1, 2].map((p) => transactionPage(blockAt(3n, many), p));
+  assert.deepEqual(pages.map((p) => p.rows.length), [50, 50, 20]);
+  assert.ok(pages.every((p) => p.rows.every((row) => !("hash" in row))), "no table row carries or computes a hash");
+  assert.deepEqual(pages.flatMap((p) => p.rows.map((r) => r.position)), Array.from({ length: 120 }, (_, i) => i));
+  assert.equal(
+    transactionHref(2n, 1, { status: "OK", hash: H(2n) }),
+    `/block/2/tx/1?block=${H(2n)}`,
+    "the link is a position and its block, never a transaction hash",
+  );
+  // A link made from another block: the warning holds, and the hash shown is
+  // that of what the position holds now.
+  const node = stubNode({ tip: 3n, bodies: () => clone(FIXTURE_TXS) });
+  const moved = await getTransactionAt(2n, 0, H(77n), opts(node));
+  assert.equal(moved.reference, "CHANGED");
+  assert.equal(moved.tx.hash, "0x" + V3.block.expected.transaction_hashes[0]);
+  const gone = await getTransactionAt(2n, 9, H(77n), opts(node));
+  assert.equal(gone.status, "POSITION_NOT_FOUND");
+  assert.equal(gone.reference, "CHANGED");
+  assert.ok(!("tx" in gone), "no hash where there is no transaction");
+  for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
 });

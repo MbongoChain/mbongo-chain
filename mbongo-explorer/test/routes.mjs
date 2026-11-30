@@ -5,10 +5,12 @@
 // unreachable node are told apart, and the stub receives only allow-listed read
 // methods. EXP-2: the network badge in each identity state, the overview,
 // /blocks pagination, block details with the producer check, a hash that cannot
-// be established, the busy state, responsive and accessible markup.
+// be established, the busy state, responsive and accessible markup. EXP-4A2:
+// canonical transaction hashes on detail pages, a hash that cannot be derived,
+// and no hashing code in browser assets.
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,12 @@ const RPC_V3 = JSON.parse(readFileSync(new URL("../../test-vectors/rpc/compute-t
 const TX_FIXTURE = RPC_V3.block.object.body.transactions;
 const TX_FIXTURE_JSON = JSON.stringify(TX_FIXTURE);
 const MINIMAL_TASK_ID = "0x" + RPC_V3.transactions.find((t) => t.name === "minimal").expected.task_id;
+// EXP-4A2: the fixture's canonical transaction hashes, as the vector states
+// them. Block 1 carries one ComputeTask whose payload version (2) the SDK does
+// not implement, so its hash cannot be derived.
+const TX_HASHES = RPC_V3.block.expected.transaction_hashes.map((h) => "0x" + h);
+const UNSUPPORTED_TX = { ...TX_FIXTURE[1], payload: { ComputeTask: { ...TX_FIXTURE[1].payload.ComputeTask, version: 2 } } };
+const UNSUPPORTED_JSON = JSON.stringify([UNSUPPORTED_TX]);
 const H = (b) => "0x" + b.repeat(32);
 const CHAIN_ID = H("2f");
 const AUTHORITY = H("33");
@@ -36,7 +44,7 @@ const seen = [];
 const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
 const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : h === 1n ? UNSUPPORTED_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
 
 // What a test may change: the genesis hash get_chain_info reports, and a delay.
 const node = { genesis: HASH(0n), delayMs: 0 };
@@ -112,6 +120,8 @@ async function page(p) {
   return { status: res.status, html: await res.text() };
 }
 const text = (html) => html.replace(/<!-- -->/g, "");
+// The value cell of the "Transaction hash" detail row, or null if there is none.
+const hashRow = (html) => /<dt class="detail-label">Transaction hash<\/dt><dd class="detail-value">([\s\S]*?)<\/dd>/.exec(html)?.[1] ?? null;
 const short = (x) => `${x.slice(0, 10)}…${x.slice(-8)}`;
 const badge = (html) => /data-identity="([A-Z]+)"/.exec(html)?.[1];
 // Heights as rendered cell text, `>#3<`, each present and in this order: a bare
@@ -214,12 +224,61 @@ try {
   check("/block/2/tx/1 shows the block hash, never the state root", t.includes(`>${HASH(2n)}</code>`) && !r.html.includes(STATE(2n)));
   check(
     "/block/2/tx/1 names what the protocol or node does not provide",
-    t.includes("Not provided by the protocol") && t.includes("Not exposed by the node") && t.includes("success is not inferred from inclusion") && t.includes("Not shown in this version"),
+    t.includes("Not provided by the protocol") && t.includes("Not exposed by the node") && t.includes("success is not inferred from inclusion"),
   );
+  // EXP-4A2: the placeholder is replaced by the canonical hash, which is none of the other identifiers.
+  check("/block/2/tx/1 no longer shows the hash placeholder", !t.includes("Not shown in this version") && !t.includes("does not derive it yet"));
+  check(
+    "/block/2/tx/1 keeps the transaction hash, task id and block hash distinct",
+    TX_HASHES[1] !== MINIMAL_TASK_ID && TX_HASHES[1] !== HASH(2n) && t.includes(`>${TX_HASHES[1]}</code>`) && t.includes(`>${MINIMAL_TASK_ID}</code>`) && t.includes(`>${HASH(2n)}</code>`),
+  );
+  for (const i of [0, 1, 2]) {
+    const d = await page(`/block/2/tx/${i}?block=${HASH(2n)}`);
+    const dt = text(d.html);
+    check(
+      `/block/2/tx/${i} shows the vector's transaction hash in full, with a labelled copy control and its note`,
+      d.html.includes('data-tx-hash="OK"') &&
+        !d.html.includes('data-tx-hash="UNAVAILABLE"') &&
+        dt.includes(`>${TX_HASHES[i]}</code>`) &&
+        (hashRow(d.html) ?? "").includes(`>${TX_HASHES[i]}</code>`) &&
+        TX_HASHES.every((h, k) => k === i || !d.html.includes(h)) &&
+        d.html.includes('aria-label="Copy transaction hash"') &&
+        dt.includes("computed locally by the SDK from the complete signed transaction") &&
+        dt.includes("It is not a signature verification or an execution result."),
+    );
+  }
   check("/block/2/tx/1 never calls the position a hash, and claims no verification", t.includes("Not a transaction hash") && t.includes("the Explorer does not verify it") && !/signature (is )?valid|verified transaction/i.test(t));
   check("/block/2/tx/1 with its own block hash shows no change warning", !t.includes("has changed since this link was made"));
   r = await page(`/block/2/tx/0?block=${HASH(7n)}`);
   check("/block/2/tx/0 made from another block warns that the block changed", text(r.html).includes("has changed since this link was made") && text(r.html).includes(">Transfer<"));
+  check(
+    "/block/2/tx/0 made from another block keeps its warning, with the hash of what the position holds now",
+    r.html.includes('role="alert"') && text(r.html).indexOf("has changed since this link was made") < text(r.html).indexOf(`>${TX_HASHES[0]}</code>`),
+  );
+  r = await page(`/block/1/tx/0?block=${HASH(1n)}`);
+  t = text(r.html);
+  check(
+    "/block/1/tx/0 with a payload version the SDK does not implement: Hash unavailable, explained, nothing in its place",
+    r.html.includes('data-tx-hash="UNAVAILABLE"') &&
+      !r.html.includes('data-tx-hash="OK"') &&
+      t.includes("Hash unavailable") &&
+      t.includes("This does not mean the transaction is invalid.") &&
+      !r.html.includes('aria-label="Copy transaction hash"') &&
+      !TX_HASHES.some((h) => r.html.includes(h)) &&
+      hashRow(r.html) !== null &&
+      !/<code|0x[0-9a-f]{64}/.test(hashRow(r.html)),
+  );
+  check(
+    "/block/1/tx/0 still shows the transaction's recorded fields and its block",
+    t.includes(">ComputeTask<") &&
+      t.includes("ComputeTask (version 2)") &&
+      t.includes(`>${UNSUPPORTED_TX.sender}</code>`) &&
+      t.includes(`>${UNSUPPORTED_TX.signature}</code>`) &&
+      t.includes(`>${HASH(1n)}</code>`) &&
+      !t.includes("has changed since this link was made"),
+  );
+  r = await page("/block/2");
+  check("/block/2 transaction table shows no transaction hash (detail pages only)", !TX_HASHES.some((h) => r.html.includes(h)));
   r = await page("/block/2/tx/3");
   check("/block/2/tx/3 is past the block's transactions", text(r.html).includes("No transaction at this position") && text(r.html).includes("positions 0 to 2"));
   r = await page("/block/3/tx/0");
@@ -283,6 +342,34 @@ try {
 
   const forbidden = seen.filter((m) => !READ.has(m));
   check("only allow-listed read methods reached the node", seen.length > 0 && forbidden.length === 0, forbidden.join(","));
+
+  // EXP-4A2: transaction hashing stays on the server. Each marker is a string
+  // of the hashing code (the SDK's transaction encoder, its task-id domain, and
+  // the Explorer's own hash check). It must be found in the server build, so
+  // the scan can find it, and must be absent from what is sent to browsers.
+  const MARKERS = ["unknown transaction type", "mbongo:compute-task:v1", "transactionHash returned"];
+  const scan = (dir) => {
+    const hits = new Map(MARKERS.map((m) => [m, 0]));
+    const walk = (d) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (/\.(js|mjs|cjs|json|html|rsc|txt)$/.test(e.name)) {
+          const body = readFileSync(p, "utf8");
+          for (const m of MARKERS) if (body.includes(m)) hits.set(m, hits.get(m) + 1);
+        }
+      }
+    };
+    walk(dir);
+    return hits;
+  };
+  const inServer = scan(path.join(DIR, ".next", "server"));
+  const inStatic = scan(path.join(DIR, ".next", "static"));
+  check(
+    `the ${MARKERS.length} hashing markers are in the server build, and none in browser assets`,
+    MARKERS.length === 3 && MARKERS.every((m) => inServer.get(m) > 0 && inStatic.get(m) === 0),
+    JSON.stringify({ server: [...inServer], static: [...inStatic] }),
+  );
 
   // ── Node down ───────────────────────────────────────────────────────────
   await new Promise((res) => stub.close(res));

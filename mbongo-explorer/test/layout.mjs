@@ -16,7 +16,9 @@
 // - the screen-reader texts (caption, copy-button live regions) are present,
 //   clipped rather than removed, and inside the page;
 // - keyboard focus shows a visible outline;
-// - no detail label overlaps its value, and no label is clipped.
+// - no detail label overlaps its value, and no label is clipped;
+// - on transaction pages (EXP-4A2), the full transaction hash is rendered and
+//   readable with a labelled copy control, or shown as unavailable.
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,10 +31,19 @@ const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.EXPLORER_LAYOUT_PORT ?? 27392);
 const WIDTHS = [375, 640, 768, 1280];
 // EXP-3: block 2 carries the shared rpc_v0.3 fixture's three transactions.
-const TX_FIXTURE_JSON = JSON.stringify(
-  JSON.parse(readFileSync(new URL("../../test-vectors/rpc/compute-task-rpc-v3.json", import.meta.url), "utf8")).block.object.body.transactions,
-);
-const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/transactions"];
+const RPC_V3 = JSON.parse(readFileSync(new URL("../../test-vectors/rpc/compute-task-rpc-v3.json", import.meta.url), "utf8"));
+const TX_FIXTURE = RPC_V3.block.object.body.transactions;
+const TX_FIXTURE_JSON = JSON.stringify(TX_FIXTURE);
+// EXP-4A2: block 1 carries one ComputeTask with a payload version the SDK does
+// not implement, so its detail page shows the hash as unavailable.
+const UNSUPPORTED_JSON = JSON.stringify([{ ...TX_FIXTURE[1], payload: { ComputeTask: { ...TX_FIXTURE[1].payload.ComputeTask, version: 2 } } }]);
+// The transaction detail pages, and the transaction hash each must show.
+const TX_PAGES = {
+  "/block/2/tx/1": "0x" + RPC_V3.block.expected.transaction_hashes[1],
+  "/block/2/tx/2": "0x" + RPC_V3.block.expected.transaction_hashes[2],
+  "/block/1/tx/0": null,
+};
+const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/block/2/tx/2", "/block/1/tx/0", "/transactions"];
 const TIP = 3n;
 
 // ── Stub node: a consistent four-block chain with full-length values ─────
@@ -40,7 +51,7 @@ const H = (b) => "0x" + b.repeat(32);
 const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
 const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : h === 1n ? UNSUPPORTED_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
 const stub = createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -161,6 +172,20 @@ const MEASURE = `(async () => {
   out.copyButtons = document.querySelectorAll("main .copy-button").length;
   out.copyButtonsLabelled = [...document.querySelectorAll("main .copy-button")].filter((b) => (b.getAttribute("aria-label") || "").startsWith("Copy ")).length;
   out.captions = [...document.querySelectorAll("main .table-scroll caption")].filter((c) => c.textContent.trim().length > 0).length;
+  // EXP-4A2: the transaction hash row. Its full value must be rendered and
+  // readable: every character inside the viewport, none clipped by its box.
+  const txHash = document.querySelector("main [data-tx-hash]");
+  if (txHash) {
+    const code = txHash.querySelector("code");
+    const copy = txHash.querySelector(".copy-button");
+    out.txHash = {
+      state: txHash.dataset.txHash,
+      text: code ? code.textContent : txHash.textContent.trim(),
+      visible: code ? code.clientWidth > 0 && code.scrollWidth <= code.clientWidth + 0.5 && rect(code).right <= vw + 0.5 && rect(code).left >= -0.5 : false,
+      copyLabel: copy ? copy.getAttribute("aria-label") : null,
+      copyFocusable: copy ? copy.tabIndex >= 0 && !copy.disabled : false,
+    };
+  }
   // Detail rows: the label's text never reaches its value, and no label is
   // clipped. The text is measured, not the label's box, which is wider than
   // a short label. Side by side, the text must clear the value by 8px; stacked,
@@ -283,6 +308,19 @@ try {
       const needsCopy = p !== "/transactions";
       check(`${at}: every copy button is labelled (${m.copyButtons})`, (!needsCopy || m.copyButtons > 0) && m.copyButtonsLabelled === m.copyButtons);
       if (m.tables.length) check(`${at}: the table has a caption`, m.captions === m.tables.length);
+      if (p in TX_PAGES) {
+        const want = TX_PAGES[p];
+        const h = m.txHash;
+        if (want === null) {
+          check(`${at}: the transaction hash is shown as unavailable, with nothing in its place`, h?.state === "UNAVAILABLE" && h.text === "Hash unavailable" && h.copyLabel === null, JSON.stringify(h));
+        } else {
+          check(
+            `${at}: the full transaction hash is rendered, readable, with a labelled focusable copy control`,
+            h?.state === "OK" && h.text === want && h.visible && h.copyLabel === "Copy transaction hash" && h.copyFocusable,
+            JSON.stringify(h),
+          );
+        }
+      }
       if (m.detailRows.length) {
         const bad = m.detailRows.filter((r) => r.gap < (r.layout === "row" ? 8 : 0) || r.clipped || r.valueRight > m.vw + 0.5);
         const layouts = [...new Set(m.detailRows.map((r) => r.layout))].join("/");

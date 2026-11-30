@@ -8,9 +8,16 @@
  * identity: if the chain reorganizes, the same position can hold a different
  * transaction. A reference therefore carries the hash of the block it was
  * read from, when one was established, and a later read reports when the
- * block at that height has changed. The protocol's transaction hash (BLAKE3 of
- * the SCALE encoding) is not derived here: there is no BLAKE3 in the Explorer,
- * and hash search waits for a separately authorized SDK enhancement.
+ * block at that height has changed.
+ *
+ * Transaction hash (EXP-4A2). The canonical hash, BLAKE3 of the SCALE encoding
+ * of the complete signed transaction, is derived by the SDK's
+ * `transactionHash`, for the one transaction a detail page shows; never for a
+ * table row. The Explorer has no encoder or BLAKE3 of its own. A transaction
+ * the SDK refuses to encode (a payload version it does not implement, a payload
+ * over its bound) is shown with its hash unavailable, never with another value
+ * in its place. A hash identifies the transaction's content; it does not make a
+ * positional reference immutable, and there is no lookup by hash.
  *
  * Fields. Exactly what the block carries, as normalized by `normalizeBlock`
  * (exact `bigint`s, validated hex, closed enums). The protocol defines no fee,
@@ -21,7 +28,16 @@
  * unavailable, never guessed.
  */
 
-import { computeTaskId, wireComputeTaskToComputeTask, type Transaction, type TransactionType } from "@mbongo/sdk";
+import {
+  computeTaskId,
+  MbongoComputeTaskError,
+  MbongoNumericRangeError,
+  MbongoReceiptError,
+  transactionHash,
+  wireComputeTaskToComputeTask,
+  type Transaction,
+  type TransactionType,
+} from "@mbongo/sdk";
 
 import { getBlockWithHash, type BlockHashResult, type ChainBlock, type DataOptions } from "./blocks";
 
@@ -60,7 +76,44 @@ export interface TransactionView {
   signature: string;
 }
 
-const hex = (bytes: readonly number[]): string => "0x" + bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+const hex = (bytes: ArrayLike<number>): string => "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** A transaction as its detail page shows it: the row view, plus its canonical hash. */
+export interface TransactionDetailView extends TransactionView {
+  /**
+   * BLAKE3(SCALE(transaction)), signature included, derived by the SDK, as
+   * `0x` + 64 lowercase hex. `null` when the SDK cannot encode this
+   * transaction: unavailable, never replaced by another value.
+   */
+  hash: string | null;
+}
+
+/**
+ * The canonical hash of `tx`, or `null` when the SDK refuses to encode it.
+ *
+ * Only the SDK's own refusals are caught: `TypeError` (a structural field),
+ * `MbongoNumericRangeError`, and the payload errors of a version or bound it
+ * does not implement. Anything else is a failure of the application and is
+ * thrown, not shown as an unavailable hash.
+ */
+export function canonicalTransactionHash(tx: Transaction): string | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = transactionHash(tx);
+  } catch (err) {
+    if (
+      err instanceof TypeError ||
+      err instanceof MbongoNumericRangeError ||
+      err instanceof MbongoComputeTaskError ||
+      err instanceof MbongoReceiptError
+    ) {
+      return null;
+    }
+    throw err;
+  }
+  if (bytes.length !== 32) throw new Error(`transactionHash returned ${bytes.length} bytes, not 32`);
+  return hex(bytes);
+}
 
 function payloadView(tx: Transaction): TransactionPayloadView {
   const p = tx.payload;
@@ -155,7 +208,7 @@ export type TransactionAt =
       block: ChainBlock;
       hash: BlockHashResult;
       count: number;
-      tx: TransactionView;
+      tx: TransactionDetailView;
       reference: ReferenceCheck;
     };
 
@@ -192,7 +245,8 @@ export async function getTransactionAt(
     block: read.block,
     hash: read.hash,
     count: txs.length,
-    tx: transactionView(txs[position], position),
+    // The one transaction shown is the one hashed.
+    tx: { ...transactionView(txs[position], position), hash: canonicalTransactionHash(txs[position]) },
     reference,
   };
 }
