@@ -19,6 +19,20 @@
  * by the endpoint and the configured identity, so two nodes or two
  * configurations never share an answer. `MISMATCH`, `UNAVAILABLE` and
  * `MISCONFIGURED` are never stored: each request asks again.
+ *
+ * Single flight. Concurrent cache misses for the same key share one lookup:
+ * one `get_chain_info` call, holding one limiter slot, whose answer every
+ * caller receives, and which alone stores a `VERIFIED` or `UNVERIFIED`
+ * answer. The registry belongs to the cache, so the key, and the isolation of
+ * endpoints and configured identities, are the cache's. An entry is removed
+ * as soon as its lookup settles, whatever the outcome, so a lookup that
+ * failed is asked again by the next call. The lookup is bounded by the RPC
+ * timeout; callers have no cancellation of their own, so none can abandon a
+ * lookup another caller still waits for. At most `maxEntries` lookups (the
+ * cache's own bound, 32) are in flight at once; past that, a call is
+ * `UNAVAILABLE` (`overloaded`) and asks nothing. Callers sharing a cache are
+ * expected to share the RPC options (in production, the defaults): the first
+ * caller's options carry the shared lookup.
  */
 
 import { BoundedCache, DEFAULT_CACHE_LIMITS } from "./cache";
@@ -47,6 +61,9 @@ export interface ChainOptions extends RpcOptions {
 
 const identityCache = new BoundedCache<ChainIdentityStatus>(DEFAULT_CACHE_LIMITS);
 
+/** Lookups in flight, per cache: the single-flight registry. */
+const inFlightByCache = new WeakMap<BoundedCache<ChainIdentityStatus>, Map<string, Promise<ChainIdentityStatus>>>();
+
 export async function getChainIdentityStatus(options: ChainOptions = {}): Promise<ChainIdentityStatus> {
   let expected;
   try {
@@ -71,12 +88,38 @@ export async function getChainIdentityStatus(options: ChainOptions = {}): Promis
   const cache = options.cache ?? identityCache;
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
-  const status = await askNode(expected, options);
-  if (status.status === "VERIFIED" || status.status === "UNVERIFIED") {
-    // 32-byte hex strings: a few hundred bytes, whatever the authority count.
-    cache.set(key, status, 256 + 80 * status.authorities.length);
+
+  let inFlight = inFlightByCache.get(cache);
+  if (inFlight === undefined) {
+    inFlight = new Map();
+    inFlightByCache.set(cache, inFlight);
   }
-  return status;
+  const pending = inFlight.get(key);
+  if (pending !== undefined) return pending;
+  if (inFlight.size >= cache.limits.maxEntries) return { status: "UNAVAILABLE", reason: "overloaded" };
+
+  const registry = inFlight;
+  const lookup = askNode(expected, options).then((status) => {
+    if (status.status === "VERIFIED" || status.status === "UNVERIFIED") {
+      // 32-byte hex strings: a few hundred bytes, whatever the authority count.
+      cache.set(key, status, 256 + 80 * status.authorities.length);
+    }
+    return status;
+  });
+  registry.set(key, lookup);
+  // Removed once settled, on success or failure. Both outcomes are handled
+  // here, so this cleanup never leaves a rejection unhandled; each caller
+  // still receives the lookup's own outcome.
+  const settle = () => {
+    if (registry.get(key) === lookup) registry.delete(key);
+  };
+  lookup.then(settle, settle);
+  return lookup;
+}
+
+/** For tests: lookups now in flight for `cache` (the process-wide one by default). */
+export function identityLookupsInFlight(cache: BoundedCache<ChainIdentityStatus> = identityCache): number {
+  return inFlightByCache.get(cache)?.size ?? 0;
 }
 
 async function askNode(

@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import * as rpc from "../.test-build/lib/rpc.js";
 import { ConcurrencyLimiter } from "../.test-build/lib/limiter.js";
 import { BoundedCache } from "../.test-build/lib/cache.js";
-import { getChainIdentityStatus } from "../.test-build/lib/chain.js";
+import { getChainIdentityStatus, identityLookupsInFlight } from "../.test-build/lib/chain.js";
 import { BLOCKS_PAGE_SIZE, getBlockPage, getRecentBlocks } from "../.test-build/lib/blocks.js";
 import { parseExact, stringifyExact } from "../.test-build/lib/exact-json.js";
 import {
@@ -469,4 +469,222 @@ test("the UI's reads send only allow-listed read methods, never a write", async 
   const methods = new Set(node.calls);
   for (const m of methods) assert.ok(rpc.READ_METHODS.includes(m), m);
   assert.ok(!methods.has("submit_transaction") && !methods.has("produce_block"));
+});
+
+// ── EXP-2-FIX-2: single-flight identity lookups ──────────────────────────
+
+/**
+ * A stub node whose get_chain_info answers are held until `release()`, so
+ * concurrent callers really overlap. `answer` decides each answer: a result
+ * object, "fail" (network failure), or "hang" (never answers; ends only when
+ * the caller's signal aborts). Records every method called.
+ */
+function heldChainInfo(answer = () => DEV) {
+  const calls = [];
+  const gates = [];
+  const fetch = async (_u, init) => {
+    const req = parseExact(init.body);
+    calls.push(req.method);
+    const a = answer(req);
+    if (a === "hang") {
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    }
+    await new Promise((r) => gates.push(r));
+    if (a === "fail") throw new TypeError("fetch failed");
+    const result = { ...a, genesis_hash: a.genesis_hash === DEV.genesis_hash ? H(0n) : a.genesis_hash };
+    return new Response(stringifyExact({ jsonrpc: "2.0", result, id: req.id }), { status: 200 });
+  };
+  const release = () => gates.splice(0).forEach((g) => g());
+  return { fetch, calls, release, held: () => gates.length };
+}
+const flush = () => new Promise((r) => setImmediate(r));
+/** A referenced deadline: keeps Node 20's test runner alive, and fails instead of hanging. */
+async function within(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const CONFIGURED = { MBONGO_EXPECTED_CHAIN_ID: DEV.chain_id };
+
+test("ten concurrent callers with one configuration share one get_chain_info, in one limiter slot", async () => {
+  let now = 0;
+  const cache = new BoundedCache({}, () => now);
+  const limiter = new ConcurrencyLimiter(2, 8);
+  const node = heldChainInfo();
+  const o = { url: URL_A, fetch: node.fetch, env: CONFIGURED, cache, limiter };
+  const callers = Array.from({ length: 10 }, () => getChainIdentityStatus(o));
+  await flush();
+  assert.equal(node.calls.length, 1, "one underlying request for ten callers");
+  assert.equal(identityLookupsInFlight(cache), 1);
+  assert.deepEqual(limiter.stats(), { active: 1, queued: 0 }, "one limiter slot, nothing queued");
+  node.release();
+  const results = await within(Promise.all(callers), 2000, "the shared lookup");
+  assert.equal(results.length, 10);
+  for (const r of results) {
+    assert.deepEqual(r, { status: "VERIFIED", genesisChecked: false, chainId: DEV.chain_id, genesisHash: H(0n), authorities: [...DEV.authorities] });
+  }
+  assert.equal(identityLookupsInFlight(cache), 0, "removed once settled");
+  assert.deepEqual(limiter.stats(), { active: 0, queued: 0 });
+  assert.equal(cache.stats().entries, 1, "stored once");
+  // Then cached for 2 s, and asked again from 2 s.
+  now = 1999;
+  await getChainIdentityStatus(o);
+  assert.equal(node.calls.length, 1, "a cache hit within 2 s");
+  now = 2000;
+  const again = getChainIdentityStatus(o);
+  await flush();
+  assert.equal(node.calls.length, 2, "a new lookup at 2 s");
+  node.release();
+  assert.equal((await within(again, 2000, "the second lookup")).status, "VERIFIED");
+  assert.deepEqual([...new Set(node.calls)], ["get_chain_info"], "only get_chain_info, never a write");
+});
+
+test("concurrent lookups never share across endpoints, chain ids, genesis hashes or an unconfigured identity", async () => {
+  const cache = new BoundedCache();
+  const node = heldChainInfo();
+  const at = (url, env) => getChainIdentityStatus({ url, fetch: node.fetch, env, cache, limiter: new ConcurrencyLimiter(2, 8) });
+  const lookups = {
+    a: at(URL_A, CONFIGURED),
+    b: at(URL_B, CONFIGURED),
+    otherChain: at(URL_A, { MBONGO_EXPECTED_CHAIN_ID: OTHER.chain_id }),
+    withGenesis: at(URL_A, { ...CONFIGURED, MBONGO_EXPECTED_GENESIS_HASH: H(0n) }),
+    otherGenesis: at(URL_A, { ...CONFIGURED, MBONGO_EXPECTED_GENESIS_HASH: H(9n) }),
+    unconfigured: at(URL_A, {}),
+  };
+  // A second caller for two of the keys joins its lookup, not another one.
+  const joinA = at(URL_A, CONFIGURED);
+  const joinUnconfigured = at(URL_A, {});
+  await flush();
+  assert.equal(node.calls.length, 6, "six distinct keys, six lookups");
+  assert.equal(identityLookupsInFlight(cache), 6);
+  node.release();
+  const entries = await within(Promise.all(Object.entries(lookups).map(async ([k, p]) => [k, await p])), 2000, "the lookups");
+  const r = Object.fromEntries(entries);
+  assert.equal(r.a.status, "VERIFIED");
+  assert.equal(r.b.status, "VERIFIED");
+  assert.deepEqual(r.otherChain, { status: "MISMATCH", field: "chain_id", expected: OTHER.chain_id, reported: DEV.chain_id });
+  assert.equal(r.withGenesis.status, "VERIFIED");
+  assert.equal(r.withGenesis.genesisChecked, true);
+  assert.deepEqual(r.otherGenesis, { status: "MISMATCH", field: "genesis_hash", expected: H(9n), reported: H(0n) });
+  assert.equal(r.unconfigured.status, "UNVERIFIED", "an unconfigured caller never receives a configured caller's VERIFIED");
+  assert.equal((await joinA).status, "VERIFIED");
+  assert.equal((await joinUnconfigured).status, "UNVERIFIED");
+  assert.equal(identityLookupsInFlight(cache), 0);
+  assert.equal(cache.stats().entries, 4, "VERIFIED and UNVERIFIED stored; the two mismatches not");
+});
+
+test("a shared MISMATCH is never stored, and a malformed configuration never asks", async () => {
+  const cache = new BoundedCache();
+  const node = heldChainInfo(() => OTHER);
+  const o = { url: URL_A, fetch: node.fetch, env: CONFIGURED, cache, limiter: new ConcurrencyLimiter(2, 8) };
+  const callers = Array.from({ length: 3 }, () => getChainIdentityStatus(o));
+  await flush();
+  assert.equal(node.calls.length, 1);
+  node.release();
+  for (const r of await within(Promise.all(callers), 2000, "the mismatch")) assert.equal(r.status, "MISMATCH");
+  assert.equal(identityLookupsInFlight(cache), 0);
+  assert.equal(cache.stats().entries, 0, "a mismatch is not stored");
+  const later = getChainIdentityStatus(o);
+  await flush();
+  assert.equal(node.calls.length, 2, "the next call asks again");
+  node.release();
+  assert.equal((await within(later, 2000, "the next lookup")).status, "MISMATCH");
+
+  const mis = heldChainInfo();
+  const bad = await Promise.all(
+    Array.from({ length: 5 }, () => getChainIdentityStatus({ url: URL_A, fetch: mis.fetch, env: { MBONGO_EXPECTED_CHAIN_ID: "0x12" }, cache })),
+  );
+  assert.ok(bad.every((s) => s.status === "MISCONFIGURED"));
+  assert.equal(mis.calls.length, 0, "no request, and no lookup registered");
+  assert.equal(identityLookupsInFlight(cache), 0);
+});
+
+test("a shared failure (network, timeout, malformed) reaches every waiter, is not stored, and frees the lookup", async () => {
+  const cache = new BoundedCache();
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const cases = [
+      { name: "network failure", answer: () => "fail", reason: "unavailable", release: true },
+      { name: "timeout", answer: () => "hang", reason: "timeout", release: false, timeoutMs: 60 },
+      { name: "malformed answer", answer: () => ({ chain_id: "0x12", genesis_hash: H(0n), authorities: [] }), reason: "malformed", release: true },
+    ];
+    assert.equal(cases.length, 3);
+    for (const c of cases) {
+      const node = heldChainInfo(c.answer);
+      const o = { url: URL_A, fetch: node.fetch, env: CONFIGURED, cache, limiter: new ConcurrencyLimiter(2, 8), timeoutMs: c.timeoutMs };
+      const callers = Array.from({ length: 4 }, () => getChainIdentityStatus(o));
+      await flush();
+      assert.equal(node.calls.length, 1, `${c.name}: one lookup for four callers`);
+      assert.equal(identityLookupsInFlight(cache), 1);
+      if (c.release) node.release();
+      const results = await within(Promise.all(callers), 2000, c.name);
+      for (const r of results) assert.deepEqual(r, { status: "UNAVAILABLE", reason: c.reason }, c.name);
+      assert.equal(identityLookupsInFlight(cache), 0, `${c.name}: the lookup is freed`);
+      assert.equal(cache.stats().entries, 0, `${c.name}: nothing stored`);
+      // The next call starts a fresh lookup.
+      const ok = heldChainInfo();
+      const fresh = getChainIdentityStatus({ ...o, fetch: ok.fetch, timeoutMs: undefined });
+      await flush();
+      assert.equal(ok.calls.length, 1, `${c.name}: a fresh lookup after the failure`);
+      ok.release();
+      assert.equal((await within(fresh, 2000, "the fresh lookup")).status, "VERIFIED");
+      cache.clear();
+    }
+    // A lookup that rejects (a programming error, not an RPC failure): every
+    // caller receives the rejection, the entry is freed, nothing is unhandled.
+    let reads = 0;
+    const throwing = {
+      get url() {
+        reads++;
+        if (reads > 1) throw new Error("boom");
+        return URL_A;
+      },
+      fetch: heldChainInfo().fetch,
+      env: CONFIGURED,
+      cache,
+    };
+    const first = getChainIdentityStatus(throwing);
+    await assert.rejects(first, /boom/);
+    await flush();
+    assert.equal(identityLookupsInFlight(cache), 0, "a rejected lookup is freed too");
+    await flush();
+    await flush();
+    assert.equal(unhandled.length, 0, `no unhandled rejection (${unhandled.map(String).join(", ")})`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("the in-flight registry is bounded by the cache's maxEntries; past it a call is refused without asking", async () => {
+  const cache = new BoundedCache({ maxEntries: 3 });
+  const node = heldChainInfo();
+  const at = (url) => getChainIdentityStatus({ url, fetch: node.fetch, env: CONFIGURED, cache, limiter: new ConcurrencyLimiter(4, 8) });
+  const held = ["http://n1.test:9944", "http://n2.test:9944", "http://n3.test:9944"].map(at);
+  await flush();
+  assert.equal(identityLookupsInFlight(cache), 3);
+  assert.deepEqual(await at("http://n4.test:9944"), { status: "UNAVAILABLE", reason: "overloaded" }, "a fourth key is refused");
+  assert.equal(node.calls.length, 3, "the refused call sent nothing");
+  const join = at("http://n1.test:9944");
+  await flush();
+  assert.equal(node.calls.length, 3, "a key already in flight still joins its lookup");
+  node.release();
+  await within(Promise.all([...held, join]), 2000, "the held lookups");
+  assert.equal(identityLookupsInFlight(cache), 0);
+  const after = at("http://n4.test:9944");
+  await flush();
+  node.release();
+  assert.equal((await within(after, 2000, "the fourth key")).status, "VERIFIED", "admitted once the registry has room");
+  // The process-wide bounds are unchanged.
+  assert.equal(rpc.RPC_LIMITER.maxActive, 2);
+  assert.equal(rpc.RPC_LIMITER.maxQueued, 8);
+  assert.equal(rpc.MAX_RPC_RESPONSE_BYTES, 64 * 1024 * 1024);
+  assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
 });
