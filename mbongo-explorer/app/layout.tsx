@@ -36,6 +36,7 @@ export default function RootLayout({
             <nav aria-label="Main" className="header-nav">
               <Link href="/">Overview</Link>
               <Link href="/blocks">Blocks</Link>
+              <Link href="/transactions">Transactions</Link>
             </nav>
             <Suspense
               fallback={

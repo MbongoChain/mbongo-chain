@@ -8,6 +8,7 @@
 // be established, the busy state, responsive and accessible markup.
 
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +17,13 @@ const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.EXPLORER_TEST_PORT ?? 27391);
 const TIP = 3n;
 const READ = new Set(["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+// EXP-3: block 2 carries the three transactions of the shared rpc_v0.3 wire
+// fixture (Transfer, ComputeTask, AnchorReceipt, in body order); the others
+// carry none. Small integers only, so JSON.stringify keeps them exact.
+const RPC_V3 = JSON.parse(readFileSync(new URL("../../test-vectors/rpc/compute-task-rpc-v3.json", import.meta.url), "utf8"));
+const TX_FIXTURE = RPC_V3.block.object.body.transactions;
+const TX_FIXTURE_JSON = JSON.stringify(TX_FIXTURE);
+const MINIMAL_TASK_ID = "0x" + RPC_V3.transactions.find((t) => t.name === "minimal").expected.task_id;
 const H = (b) => "0x" + b.repeat(32);
 const CHAIN_ID = H("2f");
 const AUTHORITY = H("33");
@@ -28,7 +36,7 @@ const seen = [];
 const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
 const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
 
 // What a test may change: the genesis hash get_chain_info reports, and a delay.
 const node = { genesis: HASH(0n), delayMs: 0 };
@@ -182,6 +190,63 @@ try {
   r = await page("/block/2");
   check("/block/2 producer differs from the declared authority", text(r.html).includes("Differs from declared authority"));
 
+  // ── EXP-3: transactions by position ───────────────────────────────────────
+  t = text(r.html);
+  check(
+    "/block/2 lists its 3 transactions in block order, as positions",
+    t.includes(">Transactions</h2>") &&
+      [0, 1, 2].every((i) => r.html.includes(`href="/block/2/tx/${i}?block=${HASH(2n)}"`)) &&
+      t.indexOf(">Transfer<") < t.indexOf(">ComputeTask<") &&
+      t.indexOf(">ComputeTask<") < t.indexOf(">AnchorReceipt<"),
+  );
+  check("/block/2 says a position is not a transaction hash", t.includes("it is a positional reference, not a transaction hash"));
+  check(
+    "/block/2 transaction table is a labelled scroll region with header cells",
+    /aria-label="Transactions 0 to 2 of 3, in block order" tabindex="0"/.test(r.html) && t.includes(">Position</th>"),
+  );
+  r = await page("/block/3");
+  check("/block/3 has an empty transactions state", text(r.html).includes("This block contains no transactions."));
+  r = await page(`/block/2/tx/1?block=${HASH(2n)}`);
+  t = text(r.html);
+  check("/block/2/tx/1 renders the ComputeTask at position 1 of 3", t.includes("Transaction at position 1 in block #2") && t.includes("position 1 of 3") && t.includes(">ComputeTask<"));
+  check("/block/2/tx/1 shows the sender and signature in full, as recorded", t.includes(`>${TX_FIXTURE[1].sender}</code>`) && t.includes(`>${TX_FIXTURE[1].signature}</code>`));
+  check("/block/2/tx/1 shows the task id the vector expects", t.includes(`>${MINIMAL_TASK_ID}</code>`));
+  check("/block/2/tx/1 shows the block hash, never the state root", t.includes(`>${HASH(2n)}</code>`) && !r.html.includes(STATE(2n)));
+  check(
+    "/block/2/tx/1 names what the protocol or node does not provide",
+    t.includes("Not provided by the protocol") && t.includes("Not exposed by the node") && t.includes("success is not inferred from inclusion") && t.includes("Not shown in this version"),
+  );
+  check("/block/2/tx/1 never calls the position a hash, and claims no verification", t.includes("Not a transaction hash") && t.includes("the Explorer does not verify it") && !/signature (is )?valid|verified transaction/i.test(t));
+  check("/block/2/tx/1 with its own block hash shows no change warning", !t.includes("has changed since this link was made"));
+  r = await page(`/block/2/tx/0?block=${HASH(7n)}`);
+  check("/block/2/tx/0 made from another block warns that the block changed", text(r.html).includes("has changed since this link was made") && text(r.html).includes(">Transfer<"));
+  r = await page("/block/2/tx/3");
+  check("/block/2/tx/3 is past the block's transactions", text(r.html).includes("No transaction at this position") && text(r.html).includes("positions 0 to 2"));
+  r = await page("/block/3/tx/0");
+  check("/block/3/tx/0 in an empty block is not found", text(r.html).includes("Block #3 contains no transactions."));
+  for (const bad of ["abc", "-1", "1e3", "4294967296", "%3Cscript%3Ealert(1)%3C%2Fscript%3E"]) {
+    r = await page(`/block/2/tx/${bad}`);
+    check(`/block/2/tx/${bad} is an invalid position`, text(r.html).includes("Invalid transaction position") && !r.html.includes("<script>alert(1)"));
+  }
+  r = await page("/block/2/tx/0?block=0xZZ");
+  check("/block/2/tx/0 with a malformed block reference is refused", text(r.html).includes("Invalid block reference"));
+  r = await page("/block/2?txpage=1");
+  check("/block/2?txpage=1 past the last transaction page is not found", text(r.html).includes("Transaction page not found"));
+  r = await page("/block/2?txpage=x");
+  check("/block/2?txpage=x is an invalid transaction page", text(r.html).includes("Invalid transaction page"));
+  r = await page("/transactions");
+  check("/transactions offers a lookup by position, and says there is no hash search", text(r.html).includes("Find a transaction") && text(r.html).includes("There is no search by transaction hash"));
+  let go = await fetch(base + "/transactions/find?height=2&position=2", { redirect: "manual" });
+  check("/transactions/find with a valid pair is a 303 to that transaction", go.status === 303 && go.headers.get("location") === "/block/2/tx/2");
+  const found = await fetch(base + "/transactions/find?height=2&position=2");
+  check("following it renders that transaction", found.url.endsWith("/block/2/tx/2") && text(await found.text()).includes("Transaction at position 2 in block #2"));
+  go = await fetch(base + "/transactions/find?height=abc&position=1", { redirect: "manual" });
+  check("/transactions/find with an invalid height goes back to the form", go.status === 303 && go.headers.get("location") === "/transactions?height=abc&position=1");
+  r = await page("/transactions?height=abc&position=1");
+  check("/transactions with an invalid height explains, and links nowhere", text(r.html).includes("A block height is a non-negative integer") && !r.html.includes("/block/abc"));
+  go = await fetch(base + "/transactions/find?height=2&height=3&position=1", { redirect: "manual" });
+  check("/transactions/find with a repeated height is not a lookup", go.status === 303 && go.headers.get("location").startsWith("/transactions?"));
+
   for (const bad of ["12abc", "1e3", "-1", "0x1", "%20"]) {
     r = await page(`/block/${bad}`);
     check(`/block/${bad} is an invalid height`, text(r.html).includes("Invalid block height") && r.html.includes("decimal digits only"));
@@ -231,6 +296,8 @@ try {
   check("/ with the node down is unavailable", text(r.html).includes("Node unavailable") && badge(r.html) === "UNAVAILABLE");
   r = await page("/blocks");
   check("/blocks with the node down is unavailable", text(r.html).includes("Node unavailable"));
+  r = await page("/block/2/tx/0");
+  check("/block/2/tx/0 with the node down is unavailable", text(r.html).includes("Node unavailable"));
   await explorer.stop();
   explorer = undefined;
   await new Promise((r) => stub.listen(Number(new URL(stubUrl).port), "127.0.0.1", r));
@@ -255,6 +322,10 @@ try {
     }
     r = await page("/block/3");
     check(`/block/3 producer check: ${s.producer}`, text(r.html).includes(s.producer));
+    if (s.status === "MISMATCH") {
+      r = await page("/block/2/tx/0");
+      check("/block/2/tx/0 warns that the transaction is from another chain", text(r.html).includes("The transaction below is the node"));
+    }
     await explorer.stop();
     explorer = undefined;
   }

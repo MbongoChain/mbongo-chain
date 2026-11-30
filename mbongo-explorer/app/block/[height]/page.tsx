@@ -6,13 +6,16 @@ import { getBlockWithHash } from "@/lib/blocks";
 import { stringifyExact } from "@/lib/exact-json";
 import { formatTimestamp } from "@/lib/format";
 import { parseHeight, U64_MAX } from "@/lib/height";
+import { parseIndex, transactionPage, TX_PAGE_SIZE } from "@/lib/transactions";
 import { compareProducer, describeFailure, failureLogLine, PRODUCER_LABELS } from "@/lib/view";
+import { TransactionTable } from "@/components/transaction-table";
 import { RawJson } from "./raw-json";
 
 export const dynamic = "force-dynamic";
 
 interface PageProps {
   params: Promise<{ height: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }
 
 const BACK = { href: "/blocks", label: "Back to blocks" };
@@ -26,9 +29,20 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-export default async function BlockDetailPage({ params }: PageProps) {
+export default async function BlockDetailPage({ params, searchParams }: PageProps) {
   const { height: heightParam } = await params;
   const parsed = parseHeight(heightParam);
+  const { txpage } = await searchParams;
+  const txPageParsed = txpage === undefined ? ({ ok: true, value: 0 } as const) : parseIndex(txpage);
+  if (!txPageParsed.ok) {
+    return (
+      <StateCard
+        title="Invalid transaction page"
+        message="The transaction page must be one non-negative integer, in decimal digits only."
+        back={BACK}
+      />
+    );
+  }
 
   if (!parsed.ok) {
     return (
@@ -68,6 +82,7 @@ export default async function BlockDetailPage({ params }: PageProps) {
   const { block, hash, tip } = read;
   const { header } = block;
   const check = compareProducer(height, header.producer, identity);
+  const txPage = transactionPage(block, txPageParsed.value);
 
   return (
     <>
@@ -140,6 +155,59 @@ export default async function BlockDetailPage({ params }: PageProps) {
           <span className="muted">Chain tip</span>
         )}
       </nav>
+
+      <section className="tx-section" aria-labelledby="transactions-title">
+        <h2 className="page-title" id="transactions-title">
+          Transactions
+        </h2>
+        <p className="page-note">
+          In block order. A position identifies a transaction only within this block as the node serves it now: it is
+          a positional reference, not a transaction hash, and a chain reorganization can change what a position holds.
+        </p>
+        {txPage.status === "OUT_OF_RANGE" ? (
+          <StateCard
+            title="Transaction page not found"
+            message={`This block has ${txPage.total} transactions: ${txPage.pageCount} page${txPage.pageCount === 1 ? "" : "s"} of up to ${TX_PAGE_SIZE}.`}
+            back={{ href: `/block/${height}`, label: "First transactions" }}
+          />
+        ) : txPage.total === 0 ? (
+          <div className="empty-card">This block contains no transactions.</div>
+        ) : (
+          <>
+            <TransactionTable
+              rows={txPage.rows}
+              height={height}
+              blockHash={hash}
+              caption={`Transactions ${txPage.rows[0].position} to ${txPage.rows[txPage.rows.length - 1].position} of ${txPage.total}, in block order`}
+            />
+            {txPage.pageCount > 1 && (
+              <nav className="pager" aria-label="Transaction pages">
+                {txPage.page > 0 ? (
+                  <Link href={`/block/${height}?txpage=${txPage.page - 1}`} rel="prev">
+                    &larr; Previous
+                  </Link>
+                ) : (
+                  <span className="muted" aria-disabled="true">
+                    &larr; Previous
+                  </span>
+                )}
+                <span className="pager-position">
+                  Page {txPage.page + 1} of {txPage.pageCount}
+                </span>
+                {txPage.page + 1 < txPage.pageCount ? (
+                  <Link href={`/block/${height}?txpage=${txPage.page + 1}`} rel="next">
+                    Next &rarr;
+                  </Link>
+                ) : (
+                  <span className="muted" aria-disabled="true">
+                    Next &rarr;
+                  </span>
+                )}
+              </nav>
+            )}
+          </>
+        )}
+      </section>
 
       <RawJson data={stringifyExact(block, 2)} />
     </>
