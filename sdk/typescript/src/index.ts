@@ -7,3 +7,5 @@ export * from "./anchor.js";
 export * from "./retrieval.js";
 export * from "./compute-task.js";
 export * from "./signing.js";
+// Only the hash is public; the transaction encoder stays internal.
+export { transactionHash } from "./transaction.js";
