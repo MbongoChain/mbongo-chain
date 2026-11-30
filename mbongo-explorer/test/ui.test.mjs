@@ -14,7 +14,7 @@ import * as rpc from "../.test-build/lib/rpc.js";
 import { ConcurrencyLimiter } from "../.test-build/lib/limiter.js";
 import { BoundedCache } from "../.test-build/lib/cache.js";
 import { getChainIdentityStatus, identityLookupsInFlight } from "../.test-build/lib/chain.js";
-import { BLOCKS_PAGE_SIZE, getBlockPage, getRecentBlocks } from "../.test-build/lib/blocks.js";
+import { BLOCKS_PAGE_SIZE, getBlockPage, getRecentBlocks, MAX_SHARED_WAITERS, sharedReadsInFlight } from "../.test-build/lib/blocks.js";
 import { parseExact, stringifyExact } from "../.test-build/lib/exact-json.js";
 import {
   blocksHref,
@@ -687,4 +687,245 @@ test("the in-flight registry is bounded by the cache's maxEntries; past it a cal
   assert.equal(rpc.RPC_LIMITER.maxQueued, 8);
   assert.equal(rpc.MAX_RPC_RESPONSE_BYTES, 64 * 1024 * 1024);
   assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+});
+
+// ── EXP-2-FIX-2B: shared recent-block and page reads ─────────────────────
+
+/**
+ * A stub node over a consistent chain whose answers are all held until
+ * `release()`. Options: `fail` (network failure), `hang` (never answers;
+ * ends when the caller's signal aborts), `malformedAt` (a block with an
+ * invalid signature), `genesisHash` (what get_chain_info reports).
+ */
+function heldBlockNode({ tip = 3n, genesisHash = H(0n), fail, hang, malformedAt } = {}) {
+  const calls = [];
+  const gates = [];
+  const state = { tip };
+  const fetch = async (_u, init) => {
+    const req = parseExact(init.body);
+    calls.push(req.method);
+    if (hang?.(req)) {
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    }
+    await new Promise((r) => gates.push(r));
+    if (fail?.(req)) throw new TypeError("fetch failed");
+    const reply = (result) => new Response(stringifyExact({ jsonrpc: "2.0", result, id: req.id }), { status: 200 });
+    switch (req.method) {
+      case "get_block_height":
+        return reply(state.tip);
+      case "get_latest_block_hash":
+        return reply(H(state.tip));
+      case "get_chain_info":
+        return reply({ ...DEV, genesis_hash: genesisHash });
+      case "get_block_by_height": {
+        const h = req.params.height;
+        if (h === malformedAt) return reply({ ...blockAt(h), producer_signature: "0x12" });
+        if (h <= state.tip) return reply(blockAt(h));
+        return new Response(stringifyExact({ jsonrpc: "2.0", error: { code: -32603n, message: "x" }, id: req.id }), { status: 500 });
+      }
+      default:
+        throw new Error("unexpected method " + req.method);
+    }
+  };
+  return { fetch, calls, state, release: () => gates.splice(0).forEach((g) => g()) };
+}
+/** Releases held answers step by step until every promise settles. */
+async function drain(node, promises, label) {
+  let done = false;
+  const all = Promise.allSettled(promises).then((r) => {
+    done = true;
+    return r;
+  });
+  for (let i = 0; i < 1000 && !done; i++) {
+    node.release();
+    await flush();
+  }
+  return within(all, 2000, label);
+}
+const count = (calls) => calls.reduce((m, c) => ((m[c] = (m[c] ?? 0) + 1), m), {});
+const wide = () => new ConcurrencyLimiter(16, 16);
+
+test("ten identical recent-block reads share one read; the result is cached for 2 s and stays exact", async () => {
+  let now = 0;
+  const cache = new BoundedCache({}, () => now);
+  const node = heldBlockNode({ tip: 3n });
+  const o = { url: URL_A, fetch: node.fetch, cache, env: CONFIGURED, limiter: wide() };
+  const callers = Array.from({ length: 10 }, () => getRecentBlocks(10, o));
+  await flush();
+  assert.equal(sharedReadsInFlight(cache), 1, "one read in flight for ten callers");
+  assert.deepEqual(node.calls, ["get_block_height"], "only the first read started");
+  const settled = await drain(node, callers, "the shared read");
+  assert.ok(settled.every((r) => r.status === "fulfilled"));
+  const results = settled.map((r) => r.value);
+  assert.ok(results.every((r) => r === results[0]), "every caller received the same read");
+  assert.equal(results[0].tip, 3n);
+  assert.deepEqual(results[0].blocks.map((b) => b.block.header.height), [3n, 2n, 1n, 0n]);
+  assert.deepEqual(results[0].blocks.map((b) => b.hash.hash), [H(3n), H(2n), H(1n), H(0n)]);
+  assert.deepEqual(count(node.calls), { get_block_height: 2, get_block_by_height: 4, get_latest_block_hash: 1, get_chain_info: 1 }, "exactly one read's calls");
+  assert.equal(sharedReadsInFlight(cache), 0, "removed once settled");
+  assert.equal(cache.stats().entries, 1);
+  const before = node.calls.length;
+  now = 1999;
+  await getRecentBlocks(10, o);
+  assert.equal(node.calls.length, before, "a cache hit within 2 s");
+  now = 2000;
+  const again = getRecentBlocks(10, o);
+  await drain(node, [again], "the read after expiry");
+  assert.ok(node.calls.length > before, "a new read at 2 s");
+  for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
+});
+
+test("recent-block reads never share across endpoints, identities or counts", async () => {
+  const cache = new BoundedCache();
+  const node = heldBlockNode({ tip: 3n });
+  const read = (url, env, n = 10) => getRecentBlocks(n, { url, fetch: node.fetch, cache, env, limiter: wide() });
+  const reads = [
+    read(URL_A, CONFIGURED),
+    read(URL_B, CONFIGURED),
+    read(URL_A, { MBONGO_EXPECTED_CHAIN_ID: OTHER.chain_id }),
+    read(URL_A, { ...CONFIGURED, MBONGO_EXPECTED_GENESIS_HASH: H(0n) }),
+    read(URL_A, {}),
+    read(URL_A, CONFIGURED, 2),
+  ];
+  const joins = [read(URL_A, CONFIGURED), read(URL_A, CONFIGURED, 2)];
+  await flush();
+  assert.equal(sharedReadsInFlight(cache), 6, "six distinct keys, six reads");
+  assert.equal(node.calls.length, 6, "joiners started nothing");
+  const settled = await drain(node, [...reads, ...joins], "the isolated reads");
+  const v = settled.map((r) => r.value);
+  assert.equal(v[0].blocks.length, 4);
+  assert.equal(v[5].blocks.length, 2, "a different count is a different read");
+  assert.equal(v[6], v[0], "a joiner of key A received read A");
+  assert.equal(v[7], v[5], "a joiner of count 2 received the count-2 read");
+  for (let i = 1; i < 5; i++) assert.notEqual(v[i], v[0], `read ${i} is its own`);
+  assert.equal(sharedReadsInFlight(cache), 0);
+});
+
+test("pages share a read only for the same snapshot and page; a moving tip never shares a wrong hash", async () => {
+  const cache = new BoundedCache();
+  const node = heldBlockNode({ tip: 45n });
+  const page = (snap, p) => getBlockPage(snap, p, { url: URL_A, fetch: node.fetch, cache, env: CONFIGURED, limiter: wide() });
+  const reads = [page(45n, 1n), page(44n, 1n), page(45n, 2n), page(undefined, 0n)];
+  const joins = [page(45n, 1n), page(undefined, 0n)];
+  await flush();
+  assert.equal(sharedReadsInFlight(cache), 4, "four distinct snapshot/page keys");
+  assert.deepEqual(node.calls, Array(4).fill("get_block_height"), "four reads started, joiners none");
+  // Each read takes its tip (45); then the tip moves on while they are in flight.
+  node.release();
+  await flush();
+  node.state.tip = 52n;
+  const v = (await drain(node, [...reads, ...joins], "the page reads")).map((r) => r.value);
+  const heights = (p) => p.blocks.map((b) => b.block.header.height);
+  assert.deepEqual(heights(v[0]), Array.from({ length: 20 }, (_, i) => 25n - BigInt(i)), "snapshot 45, page 1");
+  assert.deepEqual(heights(v[1]), Array.from({ length: 20 }, (_, i) => 24n - BigInt(i)), "snapshot 44, page 1");
+  assert.deepEqual(heights(v[2]), Array.from({ length: 6 }, (_, i) => 5n - BigInt(i)), "snapshot 45, page 2");
+  assert.equal(v[4], v[0], "a joiner of (45, 1) received that read");
+  assert.equal(v[5], v[3], "a joiner of the latest page received that read");
+  // The latest read began at tip 45; the tip moved to 52 before its tip check,
+  // so block 45's hash comes from block 46's parent hash, never from the moved
+  // get_latest_block_hash (EXP-1). Both callers received the same correct hash.
+  assert.equal(v[3].snapshot, 45n);
+  assert.equal(v[3].blocks[0].hash.hash, H(45n));
+  assert.notEqual(v[3].blocks[0].hash.hash, H(52n));
+  for (const p of [v[0], v[1], v[2], v[3]]) {
+    for (const b of p.blocks) assert.notEqual(b.hash.hash, b.block.header.state_root);
+  }
+  assert.equal(sharedReadsInFlight(cache), 0);
+  // After it settled, a new latest read starts afresh at the new tip.
+  const fresh = page(undefined, 0n);
+  const [r] = await drain(node, [fresh], "the fresh latest page");
+  assert.equal(r.value.snapshot, 52n);
+});
+
+test("shared failures (network, timeout, malformed block) reach every waiter, free the read, and are retried fresh", async () => {
+  const cache = new BoundedCache();
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const cases = [
+      { name: "network failure", node: heldBlockNode({ fail: () => true }), kind: "unavailable" },
+      { name: "timeout", node: heldBlockNode({ hang: (req) => req.method === "get_block_height" }), kind: "timeout", timeoutMs: 60 },
+      { name: "malformed block", node: heldBlockNode({ malformedAt: 2n }), kind: "malformed" },
+    ];
+    assert.equal(cases.length, 3);
+    for (const c of cases) {
+      const o = { url: URL_A, fetch: c.node.fetch, cache, env: CONFIGURED, limiter: wide(), timeoutMs: c.timeoutMs };
+      const callers = Array.from({ length: 4 }, () => getRecentBlocks(10, o));
+      await flush();
+      assert.equal(sharedReadsInFlight(cache), 1, `${c.name}: one read for four callers`);
+      const settled = await drain(c.node, callers, c.name);
+      for (const r of settled) {
+        assert.equal(r.status, "rejected", c.name);
+        assert.equal(r.reason.kind, c.kind, c.name);
+      }
+      assert.equal(sharedReadsInFlight(cache), 0, `${c.name}: the read is freed`);
+      assert.equal(cache.stats().entries, 0, `${c.name}: nothing stored`);
+      const good = heldBlockNode();
+      const [retry] = await drain(good, [getRecentBlocks(10, { ...o, fetch: good.fetch, timeoutMs: undefined })], "the retry");
+      assert.equal(retry.status, "fulfilled", `${c.name}: a later call reads afresh`);
+      assert.ok(good.calls.length > 0);
+      cache.clear();
+    }
+    await flush();
+    await flush();
+    assert.equal(unhandled.length, 0, `no unhandled rejection (${unhandled.map(String).join(", ")})`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("an inconsistent read is shared with its waiters, never stored, and never fills a hash with a state root", async () => {
+  const cache = new BoundedCache();
+  const node = heldBlockNode({ tip: 3n, genesisHash: H(9n) });
+  const o = { url: URL_A, fetch: node.fetch, cache, env: CONFIGURED, limiter: wide() };
+  const v = (await drain(node, Array.from({ length: 3 }, () => getRecentBlocks(10, o)), "the inconsistent read")).map((r) => r.value);
+  assert.ok(v.every((r) => r === v[0]));
+  assert.deepEqual(v[0].blocks.at(-1).hash, { status: "HASH_UNAVAILABLE", reason: "inconsistent" });
+  assert.deepEqual(v[0].blocks.slice(0, 3).map((b) => b.hash.status), ["OK", "OK", "OK"]);
+  assert.equal(cache.stats().entries, 0, "an inconsistent read is not stored");
+  assert.equal(sharedReadsInFlight(cache), 0);
+  const before = node.calls.length;
+  await drain(node, [getRecentBlocks(10, o)], "the next read");
+  assert.ok(node.calls.length > before, "the next call reads again");
+});
+
+test("shared reads are bounded: registry entries by the cache's maxEntries, waiters per read by maxSharedWaiters", async () => {
+  const cache = new BoundedCache({ maxEntries: 2 });
+  const node = heldBlockNode({ tip: 3n });
+  const read = (url, extra = {}) => getRecentBlocks(10, { url, fetch: node.fetch, cache, env: CONFIGURED, limiter: wide(), ...extra });
+  const first = read("http://n1.test:9944");
+  const second = read("http://n2.test:9944");
+  await flush();
+  assert.equal(sharedReadsInFlight(cache), 2);
+  const sent = node.calls.length;
+  await assert.rejects(read("http://n3.test:9944"), { kind: "overloaded" }, "a third key is refused");
+  assert.equal(node.calls.length, sent, "the refused read sent nothing");
+  const join = read("http://n1.test:9944");
+  await drain(node, [first, second, join], "the bounded reads");
+  assert.equal(sharedReadsInFlight(cache), 0);
+  await drain(node, [read("http://n3.test:9944")], "the third key, now admitted");
+
+  // Waiters: at most 3 callers per read, the starter included.
+  const small = new BoundedCache();
+  const w = (u = URL_A) => getRecentBlocks(10, { url: u, fetch: node.fetch, cache: small, env: CONFIGURED, limiter: wide(), maxSharedWaiters: 3 });
+  const three = [w(), w(), w()];
+  await flush();
+  await assert.rejects(w(), { kind: "overloaded" }, "a fourth waiter is refused");
+  assert.equal(sharedReadsInFlight(small), 1, "the shared read continues");
+  const ok = await drain(node, three, "the three waiters");
+  assert.ok(ok.every((r) => r.status === "fulfilled"));
+  assert.equal(MAX_SHARED_WAITERS, 64);
+  assert.equal(rpc.RPC_LIMITER.maxActive, 2);
+  assert.equal(rpc.RPC_LIMITER.maxQueued, 8);
+});
+
+test("a shared page near u64::MAX keeps every height exact for every waiter", async () => {
+  const node = heldBlockNode({ tip: U64_MAX });
+  const o = { url: URL_A, fetch: node.fetch, cache: new BoundedCache(), env: CONFIGURED, limiter: wide() };
+  const v = (await drain(node, Array.from({ length: 3 }, () => getBlockPage(U64_MAX, 1n, o)), "the u64 page")).map((r) => r.value);
+  assert.ok(v.every((p) => p === v[0]));
+  assert.deepEqual(v[0].blocks.map((b) => b.block.header.height), Array.from({ length: 20 }, (_, i) => U64_MAX - 20n - BigInt(i)));
+  assert.equal(v[0].blocks[0].hash.hash, H(U64_MAX - 20n));
+  for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
 });

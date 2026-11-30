@@ -74,6 +74,8 @@ export interface DataOptions extends RpcOptions {
   cache?: BoundedCache<RecentBlocks>;
   /** For tests: the environment that keys the cache, instead of `process.env`. */
   env?: Record<string, string | undefined>;
+  /** For tests: the most callers that may share one read (default {@link MAX_SHARED_WAITERS}). */
+  maxSharedWaiters?: number;
 }
 
 /** The most recent blocks one call returns. */
@@ -304,11 +306,67 @@ export function approximateSize(value: unknown, cap: number): number {
   return total;
 }
 
+// ── Shared reads ─────────────────────────────────────────────────────────
+
+/** The most callers that may wait on one shared read, its starter included. */
+export const MAX_SHARED_WAITERS = 64;
+
+interface Flight {
+  promise: Promise<unknown>;
+  waiters: number;
+}
+
+/** Reads in flight, per cache: the single-flight registry. */
+const flightsByCache = new WeakMap<object, Map<string, Flight>>();
+
+/**
+ * Runs `start` once for concurrent callers with the same `key`: the first
+ * caller starts the read, later ones receive the same outcome. Each read is
+ * one complete read under the EXP-1 rules, so a caller gets exactly what it
+ * would have read alone, never parts of two reads. The entry is removed as soon
+ * as the read settles, whatever the outcome, so a failed read is never shared
+ * with a later caller. Bounded: at most `maxEntries` reads in flight per
+ * scope, and `maxWaiters` callers per read; past either, the call is refused
+ * as `overloaded` and reads nothing. Every RPC call keeps its own timeout, so
+ * a read, and its waiters, are bounded by those.
+ */
+function sharedRead<V>(scope: object, key: string, maxEntries: number, maxWaiters: number, start: () => Promise<V>): Promise<V> {
+  let flights = flightsByCache.get(scope);
+  if (flights === undefined) {
+    flights = new Map();
+    flightsByCache.set(scope, flights);
+  }
+  const existing = flights.get(key);
+  if (existing !== undefined) {
+    if (existing.waiters >= maxWaiters) return Promise.reject(new RpcError("overloaded", "get_block_height"));
+    existing.waiters++;
+    return existing.promise as Promise<V>;
+  }
+  if (flights.size >= maxEntries) return Promise.reject(new RpcError("overloaded", "get_block_height"));
+  const promise = start();
+  const flight: Flight = { promise, waiters: 1 };
+  const registry = flights;
+  registry.set(key, flight);
+  // Both outcomes are handled here, so this cleanup never leaves a rejection
+  // unhandled; each caller still receives the read's own outcome.
+  const settle = () => {
+    if (registry.get(key) === flight) registry.delete(key);
+  };
+  promise.then(settle, settle);
+  return promise;
+}
+
+/** For tests: reads now in flight for `cache` (the process-wide one by default). */
+export function sharedReadsInFlight(cache: object = recentCache): number {
+  return flightsByCache.get(cache)?.size ?? 0;
+}
+
 /**
  * The `count` most recent blocks (at most 10), newest first, with their
  * hashes. Blocks are read at most 2 at a time. The result is cached for up to
  * 2 s, and only when every hash was established: an inconsistent read is
- * returned, never stored.
+ * returned, never stored. Concurrent cache misses for the same count, endpoint
+ * and configured identity share one read.
  */
 export async function getRecentBlocks(count = MAX_RECENT_BLOCKS, options: DataOptions = {}): Promise<RecentBlocks> {
   if (!Number.isInteger(count) || count < 1 || count > MAX_RECENT_BLOCKS) {
@@ -319,14 +377,16 @@ export async function getRecentBlocks(count = MAX_RECENT_BLOCKS, options: DataOp
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
 
-  const tip = await getBlockHeight(options);
-  const result = await readRange(tip, count, tip, options);
-  const recent: RecentBlocks = { tip, blocks: result };
-
-  if (result.every((b) => b.hash.status === "OK")) {
-    cache.set(key, recent, approximateSize(recent, cache.limits.maxEntryBytes + 1));
-  }
-  return recent;
+  return sharedRead(cache, key, cache.limits.maxEntries, options.maxSharedWaiters ?? MAX_SHARED_WAITERS, async () => {
+    const tip = await getBlockHeight(options);
+    const result = await readRange(tip, count, tip, options);
+    const recent: RecentBlocks = { tip, blocks: result };
+    // Stored before the shared entry is removed, so no caller misses both.
+    if (result.every((b) => b.hash.status === "OK")) {
+      cache.set(key, recent, approximateSize(recent, cache.limits.maxEntryBytes + 1));
+    }
+    return recent;
+  });
 }
 
 /**
@@ -397,16 +457,28 @@ export type BlockPage =
  * so a chain that grows between two pages neither repeats nor skips a height.
  * All arithmetic is `bigint`, so it holds up to `u64::MAX`.
  *
+ * Concurrent reads of the same page (same snapshot, or both "latest", same
+ * page number, endpoint and configured identity) share one read. Pages are not
+ * cached.
+ *
  * @throws {RangeError} a negative or out-of-range argument.
  * @throws {RpcError} the tip or a block could not be read.
  */
 export async function getBlockPage(
   requested: bigint | undefined,
   page: bigint,
-  options: RpcOptions = {},
+  options: DataOptions = {},
 ): Promise<BlockPage> {
   if (requested !== undefined && (requested < 0n || requested > U64_MAX)) throw new RangeError("snapshot must be a u64");
   if (page < 0n || page > U64_MAX) throw new RangeError("page must be a u64");
+  const scope = options.cache ?? recentCache;
+  const key = cacheKey(`page:${requested ?? "latest"}:${page}`, options);
+  return sharedRead(scope, key, scope.limits.maxEntries, options.maxSharedWaiters ?? MAX_SHARED_WAITERS, () =>
+    readPage(requested, page, options),
+  );
+}
+
+async function readPage(requested: bigint | undefined, page: bigint, options: RpcOptions): Promise<BlockPage> {
   const currentTip = await getBlockHeight(options);
   const snapshot = requested ?? currentTip;
   if (snapshot > currentTip) return { status: "AHEAD", snapshot, currentTip };
