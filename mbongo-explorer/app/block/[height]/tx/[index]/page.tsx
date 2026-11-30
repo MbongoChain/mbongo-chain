@@ -175,6 +175,29 @@ export default async function TransactionPage({ params, searchParams }: PageProp
       {changed}
 
       <dl className="detail-table">
+        <Row label="Transaction hash">
+          {tx.hash === null ? (
+            <>
+              <span className="muted" data-tx-hash="UNAVAILABLE">
+                Hash unavailable
+              </span>
+              <Note>
+                The SDK cannot encode this transaction (for example, a payload version it does not implement), so its
+                hash is not shown. This does not mean the transaction is invalid.
+              </Note>
+            </>
+          ) : (
+            <>
+              <span data-tx-hash="OK">
+                <FullHash value={tx.hash} label="transaction hash" />
+              </span>
+              <Note>
+                This hash is computed locally by the SDK from the complete signed transaction. It is not a signature
+                verification or an execution result.
+              </Note>
+            </>
+          )}
+        </Row>
         <Row label="Positional reference">
           Block #{height.toString()}, position {position} of {count}
           <Note>
@@ -216,10 +239,6 @@ export default async function TransactionPage({ params, searchParams }: PageProp
         <Row label="Execution result">
           <span className="muted">Not exposed by the node</span>
           <Note>The transaction is included in this block; success is not inferred from inclusion.</Note>
-        </Row>
-        <Row label="Transaction hash">
-          <span className="muted">Not shown in this version</span>
-          <Note>The protocol defines one (BLAKE3 of the SCALE encoding); the Explorer does not derive it yet.</Note>
         </Row>
       </dl>
 

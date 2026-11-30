@@ -12,8 +12,9 @@ interface PageProps {
  * Finds a transaction by its position: one block height and one position in
  * that block. The form submits to /transactions/find, which redirects a valid
  * pair to the transaction's page. Nothing is read from the node here. There is
- * no search by transaction hash: the Explorer does not derive transaction
- * hashes, and the node's read-only RPC has no lookup by hash.
+ * no search by transaction hash: a detail page shows the hash of the one
+ * transaction it displays, but the node's read-only RPC has no lookup by hash,
+ * and the Explorer never scans blocks for one.
  */
 export default async function TransactionLookupPage({ searchParams }: PageProps) {
   const { height, position } = await searchParams;
