@@ -19,7 +19,7 @@
 // - no detail label overlaps its value, and no label is clipped.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,7 +28,11 @@ import { fileURLToPath } from "node:url";
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.EXPLORER_LAYOUT_PORT ?? 27392);
 const WIDTHS = [375, 640, 768, 1280];
-const PAGES = ["/", "/blocks", "/block/3"];
+// EXP-3: block 2 carries the shared rpc_v0.3 fixture's three transactions.
+const TX_FIXTURE_JSON = JSON.stringify(
+  JSON.parse(readFileSync(new URL("../../test-vectors/rpc/compute-task-rpc-v3.json", import.meta.url), "utf8")).block.object.body.transactions,
+);
+const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/transactions"];
 const TIP = 3n;
 
 // ── Stub node: a consistent four-block chain with full-length values ─────
@@ -36,7 +40,7 @@ const H = (b) => "0x" + b.repeat(32);
 const HASH = (h) => "0x" + "ab" + BigInt(h).toString(16).padStart(62, "0");
 const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
-  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":[]},"producer_signature":"0x${"44".repeat(64)}"}`;
+  `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${H("33")}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
 const stub = createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -118,7 +122,7 @@ const MEASURE = `(async () => {
   const deadline = Date.now() + 10000;
   const ready = () => {
     const m = document.querySelector("main");
-    const target = m && m.querySelector(".table-scroll, .detail-table, .error-card");
+    const target = m && m.querySelector(".table-scroll, .detail-table, .error-card, .lookup-form");
     return target && target.getBoundingClientRect().width > 0 && !document.querySelector("main [hidden] .table-scroll, main [hidden] .detail-table");
   };
   while (!ready()) {
@@ -275,7 +279,9 @@ try {
         m.srCount > 0 && m.srRemoved === 0 && m.srNotClipped === 0 && m.srEscaping === 0,
         JSON.stringify({ removed: m.srRemoved, notClipped: m.srNotClipped, escaping: m.srEscaping }),
       );
-      check(`${at}: every copy button is labelled (${m.copyButtons})`, m.copyButtons > 0 && m.copyButtonsLabelled === m.copyButtons);
+      // Pages that show hashes must have copy buttons; on any page, every copy button is labelled.
+      const needsCopy = p !== "/transactions";
+      check(`${at}: every copy button is labelled (${m.copyButtons})`, (!needsCopy || m.copyButtons > 0) && m.copyButtonsLabelled === m.copyButtons);
       if (m.tables.length) check(`${at}: the table has a caption`, m.captions === m.tables.length);
       if (m.detailRows.length) {
         const bad = m.detailRows.filter((r) => r.gap < (r.layout === "row" ? 8 : 0) || r.clipped || r.valueRight > m.vw + 0.5);

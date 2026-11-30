@@ -1,0 +1,198 @@
+/**
+ * Transactions as the Explorer presents them (EXP-3 Phase 1): read from the
+ * blocks the node serves, through the existing block data layer, and nothing
+ * else. No transaction is ever submitted, and no other RPC method is used.
+ *
+ * Identity. A transaction is referred to by its position: block height plus
+ * index in the block body. That is a positional reference, not a transaction
+ * identity: if the chain reorganizes, the same position can hold a different
+ * transaction. A reference therefore carries the hash of the block it was
+ * read from, when one was established, and a later read reports when the
+ * block at that height has changed. The protocol's transaction hash (BLAKE3 of
+ * the SCALE encoding) is not derived here: there is no BLAKE3 in the Explorer,
+ * and hash search waits for a separately authorized SDK enhancement.
+ *
+ * Fields. Exactly what the block carries, as normalized by `normalizeBlock`
+ * (exact `bigint`s, validated hex, closed enums). The protocol defines no fee,
+ * no per-transaction timestamp and no amount unit, and the node exposes no
+ * execution result: inclusion in a block is reported as inclusion, never as
+ * success. The one derived value is a ComputeTask's task id, computed by the
+ * SDK's `computeTaskId` (RFC 0005); if the SDK cannot derive it, it is shown as
+ * unavailable, never guessed.
+ */
+
+import { computeTaskId, wireComputeTaskToComputeTask, type Transaction, type TransactionType } from "@mbongo/sdk";
+
+import { getBlockWithHash, type BlockHashResult, type ChainBlock, type DataOptions } from "./blocks";
+
+/** Transactions listed per page on a block's page. */
+export const TX_PAGE_SIZE = 50;
+
+/** The largest position or page number accepted from a URL. */
+export const MAX_POSITION = 0xffff_ffff;
+
+const HASH = /^0x[0-9a-f]{64}$/;
+
+export type TransactionPayloadView =
+  | { kind: "None" }
+  | {
+      kind: "ComputeTask";
+      /** Derived by the SDK (RFC 0005); `null` when it cannot be derived. */
+      taskId: string | null;
+      version: number;
+      submitter: string;
+      executor: string;
+      executionSpecBytes: number;
+    }
+  | { kind: "AnchorReceipt"; version: number; taskId: string; executor: string; metadataBytes: number };
+
+export interface TransactionView {
+  /** Index in the block body, from 0. */
+  position: number;
+  type: TransactionType;
+  /** The signer: an ed25519 public key. */
+  sender: string;
+  receiver: string;
+  /** As recorded: the protocol defines no unit or decimal places. */
+  amount: bigint;
+  nonce: bigint;
+  payload: TransactionPayloadView;
+  signature: string;
+}
+
+const hex = (bytes: readonly number[]): string => "0x" + bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+
+function payloadView(tx: Transaction): TransactionPayloadView {
+  const p = tx.payload;
+  if (p === "None") return { kind: "None" };
+  if ("ComputeTask" in p) {
+    const wire = p.ComputeTask;
+    let taskId: string | null = null;
+    try {
+      taskId = hex(Array.from(computeTaskId(wireComputeTaskToComputeTask(wire))));
+    } catch {
+      taskId = null;
+    }
+    return {
+      kind: "ComputeTask",
+      taskId,
+      version: wire.version,
+      submitter: wire.submitter,
+      executor: wire.executor,
+      executionSpecBytes: wire.execution_spec.length,
+    };
+  }
+  const r = p.AnchorReceipt;
+  return { kind: "AnchorReceipt", version: r.version, taskId: hex(r.task_id), executor: r.executor, metadataBytes: r.metadata.length };
+}
+
+/** A transaction of a normalized block, at `position`. */
+export function transactionView(tx: Transaction, position: number): TransactionView {
+  return {
+    position,
+    type: tx.tx_type,
+    sender: tx.sender,
+    receiver: tx.receiver,
+    amount: tx.amount,
+    nonce: tx.nonce,
+    payload: payloadView(tx),
+    signature: tx.signature,
+  };
+}
+
+// ── URL parameters ───────────────────────────────────────────────────────
+
+/** A position or page number: decimal digits only, at most {@link MAX_POSITION}. */
+export function parseIndex(input: string | string[] | undefined): { ok: true; value: number } | { ok: false } {
+  if (typeof input !== "string" || !/^[0-9]+$/.test(input)) return { ok: false };
+  const digits = input.replace(/^0+(?=[0-9])/, "");
+  if (digits.length > 10) return { ok: false };
+  const value = Number(digits);
+  return value <= MAX_POSITION ? { ok: true, value } : { ok: false };
+}
+
+/** The block hash a positional reference was made from: absent, or `0x` + 64 lowercase hex. */
+export function parseBlockRef(input: string | string[] | undefined): { ok: true; hash?: string } | { ok: false } {
+  if (input === undefined) return { ok: true };
+  if (typeof input !== "string" || !HASH.test(input)) return { ok: false };
+  return { ok: true, hash: input };
+}
+
+/** The link to a transaction position, carrying the block hash it was read from when established. */
+export function transactionHref(height: bigint, position: number, hash: BlockHashResult): string {
+  const base = `/block/${height}/tx/${position}`;
+  return hash.status === "OK" ? `${base}?block=${hash.hash}` : base;
+}
+
+// ── A block's transactions, paged ────────────────────────────────────────
+
+export type TransactionPage =
+  | { status: "OK"; total: number; page: number; pageCount: number; rows: TransactionView[] }
+  | { status: "OUT_OF_RANGE"; total: number; page: number; pageCount: number };
+
+/** Page `page` (from 0) of a block's transactions, in body order, {@link TX_PAGE_SIZE} per page. */
+export function transactionPage(block: ChainBlock, page: number): TransactionPage {
+  const txs = block.body.transactions;
+  const total = txs.length;
+  const pageCount = Math.max(1, Math.ceil(total / TX_PAGE_SIZE));
+  if (page >= pageCount) return { status: "OUT_OF_RANGE", total, page, pageCount };
+  const start = page * TX_PAGE_SIZE;
+  const rows = txs.slice(start, start + TX_PAGE_SIZE).map((tx, i) => transactionView(tx, start + i));
+  return { status: "OK", total, page, pageCount, rows };
+}
+
+// ── One transaction, by position ─────────────────────────────────────────
+
+/** Whether the block a reference was made from is still the block at its height. */
+export type ReferenceCheck = "NONE" | "SAME" | "CHANGED" | "UNKNOWN";
+
+export type TransactionAt =
+  | { status: "BLOCK_NOT_FOUND"; tip: bigint }
+  | { status: "POSITION_NOT_FOUND"; tip: bigint; count: number; hash: BlockHashResult; reference: ReferenceCheck }
+  | {
+      status: "OK";
+      tip: bigint;
+      block: ChainBlock;
+      hash: BlockHashResult;
+      count: number;
+      tx: TransactionView;
+      reference: ReferenceCheck;
+    };
+
+function checkReference(expected: string | undefined, hash: BlockHashResult): ReferenceCheck {
+  if (expected === undefined) return "NONE";
+  if (hash.status !== "OK") return "UNKNOWN";
+  return hash.hash === expected ? "SAME" : "CHANGED";
+}
+
+/**
+ * The transaction at `position` in the block at `height`, as the node serves
+ * that block now. `expectedBlock` is the block hash the reference was made
+ * from, if any: the result says whether the block at that height is still the
+ * same.
+ *
+ * @throws {RpcError} the tip or the block could not be read, or the block is malformed.
+ */
+export async function getTransactionAt(
+  height: bigint,
+  position: number,
+  expectedBlock: string | undefined,
+  options: DataOptions = {},
+): Promise<TransactionAt> {
+  const read = await getBlockWithHash(height, options);
+  if (!read.found) return { status: "BLOCK_NOT_FOUND", tip: read.tip };
+  const txs = read.block.body.transactions;
+  const reference = checkReference(expectedBlock, read.hash);
+  if (position >= txs.length) {
+    return { status: "POSITION_NOT_FOUND", tip: read.tip, count: txs.length, hash: read.hash, reference };
+  }
+  return {
+    status: "OK",
+    tip: read.tip,
+    block: read.block,
+    hash: read.hash,
+    count: txs.length,
+    tx: transactionView(txs[position], position),
+    reference,
+  };
+}
