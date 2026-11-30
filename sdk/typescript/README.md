@@ -19,6 +19,11 @@ exists yet. `0.3.0` adds, relative to `0.2.0`:
 These are breaking changes: a `0.2.0` caller must pass a `chainId` to every
 signer, and `0.2.0` signatures verify on no v0.5 node.
 
+`0.3.0` also adds, without changing anything that exists:
+
+- **`transactionHash(tx)`**: the canonical hash of any transaction read from
+  a block, of every type (see [Transaction hashes](#transaction-hashes)).
+
 **`0.2.0` is the published release**, on the public npm registry, for
 protocol v0.4 (`rpc_v0.3`) only. It was the first release with `ComputeTask`
 support — task construction, `task_id`, signing and submission, task-bearing
@@ -137,6 +142,68 @@ authority that produced the block. The block carries `body` and, last,
 Both are `0x` hex; both are zero in the genesis block. The node verifies the
 signature before accepting a block; this client decodes the two fields and
 does not verify them.
+
+## Transaction hashes
+
+`transactionHash(tx)` gives the hash of any transaction you read from a block:
+
+```typescript
+import { transactionHash } from "@mbongo/sdk";
+
+const block = await client.getBlockByHeight(height);
+const hashes = block.body.transactions.map(transactionHash); // Uint8Array(32) each
+```
+
+It is `BLAKE3` over the full SCALE encoding of the transaction, **signature
+included**, with no domain tag. This is the value the node computes and
+`submit_transaction` returns, and it is frozen by Protocol Lock v0.4.
+
+It encodes the transaction's own fields: its type, sender and receiver, the
+full `u128` amount, the full `u64` nonce, the payload and the signature. So it
+works for `Transfer`, `Stake`, `ComputeTask` and `AnchorReceipt` alike.
+`MAX_TRANSACTION_AMOUNT` bounds what this package submits, not what it hashes.
+
+It computes a hash and verifies nothing: not the signature, the nonce, nor
+any consensus rule. Changing any field changes the hash, the signature
+included.
+
+It fails closed. Each of these throws an error that names the field:
+
+- malformed hex or a wrong width;
+- a `number` where a `bigint` is required;
+- an out-of-range `amount` or `nonce`;
+- an unknown type or payload variant;
+- a receipt or task version other than 1.
+
+The error class depends on the failure:
+
+| Failure | Error |
+|---|---|
+| A malformed field or an unknown variant | `TypeError` |
+| An out-of-range integer | `MbongoNumericRangeError` |
+| A task payload that cannot be encoded | `MbongoComputeTaskError` |
+| A receipt payload that cannot be encoded | `MbongoReceiptError` |
+
+Nothing is truncated, defaulted or guessed. The transaction encoder itself is
+internal; only the hash is exported.
+
+Five identifiers, not interchangeable:
+
+| | Covers | Use it for |
+|---|---|---|
+| `transactionHash(tx)` | any transaction, as the node returned it: every field, signature included | naming a transaction read from a block |
+| `computeTaskTransactionHash(tx)` | a `ComputeTask` transaction this package built, whose sender, receiver and amount are fixed: sender = submitter, receiver = zero, amount = zero | checking the hash `submit_transaction` returned for your task |
+| `anchorReceiptTransactionHash(tx)` | an `AnchorReceipt` transaction this package built, whose sender, receiver and amount are fixed: sender = executor, receiver = zero, amount = zero | the same, for your anchoring |
+| `computeTaskId(task)` | the task alone, under the `mbongo:compute-task:v1` tag; no nonce, no signature | the identity a receipt's `taskId` carries |
+| block hash | the whole block, `producer_signature` included | the next block's `parent_hash`; this package does not compute it |
+
+For a transaction this package built and signed, `transactionHash` and the
+typed function give the same value. The typed functions read sender,
+receiver and amount from the task or receipt, never from a transaction, so
+do not use them on a transaction read from a block.
+
+There is no lookup by transaction hash: no JSON-RPC method takes one, so
+this package cannot find the block that holds a transaction from its hash.
 
 ## Checking the network
 
