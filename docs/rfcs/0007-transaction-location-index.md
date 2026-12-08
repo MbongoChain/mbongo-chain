@@ -1,6 +1,11 @@
 # RFC 0007 — Transaction Location Index and Read-only Lookup
 
-**Status:** Draft
+**Status:** Accepted — sole-maintainer
+**Governance mode:** SINGLE_MAINTAINER
+**Accepted:** 2026-12-08
+**Accepted by:** @gkalombo21 (author)
+**Independent Core Maintainer review:** unavailable — `E(R) = 0` at acceptance
+**READY_FOR_REVIEW:** 2026-11-30T21:03:41Z (PR #302); cooling period completed 2026-12-07T21:03:41Z
 **Author:** Gilbert Kalombo
 **Created:** 2026-11-30
 **Revised:** 2026-11-30 (adversarial review findings F-01 to F-11; see *Review record*)
@@ -793,3 +798,13 @@ The review's informational findings, outside this RFC's scope:
 - **F-12:** CI spell-checking does not cover `docs/`.
 - **F-13:** node JSON-RPC allows any origin and has no request limits (Security).
 - **F-14:** external schema-4 data is unconfirmed (§6 activation condition).
+
+The final adversarial re-review of `521fbef7` found no CRITICAL and no HIGH finding. It
+recorded three LOW findings, which do not block acceptance and are carried to the gates
+named:
+- **R-1:** after genesis, an absent `latest_height` means height 0 and must not be
+  classified as corruption (EXP-4B1 acceptance tests).
+- **R-2:** lookup resource bounds must be re-evaluated for every block-application path,
+  including any that bypasses P2P (EXP-4B2 gate).
+- **R-3:** the no-snapshot lookup argument depends on a single writer and a `latest_height`
+  that never decreases (EXP-4B1 consistency tests; any future fork-choice RFC).
