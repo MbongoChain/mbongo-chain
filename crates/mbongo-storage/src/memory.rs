@@ -62,6 +62,35 @@ impl InMemoryStorage {
     }
 }
 
+/// Test diagnostics (EXP-4B1, decisions D3 and D5). Not part of [`Storage`],
+/// and compiled only for tests or with the `test-diagnostics` feature.
+#[cfg(any(test, feature = "test-diagnostics"))]
+impl InMemoryStorage {
+    /// Every entry of the transaction location index, as stored: raw key
+    /// bytes to raw value bytes, ordered by key.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] if the map's lock is poisoned.
+    pub fn tx_location_entries(
+        &self,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, StorageError> {
+        let map = self.tx_locations.read().map_err(|_| StorageError::Database)?;
+        Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    /// The bytes stored for the block `hash`, undecoded. The production read
+    /// of stored block bytes belongs to EXP-4B2 (RFC 0007 §4.2, step 5).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] if the map's lock is poisoned.
+    pub fn raw_block_bytes(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StorageError> {
+        let map = self.blocks.read().map_err(|_| StorageError::Database)?;
+        Ok(map.get(hash.0.as_slice()).cloned())
+    }
+}
+
 #[cfg(test)]
 impl InMemoryStorage {
     /// Writes `value` under `key`, unchecked, in the map that stands for the

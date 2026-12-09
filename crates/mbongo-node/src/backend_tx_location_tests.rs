@@ -613,3 +613,411 @@ fn malformed_commit_metadata_refuses_the_block_without_a_panic() {
         );
     }
 }
+
+// ── L1–L5 over the whole index (RFC 0007 §3; EXP-4B1 milestone E) ──────
+
+/// A store whose whole location index, and whose stored block bytes, a
+/// test can read (the `test-diagnostics` feature; decisions D3 and D5).
+pub(super) trait Diagnostics: Storage {
+    /// Every location entry, raw: key bytes to value bytes.
+    fn entries(&self) -> BTreeMap<Vec<u8>, Vec<u8>>;
+    /// The bytes stored for block `hash`, undecoded.
+    fn raw_block(&self, hash: &Hash) -> Option<Vec<u8>>;
+}
+
+impl Diagnostics for InMemoryStorage {
+    fn entries(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.tx_location_entries().unwrap()
+    }
+    fn raw_block(&self, hash: &Hash) -> Option<Vec<u8>> {
+        self.raw_block_bytes(hash).unwrap()
+    }
+}
+
+impl Diagnostics for mbongo_storage::RocksDbStorage {
+    fn entries(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.tx_location_entries().unwrap()
+    }
+    fn raw_block(&self, hash: &Hash) -> Option<Vec<u8>> {
+        self.raw_block_bytes(hash).unwrap()
+    }
+}
+
+use std::collections::BTreeMap;
+
+/// Where every applied transaction must be, derived from the stored chain
+/// alone and never from the index: each block from height 0 to the tip, in
+/// body order, by canonical hash. The first occurrence of a hash is its
+/// applied one (RFC 0007 §2 theorem); a later one is a skipped re-inclusion,
+/// which only a `Transfer` or a `Stake` can be.
+pub(super) fn expected_index<S: Storage>(node: &NodeBackend<S>) -> BTreeMap<[u8; 32], (u64, u32)> {
+    let tip = node.storage.get_latest_height().unwrap();
+    let mut expected = BTreeMap::new();
+    for height in 0..=tip {
+        let block = node.storage.get_block_by_height(height).unwrap().unwrap();
+        assert_eq!(block.header.height, height);
+        for (i, tx) in block.body.transactions.iter().enumerate() {
+            let position = u32::try_from(i).unwrap();
+            match expected.entry(compute_tx_hash(tx).0) {
+                std::collections::btree_map::Entry::Occupied(_) => assert!(
+                    matches!(
+                        tx.tx_type,
+                        TransactionType::Transfer | TransactionType::Stake
+                    ),
+                    "only a Transfer or a Stake is ever included again ({height}/{i})"
+                ),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((height, position));
+                }
+            }
+        }
+    }
+    expected
+}
+
+/// Checks L1, L2, L4 and L5, and that the index equals [`expected_index`]
+/// entry for entry. Returns the decoded index, for L3 across commits.
+///
+/// L4 is checked both on the decoded block (it re-encodes to the hash it is
+/// indexed under) and on its stored bytes (they hash to that hash): only
+/// the second sees bytes appended after a valid encoding.
+pub(super) fn check_index<S: Diagnostics>(
+    node: &NodeBackend<S>,
+) -> Result<BTreeMap<[u8; 32], (u64, u32)>, String> {
+    let storage = node.storage.as_ref();
+    let n = storage.get_last_included_tx_seq().map_err(|e| e.to_string())?;
+    let raw = storage.entries();
+    // L1: exactly N entries.
+    let count = u64::try_from(raw.len()).unwrap();
+    if count != n {
+        return Err(format!("L1: {count} entries, last_included_tx_seq {n}"));
+    }
+    let mut index = BTreeMap::new();
+    for (key, value) in &raw {
+        let key: [u8; 32] =
+            key.as_slice().try_into().map_err(|_| format!("a key of {} bytes", key.len()))?;
+        let location = storage.get_tx_location(&Hash(key)).map_err(|e| e.to_string())?;
+        if value.len() != 12 || location.is_none() {
+            return Err(format!("a value of {} bytes", value.len()));
+        }
+        index.insert(key, location.unwrap());
+    }
+    // The whole index, against the chain.
+    let expected = expected_index(node);
+    if index != expected {
+        return Err(format!(
+            "the index differs from the chain: {} entries, {} expected",
+            index.len(),
+            expected.len()
+        ));
+    }
+    // L2 and L5: sequences 1..=N name indexed hashes, in chain order.
+    let mut previous: Option<(u64, u32)> = None;
+    for s in 1..=n {
+        let hash = storage
+            .get_tx_hash_by_seq(s)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("L2: no hash at sequence {s}"))?;
+        let location = *index.get(&hash.0).ok_or_else(|| format!("L2: sequence {s} unindexed"))?;
+        if previous.is_some_and(|p| p >= location) {
+            return Err(format!(
+                "L5: sequence {s} at {location:?} after {previous:?}"
+            ));
+        }
+        previous = Some(location);
+    }
+    // L4: each entry names its block and its transaction.
+    for (hash, &(height, position)) in &index {
+        let block = storage
+            .get_block_by_height(height)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("L4: no block at {height}"))?;
+        if block.header.height != height {
+            return Err(format!(
+                "L4: the block at {height} says {}",
+                block.header.height
+            ));
+        }
+        let block_hash = compute_block_hash(&block);
+        let stored = storage
+            .raw_block(&block_hash)
+            .ok_or_else(|| format!("L4: block {height} is not stored under its hash"))?;
+        if Hash(*blake3::hash(&stored).as_bytes()) != block_hash {
+            return Err(format!(
+                "L4: the stored bytes of block {height} do not hash to it"
+            ));
+        }
+        let tx = block
+            .body
+            .transactions
+            .get(usize::try_from(position).unwrap())
+            .ok_or_else(|| format!("L4: position {position} beyond block {height}"))?;
+        if compute_tx_hash(tx).0 != *hash {
+            return Err(format!("L4: another transaction at {height}/{position}"));
+        }
+    }
+    Ok(index)
+}
+
+/// L3: every entry of `before` is in `after`, unchanged.
+pub(super) fn assert_append_only(
+    before: &BTreeMap<Vec<u8>, Vec<u8>>,
+    after: &BTreeMap<Vec<u8>, Vec<u8>>,
+) {
+    for (key, value) in before {
+        assert_eq!(
+            after.get(key),
+            Some(value),
+            "L3: an entry changed or vanished"
+        );
+    }
+}
+
+/// Applies `blocks` to `node` one at a time, checking L1–L5 and L3 after
+/// each. Returns the final raw index.
+fn apply_checked<S: Diagnostics>(
+    node: &NodeBackend<S>,
+    blocks: &[Block],
+) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut before = node.storage.entries();
+    check_index(node).unwrap();
+    for block in blocks {
+        node.apply_block(block).unwrap();
+        check_index(node).unwrap();
+        let after = node.storage.entries();
+        assert_append_only(&before, &after);
+        before = after;
+    }
+    before
+}
+
+#[test]
+fn the_index_equals_the_chain_after_every_block() {
+    // T-S2, T-S3, T-S4: L1–L5 after each block of the workload, with L3
+    // between blocks, and the exact places of every applied transaction.
+    let node = genesis_node();
+    let blocks: Vec<Block> = {
+        let builder = genesis_node();
+        apply_workload(&builder, workload().len())
+    };
+    let raw = apply_checked(&node, &blocks);
+    assert_eq!(raw.len(), WORKLOAD_APPLIED.len());
+    let mut places: Vec<(u64, u32)> = check_index(&node).unwrap().into_values().collect();
+    places.sort_unstable();
+    assert_eq!(places, WORKLOAD_APPLIED);
+}
+
+#[test]
+fn the_index_of_an_empty_chain_is_empty() {
+    // T-S1 on both stores: N = 0, no entry.
+    let node = genesis_node();
+    assert!(check_index(&node).unwrap().is_empty());
+    let dir = Scratch::new("empty");
+    let rocks = rocks_node(&dir);
+    assert!(check_index(&rocks).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn producer_follower_and_replays_hold_byte_identical_indexes() {
+    // T-S5, T-S6, T-S7: a producer builds the chain, producing every block
+    // it can from its mempool; it commits the block of re-inclusions, which
+    // no mempool admits, through apply_block. A follower receives each
+    // block as a peer's; replays apply them to a memory store and to a
+    // RocksDB store, which is then reopened. Every index is byte for byte
+    // the same, and L1–L5 hold on each.
+    let producer = genesis_node();
+    for (height, txs) in workload().into_iter().enumerate() {
+        let included_before = txs.iter().any(|tx| location(&producer, tx).is_some());
+        if included_before {
+            commit(&producer, txs);
+        } else {
+            for tx in txs {
+                producer.submit_transaction(tx).await.unwrap();
+            }
+            producer.produce_block().await.unwrap();
+        }
+        assert_eq!(
+            producer.storage.get_latest_height().unwrap(),
+            u64::try_from(height).unwrap() + 1
+        );
+    }
+    let tip = producer.storage.get_latest_height().unwrap();
+    let blocks: Vec<Block> = (1..=tip)
+        .map(|h| producer.storage.get_block_by_height(h).unwrap().unwrap())
+        .collect();
+    // The chain holds what this test is about.
+    let types: Vec<TransactionType> = blocks
+        .iter()
+        .flat_map(|b| b.body.transactions.iter().map(|tx| tx.tx_type))
+        .collect();
+    assert!(types.contains(&TransactionType::ComputeTask));
+    assert!(types.contains(&TransactionType::AnchorReceipt));
+    assert_eq!(types.len(), 10);
+    let reference = producer.storage.entries();
+    assert_eq!(reference.len(), 8, "two of ten were skipped re-inclusions");
+    check_index(&producer).unwrap();
+
+    // A follower, through the path of a peer's block.
+    let follower = NodeBackend::new(InMemoryStorage::new(), false);
+    follower.ensure_genesis(&Genesis::dev()).unwrap();
+    let mut before = follower.storage.entries();
+    for block in &blocks {
+        assert!(matches!(
+            follower.receive_block(block).await,
+            Received::Applied(_)
+        ));
+        check_index(&follower).unwrap();
+        let after = follower.storage.entries();
+        assert_append_only(&before, &after);
+        before = after;
+    }
+    assert_eq!(follower.storage.entries(), reference, "follower");
+
+    // Replays: memory, then RocksDB, closed and reopened.
+    let memory = genesis_node();
+    assert_eq!(apply_checked(&memory, &blocks), reference, "memory replay");
+    let dir = Scratch::new("parity");
+    {
+        let rocks = rocks_node(&dir);
+        assert_eq!(apply_checked(&rocks, &blocks), reference, "RocksDB replay");
+    }
+    let reopened = rocks_node(&dir);
+    assert_eq!(
+        reopened.storage.entries(),
+        reference,
+        "RocksDB after reopen"
+    );
+    check_index(&reopened).unwrap();
+    // A stored block is refused after the reopen, and changes nothing.
+    assert!(reopened.apply_block(&blocks[blocks.len() - 1]).is_err());
+    assert_eq!(reopened.storage.entries(), reference);
+}
+
+#[test]
+fn trailing_bytes_after_a_stored_block_are_seen_only_in_its_stored_bytes() {
+    // D5: a block stored with bytes appended after its encoding still
+    // decodes, and re-encodes to the hash it is indexed under. Only the hash
+    // of the stored bytes, read by the test-only raw read, sees it.
+    let dir = Scratch::new("trailing");
+    let blocks: Vec<Block> = {
+        let builder = genesis_node();
+        apply_workload(&builder, 4)
+    };
+    {
+        let node = rocks_node(&dir);
+        apply_checked(&node, &blocks);
+    }
+    let target = compute_block_hash(&blocks[2]);
+    {
+        let db = raw_db(&dir.0);
+        let cf = db.cf_handle("blocks").unwrap();
+        let mut bytes = db.get_cf(&cf, target.0).unwrap().unwrap();
+        bytes.push(0xFF);
+        db.put_cf(&cf, target.0, bytes).unwrap();
+    }
+    let node = rocks_node(&dir);
+    let decoded = node.storage.get_block_by_height(3).unwrap().unwrap();
+    assert_eq!(
+        compute_block_hash(&decoded),
+        target,
+        "decoding hides the bytes"
+    );
+    let err = check_index(&node).unwrap_err();
+    assert!(err.contains("stored bytes of block 3"), "{err}");
+}
+
+#[test]
+fn a_reader_racing_commits_never_sees_a_location_without_its_block() {
+    // T-S13 and R-3: one writer commits 30 blocks to RocksDB while two
+    // readers read as a lookup would, location first. A location seen is
+    // never above latest_height read after it, its block is there, and it
+    // names the transaction. latest_height never goes down.
+    let blocks: Vec<Block> = {
+        let builder = genesis_node();
+        let dev = dev_key();
+        (0..30u64)
+            .map(|b| {
+                let txs = (0..3u64).map(|i| signed_transfer(&dev, CAROL, 1, b * 3 + i)).collect();
+                commit(&builder, txs)
+            })
+            .collect()
+    };
+    let hashes: Vec<Hash> = blocks
+        .iter()
+        .flat_map(|b| b.body.transactions.iter().map(compute_tx_hash))
+        .collect();
+    assert_eq!(hashes.len(), 90);
+    let dir = Scratch::new("race");
+    let node = rocks_node(&dir);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let mut last_height = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    for hash in &hashes {
+                        let Some((height, position)) = node.storage.get_tx_location(hash).unwrap()
+                        else {
+                            continue;
+                        };
+                        let latest = node.storage.get_latest_height().unwrap();
+                        assert!(latest >= last_height, "latest_height went down");
+                        last_height = latest;
+                        assert!(height <= latest, "a location above the tip");
+                        let block = node.storage.get_block_by_height(height).unwrap().unwrap();
+                        let tx = &block.body.transactions[usize::try_from(position).unwrap()];
+                        assert_eq!(compute_tx_hash(tx), *hash);
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+        for block in &blocks {
+            node.apply_block(block).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(
+        seen.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the readers saw nothing"
+    );
+    assert_eq!(check_index(&node).unwrap().len(), 90);
+}
+
+#[test]
+fn a_commit_holds_the_single_writer_until_its_batch_is_written() {
+    // R-3, grounded in the locking design: while one commit is inside its
+    // write, a second commit is refused with WriterBusy, and no location of
+    // the first is visible yet. Once the write returns, all of it is.
+    use super::durability_tests::{Pause, Recording};
+    let log = Arc::default();
+    let (store, _) = Recording::new(&log);
+    let node = NodeBackend::new(store, false);
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    let tx = signed_transfer(&dev_key(), CAROL, 1, 0);
+    let block = {
+        let builder = genesis_node();
+        build_valid_block(&builder, vec![tx.clone()])
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *node.storage.pause.lock().unwrap() = Some(Pause {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    std::thread::scope(|s| {
+        let first = s.spawn(|| node.apply_block(&block));
+        entered_rx.recv().unwrap();
+        assert!(matches!(
+            node.apply_block(&block),
+            Err(ApplyBlockError::WriterBusy)
+        ));
+        assert_eq!(location(&node, &tx), None);
+        assert_eq!(node.storage.get_latest_height().unwrap(), 0);
+        release_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+    });
+    assert_eq!(location(&node, &tx), Some((1, 0)));
+    assert_eq!(node.storage.get_latest_height().unwrap(), 1);
+}

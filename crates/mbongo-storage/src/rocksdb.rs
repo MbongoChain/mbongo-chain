@@ -302,6 +302,40 @@ impl RocksDbStorage {
     }
 }
 
+/// Test diagnostics (EXP-4B1, decisions D3 and D5). Not part of [`Storage`],
+/// and compiled only for tests or with the `test-diagnostics` feature.
+#[cfg(any(test, feature = "test-diagnostics"))]
+impl RocksDbStorage {
+    /// Every entry of the `tx_locations` column family, as stored: raw key
+    /// bytes to raw value bytes, ordered by key.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] on database failure.
+    pub fn tx_location_entries(
+        &self,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, StorageError> {
+        let cf = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
+        self.db
+            .iterator_cf(&cf, IteratorMode::Start)
+            .map(|entry| {
+                entry.map(|(k, v)| (k.to_vec(), v.to_vec())).map_err(|_| StorageError::Database)
+            })
+            .collect()
+    }
+
+    /// The bytes stored for the block `hash`, undecoded. The production read
+    /// of stored block bytes belongs to EXP-4B2 (RFC 0007 §4.2, step 5).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] on database failure.
+    pub fn raw_block_bytes(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StorageError> {
+        let cf = self.db.cf_handle(CF_BLOCKS).ok_or(StorageError::Database)?;
+        self.db.get_cf(&cf, hash.0).map_err(|_| StorageError::Database)
+    }
+}
+
 impl RocksDbStorage {
     /// The `u64` counter of `meta` under `key`: absent is 0, present and 8
     /// bytes is its value, anything else is [`StorageError::Serialization`]

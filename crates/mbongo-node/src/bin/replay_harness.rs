@@ -13,6 +13,10 @@
 //!    altered block, and a block with an altered `state_root`, are refused;
 //!    and that a diverged starting state is refused by rule (w) at the
 //!    first block that touches the diverged account (RFC 0006 §4, §5).
+//! 5. Asserting, key by key, that every applied transaction is located at
+//!    its first occurrence in the chain, in sequence order, identically in
+//!    every replay, after the reopen and after every refused block (RFC 0007
+//!    §3, invariants L1, L2, L4 and L5).
 //!
 //! Block production happens in a real node process. The replay runs the
 //! node's block-application code, compiled into this harness from the same
@@ -49,7 +53,9 @@ mod mempool;
 
 #[cfg(not(test))]
 mod replay {
-    use super::backend::{compute_block_hash as node_block_hash, ApplyBlockError, NodeBackend};
+    use super::backend::{
+        compute_block_hash as node_block_hash, compute_tx_hash, ApplyBlockError, NodeBackend,
+    };
     use super::mempool::MempoolConfig;
     use mbongo_core::{Address, Block, Hash};
     use mbongo_storage::{InMemoryStorage, RocksDbStorage, Storage};
@@ -145,6 +151,82 @@ mod replay {
             task: backend.storage.get_task(&w.task_id).map_err(err)?,
             receipt: backend.storage.get_receipt(&w.receipt_task_id).map_err(err)?,
         })
+    }
+
+    /// Where each applied transaction is, in sequence order: (hash, height,
+    /// position).
+    pub type Locations = Vec<([u8; 32], u64, u32)>;
+
+    /// Checks the transaction location index of `backend`, key by key,
+    /// against the exported chain (RFC 0007 §3; EXP-4B1 decision D3: this
+    /// binary cannot enumerate the index, so full-content parity is checked
+    /// by the node's tests). The expected place of every transaction is its
+    /// first occurrence in the exported blocks up to the replayed tip (RFC
+    /// 0007 §2). L1: there are as many as `last_included_tx_seq`. L2 and
+    /// L5: sequences 1..=N name them, in strictly increasing (height,
+    /// position). L4: each names the replayed block at its height, which is
+    /// the exported one, and the transaction at its position.
+    pub fn check_locations<S: Storage>(
+        backend: &NodeBackend<S>,
+        blocks: &[Block],
+    ) -> Result<Locations, String> {
+        let err = |e: mbongo_storage::StorageError| format!("storage error: {e}");
+        let tip = backend.storage.get_latest_height().map_err(err)?;
+        let mut expected = std::collections::HashMap::new();
+        for block in blocks.iter().filter(|b| b.header.height <= tip) {
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let position = u32::try_from(i).map_err(|_| "a position beyond u32")?;
+                expected.entry(compute_tx_hash(tx).0).or_insert((block.header.height, position));
+            }
+        }
+        let n = backend.storage.get_last_included_tx_seq().map_err(err)?;
+        if u64::try_from(expected.len()).ok() != Some(n) {
+            return Err(format!(
+                "L1: {} applied transactions in the chain, last_included_tx_seq {n}",
+                expected.len()
+            ));
+        }
+        let mut located: Locations = Vec::new();
+        for s in 1..=n {
+            let hash = backend
+                .storage
+                .get_tx_hash_by_seq(s)
+                .map_err(err)?
+                .ok_or_else(|| format!("L2: no hash at sequence {s}"))?;
+            let stored = backend.storage.get_tx_location(&hash).map_err(err)?;
+            let Some((height, position)) = stored else {
+                return Err(format!("L2: sequence {s} has no location"));
+            };
+            if expected.get(&hash.0) != Some(&(height, position)) {
+                return Err(format!(
+                    "sequence {s} is located at {height}/{position}, not where the chain has it"
+                ));
+            }
+            if let Some(&(_, h, p)) = located.last() {
+                if (h, p) >= (height, position) {
+                    return Err(format!("L5: sequence {s} is not after sequence {}", s - 1));
+                }
+            }
+            let block = usize::try_from(height)
+                .ok()
+                .and_then(|h| blocks.get(h))
+                .ok_or_else(|| format!("L4: no exported block at {height}"))?;
+            let replayed = backend
+                .storage
+                .get_block_by_height(height)
+                .map_err(err)?
+                .ok_or_else(|| format!("L4: no replayed block at {height}"))?;
+            let tx = usize::try_from(position).ok().and_then(|p| block.body.transactions.get(p));
+            if node_block_hash(&replayed) != node_block_hash(block)
+                || tx.map(compute_tx_hash) != Some(hash)
+            {
+                return Err(format!(
+                    "L4: {height}/{position} does not hold sequence {s}"
+                ));
+            }
+            located.push((hash.0, height, position));
+        }
+        Ok(located)
     }
 
     /// Names the first difference between two states, if any.
@@ -243,7 +325,15 @@ mod replay {
                 blocks.len() - 1
             ));
         }
+        let locations = check_locations(&first, blocks)?;
+        if locations.is_empty() {
+            return Err("no transaction location to check".to_string());
+        }
         println!("  Replay 1 (in memory): every block applied; state equals the producer's");
+        println!(
+            "  Locations: {} applied transactions, each located at its first occurrence; L1, L2, L4, L5 hold key by key",
+            locations.len()
+        );
         println!("  Signatures: all {signed} exported blocks signed by the dev authority for its chain_id");
         println!(
             "  state_root: computed and equal to the producer's at all {} heights",
@@ -256,6 +346,9 @@ mod replay {
         if state(&second, watched)? != replayed {
             return Err("two replays of the same blocks gave different states".to_string());
         }
+        if check_locations(&second, blocks)? != locations {
+            return Err("two replays of the same blocks gave different locations".to_string());
+        }
         println!("  Replay 2 (in memory): identical to replay 1");
 
         // 3. Persistence: replay into RocksDB, close, reopen.
@@ -266,12 +359,18 @@ mod replay {
             if state(&rocks, watched)? != replayed {
                 return Err("the RocksDB replay differs from the in-memory replay".to_string());
             }
+            if check_locations(&rocks, blocks)? != locations {
+                return Err("the RocksDB locations differ from the in-memory ones".to_string());
+            }
         }
         let reopened =
             fresh(RocksDbStorage::open(rocks_dir).map_err(|e| format!("rocksdb reopen: {e}"))?);
         genesis(&reopened, blocks)?;
         if state(&reopened, watched)? != replayed {
             return Err("the reopened RocksDB state differs from the replay".to_string());
+        }
+        if check_locations(&reopened, blocks)? != locations {
+            return Err("the reopened RocksDB locations differ from the replay".to_string());
         }
         let tip = blocks.last().ok_or("no blocks")?;
         if reopened.apply_block(tip).is_ok() {
@@ -280,9 +379,12 @@ mod replay {
         if state(&reopened, watched)? != replayed {
             return Err("refusing a stored block changed the reopened state".to_string());
         }
+        if check_locations(&reopened, blocks)? != locations {
+            return Err("refusing a stored block changed the locations".to_string());
+        }
         drop(reopened);
         println!(
-            "  Replay 3 (RocksDB): persisted, reopened, state unchanged; a stored block is refused"
+            "  Replay 3 (RocksDB): persisted, reopened, state and locations unchanged; a stored block is refused"
         );
 
         // 4. An altered block is refused, and leaves no trace.
@@ -294,6 +396,7 @@ mod replay {
         genesis(&partial, blocks)?;
         apply_all(&partial, &blocks[1..i])?;
         let before = state(&partial, watched)?;
+        let located_before = check_locations(&partial, blocks)?;
         let mut altered = blocks[i].clone();
         altered.body.transactions[0].amount ^= 1;
         if partial.apply_block(&altered).is_ok() {
@@ -349,6 +452,9 @@ mod replay {
         }
         if state(&partial, watched)? != before {
             return Err("a block refused by rule (t) changed state".to_string());
+        }
+        if check_locations(&partial, blocks)? != located_before {
+            return Err("a refused block changed the locations".to_string());
         }
         apply_all(&partial, &blocks[i..])?;
         if state(&partial, watched)? != replayed {

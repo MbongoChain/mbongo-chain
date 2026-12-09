@@ -1389,6 +1389,48 @@ mod tests {
     }
 
     #[test]
+    fn both_stores_hold_byte_identical_locations_for_the_same_batches() {
+        // The test diagnostics (D3) read the whole index raw. The same
+        // batches give the same keys and values on both stores, and the
+        // stored bytes of a block are its encoding (D5).
+        use parity_scale_codec::Encode;
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        let (hash, block) = sample_block();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            store
+                .write_batch(
+                    LOCATIONS
+                        .iter()
+                        .map(|(hash, height, position)| {
+                            BatchOp::PutTxLocation(*hash, *height, *position)
+                        })
+                        .chain([BatchOp::PutBlock(hash, block.clone())])
+                        .collect(),
+                )
+                .unwrap();
+        }
+        let entries = memory.tx_location_entries().unwrap();
+        assert_eq!(entries.len(), LOCATIONS.len());
+        assert_eq!(rocks.tx_location_entries().unwrap(), entries);
+        for (h, height, position) in LOCATIONS {
+            assert_eq!(
+                entries[&h.0.to_vec()],
+                crate::storage::encode_tx_location(height, position).to_vec()
+            );
+        }
+        for store_bytes in [
+            memory.raw_block_bytes(&hash).unwrap(),
+            rocks.raw_block_bytes(&hash).unwrap(),
+        ] {
+            assert_eq!(store_bytes, Some(block.encode()));
+        }
+        assert_eq!(memory.raw_block_bytes(&Hash([0xEE; 32])).unwrap(), None);
+    }
+
+    #[test]
     fn a_malformed_tx_location_is_an_error_on_both_stores() {
         let hash = Hash([0x41; 32]);
         let lengths = [11usize, 13];
