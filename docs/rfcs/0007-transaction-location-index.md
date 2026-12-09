@@ -343,8 +343,15 @@ A storage read that fails, as opposed to returning a malformed value, gives
 **Corruption-safe decoding is an implementation prerequisite.** The current RocksDB
 readers decode the height index and the metadata integers with `copy_from_slice`, which
 **panics** on a value of the wrong length (`rocksdb.rs:523`, `542`, `559`, `597`, `613`).
-The lookup must not use them as they are. EXP-4B1 adds length-checked reads for every value
-in steps 2 to 7, and none of these cases may panic.
+The lookup must not use them as they are, and none of the cases of steps 2 to 7 may panic.
+*(Amendment 0007-A1.)* The work is split:
+- **EXP-4B1** adds length-checked reads for the stored values of steps 2 to 4 (the
+  location, `latest_height` and the height index), and for the other metadata the commit
+  path reads.
+- **EXP-4B2** adds the corruption-safe reads of steps 5 to 7: the stored block bytes, the
+  header, and the body up to `L.position`.
+
+The method is not exposed until steps 1 to 9 are all implemented.
 
 **Step 5 is kept (block integrity).** Steps 6 to 8 alone would accept a stored block whose
 bytes were altered away from position `L.position` and still decode. Step 5 binds the
@@ -355,7 +362,9 @@ returned `block_hash` to the exact stored bytes.
 - **No re-encoding:** the block is never re-encoded or fully decoded, because step 7 stops
   at `L.position`.
 - **New read:** this needs a read of the raw stored bytes, which `Storage` does not expose
-  today. EXP-4B1 adds it.
+  today. EXP-4B2 adds it, with the lookup. *(Amendment 0007-A1.)* EXP-4B1 adds no
+  production read of stored block bytes. Its tests may read them only through test-only
+  diagnostics that are not part of `Storage`.
 
 #### 4.3 Consistency without a snapshot
 
@@ -715,11 +724,16 @@ M2 tests are not defined: M2 is a sketch (§6).
    Then acceptance. Until then this RFC is a Draft.
 2. **EXP-4B1 — storage.**
    - Files: `crates/mbongo-storage/src/{storage.rs, rocksdb.rs, memory.rs, lib.rs}`
-     (including length-checked readers and the raw stored-block read, §4.2), the write
+     (including the length-checked readers of §4.2 that EXP-4B1 owns), the write
      rule in `crates/mbongo-node/src/backend.rs`,
      `crates/mbongo-node/src/backend_durability_tests.rs`,
      `docs/architecture/storage_invariants.md`.
-   - Tests: T-S, T-M.
+   - Tests: T-M, and T-S at the storage layer. *(Amendment 0007-A1.)* The lookup outcomes
+     of T-S1 (`UNKNOWN`), T-S9 (`INDEX_CORRUPT`) and T-S10 (`INDEX_INCONSISTENT`) are
+     EXP-4B2's.
+     - At the storage layer, T-S1 is "no entries".
+     - T-S9 is a typed storage error, and no panic, for every malformed value the location,
+       `latest_height` and height-index reads can meet.
    - Rollback: a new directory.
    - Tier 0: Core approval.
    - Activation is subject to the M1 condition (§6).
@@ -728,7 +742,11 @@ M2 tests are not defined: M2 is a sketch (§6).
    - Files: `crates/mbongo-network/src/{server.rs, rpc.rs}`, the RPC backend trait and its
      implementation in `backend.rs`, the RPC specification of the selected version,
      `test-vectors/rpc/transaction-location-v1.json`.
-   - Tests: T-R.
+     - *(Amendment 0007-A1.)* Also `crates/mbongo-storage/src/{storage.rs, rocksdb.rs,
+       memory.rs}`, for the raw stored-block read and the corruption-safe decoding of steps
+       5 to 7 (§4.2).
+   - Tests: T-R, and the lookup outcomes of T-S1, T-S9 and T-S10 *(Amendment 0007-A1)*.
+   - Tier 0: Core approval *(Amendment 0007-A1)*. It adds a `Storage` read.
    - Depends on 4B1.
 4. **EXP-4B3 — SDK and Explorer** (Tier 2, owner authorization).
    - Files: `sdk/typescript/src/{client.ts, types.ts}` (an additive typed read; version
@@ -808,3 +826,79 @@ named:
   including any that bypasses P2P (EXP-4B2 gate).
 - **R-3:** the no-snapshot lookup argument depends on a single writer and a `latest_height`
   that never decreases (EXP-4B1 consistency tests; any future fork-choice RFC).
+
+---
+
+## Amendments
+
+The acceptance record at the head of this RFC is unchanged by any amendment. An amendment
+records its own proposal, review and acceptance here.
+
+### 0007-A1 — Lookup-time block reads belong to EXP-4B2 (decision D5)
+
+| | |
+|---|---|
+| **Identifier** | 0007-A1 |
+| **Parent** | RFC 0007, Accepted — sole-maintainer, 2026-12-08 (#302) |
+| **Status** | **Proposed.** Not accepted. Until it is accepted, the text it replaces below is the normative text |
+| **Owner decision** | D5, of the frozen EXP-4B1 plan, retained by the owner on 2026-12-09 |
+| **Changes** | Assignment of work between EXP-4B1 and EXP-4B2 only: §4.2 (two passages), Rollout steps 2 and 3 |
+| **Does not change** | Any design rule, invariant, encoding, hash, signature, consensus rule, storage layout, RPC behaviour, or Testing table entry |
+
+**Reason.** The focused review of the EXP-4B1 implementation (#303, head `cd12e8ed`)
+found that this RFC assigned to EXP-4B1 two things that are only used by the lookup of
+EXP-4B2:
+- the raw stored-block read (step 5);
+- the corruption-safe decoding of steps 5 to 7, and the lookup outcomes of T-S1, T-S9 and
+  T-S10.
+
+Decision D5 defers them to EXP-4B2, with the lookup they serve. In EXP-4B1 nothing would
+call them.
+
+**Allocation after 0007-A1.**
+
+| EXP-4B1 | EXP-4B2 |
+|---|---|
+| `tx_locations` storage and its atomic write rule (§3) | The production raw stored-block read (§4.2 step 5) |
+| Schema 5, and the refusal of earlier directories (§6) | Corruption-safe decoding of the stored block's header and body (steps 6, 7) |
+| Length-checked reads of the location, `latest_height`, the height index and the commit path's metadata (steps 2 to 4) | Lookup-time verification of block integrity and location consistency (steps 3 to 8) |
+| L1–L5 and their tests; corruption and durability tests | `UNKNOWN`, `INDEX_CORRUPT`, `INDEX_INCONSISTENT`, `NOT_READY`, `STORAGE_UNAVAILABLE` (§4.2, §5.4) |
+| Test-only raw-byte inspection, outside `Storage` | The read-only JSON-RPC method (§5) and its tests (T-R) |
+| Producer, follower and replay parity | Re-evaluation of per-request resource bounds (review finding R-2) |
+
+**Text replaced.**
+
+| Where | Accepted text | Amended text |
+|---|---|---|
+| §4.2, *Corruption-safe decoding* | "EXP-4B1 adds length-checked reads for every value in steps 2 to 7, and none of these cases may panic." | No case of steps 2 to 7 may panic. EXP-4B1 adds the reads of steps 2 to 4 and of the commit path's metadata; EXP-4B2 adds those of steps 5 to 7. The method is not exposed until steps 1 to 9 are all implemented |
+| §4.2, *New read* | "EXP-4B1 adds it." | EXP-4B2 adds it, with the lookup. EXP-4B1 adds no production read of stored block bytes; its tests use test-only diagnostics outside `Storage` |
+| Rollout 2, files | "(including length-checked readers and the raw stored-block read, §4.2)" | "(including the length-checked readers of §4.2 that EXP-4B1 owns)" |
+| Rollout 2, tests | "Tests: T-S, T-M." | T-M, and T-S at the storage layer. The lookup outcomes of T-S1, T-S9 and T-S10 move to EXP-4B2 |
+| Rollout 3 | files and "Tests: T-R." | Adds the storage files of the raw read; adds the lookup outcomes of T-S1, T-S9 and T-S10; Tier 0 (a `Storage` read) |
+
+**Safety.**
+- No requirement is removed or weakened. Every step of §4.2, the fail-closed rules (§4.2,
+  §5.4, Security), and the stored-bytes check of step 5 still bind the lookup.
+- What moves is the milestone that delivers each part. The method cannot be exposed
+  without all of them: the new text says so in §4.2.
+- No production path returns a location before EXP-4B2, so nothing is served unverified
+  in between.
+
+**Compatibility.**
+- None for nodes, data or clients: no wire, consensus, storage-encoding or RPC change.
+- Schema 5 stays held by the M1 activation condition (§6,
+  `SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`).
+- The acceptance criteria for **Implemented** (Testing) are unchanged: every T-S, T-M and
+  T-R item still has to pass.
+
+**Review.** `RFC_PROCESS.md` does not say how an Accepted RFC is amended. Until it does,
+this amendment takes the route of an RFC under the governance mode in force:
+1. an explicit, timestamped `READY_FOR_REVIEW` declaration on its pull request;
+2. a cooling period of **7 calendar days** from that declaration. RFC 0007 affects locked
+   surfaces, and the longer period applies when the classification could be disputed;
+3. a written adversarial review;
+4. required CI green;
+5. zero unresolved CRITICAL or HIGH findings, and every substantive objection addressed;
+6. an acceptance record for the amendment, here.
+
+The cooling period of RFC 0007 itself does not count for it.
