@@ -1175,6 +1175,125 @@ mod tests {
         }
     }
 
+    // ── Schema 5 and existing directories (RFC 0007 §6, M1) ─────────────
+
+    /// A schema-4 directory as the schema-4 binary left it: its nine column
+    /// families, stamp 4, the identity, block 0 and its height index; with
+    /// `history`, also block 1 holding one transaction, with its sequence.
+    fn create_v4_database(path: &Path, history: bool) {
+        use parity_scale_codec::Encode;
+        create_layout(path, &SCHEMA_4_CFS, Some(&4u32.to_be_bytes()));
+        let db = raw(path);
+        let id = identity(1);
+        let (_, mut block0) = sample_block();
+        block0.header.height = 0;
+        let cf = |name: &str| db.cf_handle(name).unwrap();
+        db.put_cf(&cf("meta"), b"chain_id", id.chain_id.0).unwrap();
+        db.put_cf(&cf("meta"), b"genesis_hash", id.genesis_hash.0).unwrap();
+        db.put_cf(&cf("blocks"), id.genesis_hash.0, block0.encode()).unwrap();
+        db.put_cf(&cf("height_index"), 0u64.to_be_bytes(), id.genesis_hash.0).unwrap();
+        if history {
+            let (hash, block) = sample_block();
+            let (tx_hash, tx) = sample_transaction();
+            db.put_cf(&cf("blocks"), hash.0, block.encode()).unwrap();
+            db.put_cf(&cf("height_index"), 1u64.to_be_bytes(), hash.0).unwrap();
+            db.put_cf(&cf("meta"), b"latest_height", 1u64.to_be_bytes()).unwrap();
+            db.put_cf(&cf("transactions"), tx_hash.0, tx.encode()).unwrap();
+            db.put_cf(&cf("tx_seq_index"), 1u64.to_be_bytes(), tx_hash.0).unwrap();
+            db.put_cf(&cf("meta"), b"tx_seq", 1u64.to_be_bytes()).unwrap();
+            db.put_cf(&cf("meta"), b"last_included_tx_seq", 1u64.to_be_bytes()).unwrap();
+        }
+    }
+
+    /// The directory still has the schema-4 layout: no `tx_locations` column
+    /// family was added, and its stamp is what it was.
+    fn assert_still_schema_4(path: &Path, stamp: Option<u32>, case: &str) {
+        let after = snapshot(path);
+        assert!(
+            !after.contains_key("tx_locations"),
+            "{case}: a column family was added"
+        );
+        assert_eq!(after.len(), SCHEMA_4_CFS.len() + 1, "{case}");
+        let stored = after["meta"]
+            .iter()
+            .find(|(k, _)| k == b"schema_version")
+            .map(|(_, v)| v.clone());
+        assert_eq!(stored, stamp.map(|s| s.to_be_bytes().to_vec()), "{case}");
+    }
+
+    #[test]
+    fn schema_4_directories_are_refused_unchanged() {
+        // T-M1: stamp 4, with and without history. Refused by open and by
+        // open_chain, with a message naming schema 5 and RFC 0007; keys,
+        // column families and files unchanged.
+        let cases = [
+            ("stamp 4, genesis only", false),
+            ("stamp 4, with history", true),
+        ];
+        assert_eq!(cases.len(), 2, "cases stated before they run");
+        for (case, history) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            create_v4_database(dir.path(), history);
+            assert_refused(
+                dir.path(),
+                "storage schema 4: written by an earlier version. This binary writes storage \
+                 schema 5 (RFC 0007)",
+            );
+            assert_still_schema_4(dir.path(), Some(4), case);
+        }
+        // Stamp 4 and nothing else: an interrupted schema-4 creation after
+        // its stamp is refused too, never resumed as schema 5.
+        let dir = tempfile::tempdir().unwrap();
+        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&4u32.to_be_bytes()));
+        assert_refused(
+            dir.path(),
+            "storage schema 4: written by an earlier version",
+        );
+        assert_still_schema_4(dir.path(), Some(4), "stamp 4, nothing else");
+    }
+
+    #[test]
+    fn an_interrupted_schema_4_creation_is_refused_unchanged() {
+        // T-M2: the nine schema-4 column families, no stamp. Never taken for
+        // an interrupted schema-5 creation, whether empty or not.
+        type Seed = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Seed)> = vec![
+            ("empty", Box::new(|_| {})),
+            (
+                "with an account",
+                Box::new(|p| {
+                    let db = raw(p);
+                    db.put_cf(&db.cf_handle("accounts").unwrap(), b"a", b"b").unwrap();
+                }),
+            ),
+        ];
+        assert_eq!(cases.len(), 2, "cases stated before they run");
+        for (case, seed) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            create_layout(dir.path(), &SCHEMA_4_CFS, None);
+            seed(dir.path());
+            assert_refused(
+                dir.path(),
+                "the column families of storage schema 4 and no schema_version: a creation by \
+                 an earlier binary, interrupted before its stamp. This binary writes storage \
+                 schema 5 (RFC 0007)",
+            );
+            assert_still_schema_4(dir.path(), None, case);
+        }
+    }
+
+    #[test]
+    fn a_schema_5_stamp_without_tx_locations_is_refused() {
+        // T-M3: the stamp of schema 5 does not make a schema-4 layout one.
+        let dir = tempfile::tempdir().unwrap();
+        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&5u32.to_be_bytes()));
+        assert_refused(
+            dir.path(),
+            "missing column family 'tx_locations' in a schema-5 database",
+        );
+        assert_still_schema_4(dir.path(), Some(5), "stamp 5 without tx_locations");
+    }
+
     // ── Transaction locations (RFC 0007 §3, storage schema 5) ────────────
 
     /// The three location values the suites write, with their hashes.

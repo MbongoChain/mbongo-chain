@@ -1,21 +1,26 @@
 //! RocksDB-backed persistent storage for Mbongo Chain.
 //!
-//! # Storage schema 4 (RFC 0006)
+//! # Storage schema 5 (RFC 0007)
 //!
 //! Column families: `accounts`, `blocks`, `transactions`, `meta`,
-//! `height_index`, `tx_seq_index`, `receipts`, `tasks` (the layout of schema
-//! 3). `meta` holds:
+//! `height_index`, `tx_seq_index`, `receipts`, `tasks` (the layout of
+//! schemas 3 and 4), and `tx_locations`. `meta` holds:
 //!
 //! | Key | Value |
 //! |---|---|
-//! | `schema_version` | `4`, `u32` big-endian |
-//! | `chain_id` | the chain id, 32 raw bytes |
-//! | `genesis_hash` | the hash of block 0, 32 raw bytes |
-//! | `latest_height`, `tx_seq`, `last_included_tx_seq` | as in schema 3 |
+//! | `schema_version` | `5`, `u32` big-endian |
+//! | `chain_id` | the chain id, 32 raw bytes (since schema 4, RFC 0006) |
+//! | `genesis_hash` | the hash of block 0, 32 raw bytes (since schema 4) |
+//! | `latest_height`, `tx_seq`, `last_included_tx_seq` | `u64` big-endian, as in schema 3 |
 //!
 //! The two identity keys are written together, in the genesis batch, with
 //! block 0 and the allocations, and never again. They are the only record of
 //! the chain a directory belongs to.
+//!
+//! `tx_locations` maps a canonical transaction hash (32 bytes) to where it
+//! was applied: height `u64` big-endian, then position `u32` big-endian (12
+//! bytes). An entry is written only in the batch of the block that applies
+//! the transaction (RFC 0007 §3).
 //!
 //! # Opening a directory
 //!
@@ -28,18 +33,24 @@
 //!
 //! | Found | Result |
 //! |---|---|
-//! | no directory, or an empty one | new: created, stamped 4 |
+//! | no directory, or an empty one | new: created, stamped 5 |
 //! | files that are not a database | refused |
 //! | an unknown or a missing column family | refused |
-//! | no stamp, every column family present and empty | creation interrupted before its stamp: stamped 4, then as below |
-//! | stamp 1, 2 or 3, or no stamp with any data | refused |
-//! | stamp above 4, or malformed | refused |
-//! | stamp 4, no identity, nothing but the stamp | creation interrupted before the genesis: resumed |
-//! | stamp 4, no identity, anything else | refused |
-//! | stamp 4, partial or malformed identity | refused |
-//! | stamp 4, identity not matching its block 0 | refused |
-//! | stamp 4, identity of another chain | refused ([`RocksDbStorage::open_chain`]) |
-//! | stamp 4, identity of this chain | reopened |
+//! | no stamp, every column family present and empty | creation interrupted before its stamp: stamped 5, then as below |
+//! | no stamp, the column families of schema 4, any content | an earlier binary's interrupted creation: refused (RFC 0007 §6) |
+//! | stamp 1, 2, 3 or 4, or no stamp with any data | refused |
+//! | stamp above 5, or malformed | refused |
+//! | stamp 5, no identity, nothing but the stamp | creation interrupted before the genesis: resumed |
+//! | stamp 5, no identity, anything else | refused |
+//! | stamp 5, partial or malformed identity | refused |
+//! | stamp 5, identity not matching its block 0 | refused |
+//! | stamp 5, identity of another chain | refused ([`RocksDbStorage::open_chain`]) |
+//! | stamp 5, identity of this chain | reopened |
+//!
+//! A schema-4 directory is refused unchanged (RFC 0007 §6, M1). The binary
+//! is not to be run against an existing schema-4 directory whose data must be
+//! kept: that activation waits for the owner's decision on external schema-4
+//! data.
 //!
 //! After the read-write open, which takes RocksDB's exclusive `LOCK`, the same
 //! classification runs again on the locked database, and the open is refused
@@ -136,13 +147,13 @@ enum Found {
     Nothing,
     /// Every column family, all empty, no stamp.
     Unstamped,
-    /// Stamp 4 and nothing else.
+    /// The current stamp and nothing else.
     StampedEmpty,
-    /// Stamp 4 and a whole identity, consistent with block 0.
+    /// The current stamp and a whole identity, consistent with block 0.
     Chain(ChainIdentity),
 }
 
-/// Persistent storage backed by RocksDB, storage schema 4.
+/// Persistent storage backed by RocksDB, storage schema 5.
 pub struct RocksDbStorage {
     db: DB,
     /// The options the database was opened with. Kept so that a test store
@@ -333,19 +344,35 @@ fn inspect(path: &Path) -> Result<Found, StorageError> {
     }
     let db = DB::open_cf_for_read_only(&Options::default(), path, &existing, false)
         .map_err(|_| StorageError::Database)?;
-    let missing = KNOWN_CFS.iter().find(|cf| !existing.iter().any(|e| e == *cf));
-    match (read_schema_version(&db)?, missing) {
-        // Interrupted before the stamp: the layout of schema 4, all empty.
+    let missing: Vec<&str> = KNOWN_CFS
+        .iter()
+        .copied()
+        .filter(|cf| !existing.iter().any(|e| e == cf))
+        .collect();
+    // Exactly the column families of schemas 3 and 4: every current one but
+    // `tx_locations`. Unknown ones were refused above.
+    let older_layout = missing == [CF_TX_LOCATIONS];
+    match (read_schema_version(&db)?, missing.first()) {
+        // Interrupted before the stamp: the layout of schema 5, all empty.
         (None, None) if only_stamp_or_nothing(&db, None)? => Ok(Found::Unstamped),
-        (None, _) => Err(StorageError::Schema(
-            "storage schema 1 (no schema_version): written by v0.2; schemas below 4 are \
-             refused, not migrated. Start from an empty directory; this one was not changed"
-                .to_string(),
-        )),
-        (Some(v), _) if v < SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
-            "storage schema {v}: written by an earlier version; schemas below \
+        // The layout of schema 4 with no stamp: a creation by an earlier
+        // binary, interrupted before its stamp (RFC 0007 §6, M1). Never
+        // taken for an empty schema-5 directory, whatever it holds.
+        (None, _) if older_layout => Err(StorageError::Schema(format!(
+            "the column families of storage schema 4 and no schema_version: a creation by an \
+             earlier binary, interrupted before its stamp. This binary writes storage schema \
+             {SCHEMA_VERSION_CURRENT} (RFC 0007); earlier schemas are refused, not migrated. \
+             Start from an empty directory; this one was not changed"
+        ))),
+        (None, _) => Err(StorageError::Schema(format!(
+            "storage schema 1 (no schema_version): written by v0.2; schemas below \
              {SCHEMA_VERSION_CURRENT} are refused, not migrated. Start from an empty directory; \
              this one was not changed"
+        ))),
+        (Some(v), _) if v < SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
+            "storage schema {v}: written by an earlier version. This binary writes storage \
+             schema {SCHEMA_VERSION_CURRENT} (RFC 0007); earlier schemas are refused, not \
+             migrated. Start from an empty directory; this one was not changed"
         ))),
         (Some(v), _) if v > SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
             "storage schema {v} is newer than supported version {SCHEMA_VERSION_CURRENT}"
@@ -357,7 +384,7 @@ fn inspect(path: &Path) -> Result<Found, StorageError> {
     }
 }
 
-/// The decision on an open database of the schema-4 layout.
+/// The decision on an open database of the current layout.
 fn classify(db: &DB) -> Result<Found, StorageError> {
     match read_schema_version(db)? {
         None if only_stamp_or_nothing(db, None)? => Ok(Found::Unstamped),
@@ -373,9 +400,9 @@ fn classify(db: &DB) -> Result<Found, StorageError> {
                 Ok(Found::Chain(identity))
             }
         },
-        _ => Err(StorageError::Schema(
-            "the database is not a schema-4 database".to_string(),
-        )),
+        _ => Err(StorageError::Schema(format!(
+            "the database is not a schema-{SCHEMA_VERSION_CURRENT} database"
+        ))),
     }
 }
 
