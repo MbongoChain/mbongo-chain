@@ -42,6 +42,35 @@ pub enum BatchOp {
     /// hash, both together (RFC 0006, storage schema 4). Written once, in the
     /// genesis batch.
     PutChainIdentity(ChainIdentity),
+    /// Record where the transaction with this canonical hash was applied:
+    /// the block height and its position in that block's body (RFC 0007 §3,
+    /// storage schema 5). Written only in the batch of the block that
+    /// applies it; there is no single-key writer for it.
+    PutTxLocation(Hash, u64, u32),
+}
+
+/// Length of a stored transaction location: `height: u64` big-endian, then
+/// `position: u32` big-endian (RFC 0007 §3).
+pub(crate) const TX_LOCATION_LEN: usize = 12;
+
+/// The stored value of a transaction location (RFC 0007 §3).
+pub(crate) fn encode_tx_location(height: u64, position: u32) -> [u8; TX_LOCATION_LEN] {
+    let mut out = [0u8; TX_LOCATION_LEN];
+    out[..8].copy_from_slice(&height.to_be_bytes());
+    out[8..].copy_from_slice(&position.to_be_bytes());
+    out
+}
+
+/// Decodes a stored transaction location. A value of any length but
+/// [`TX_LOCATION_LEN`] is corrupt: [`StorageError::Serialization`], never a
+/// panic and never "absent" (RFC 0007 §4.2).
+pub(crate) fn decode_tx_location(bytes: &[u8]) -> Result<(u64, u32), StorageError> {
+    let value: &[u8; TX_LOCATION_LEN] =
+        bytes.try_into().map_err(|_| StorageError::Serialization)?;
+    let (height, position) = value.split_at(8);
+    let height: [u8; 8] = height.try_into().map_err(|_| StorageError::Serialization)?;
+    let position: [u8; 4] = position.try_into().map_err(|_| StorageError::Serialization)?;
+    Ok((u64::from_be_bytes(height), u32::from_be_bytes(position)))
 }
 
 /// The chain a store belongs to (RFC 0006, storage schema 4).
@@ -177,7 +206,9 @@ pub trait Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] on database or deserialization failure.
+    /// [`StorageError::Serialization`] if the indexed value is not a 32-byte
+    /// hash, or the block does not decode; [`StorageError::Database`] on
+    /// database failure.
     fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, StorageError>;
 
     /// Store a mapping from block height to block hash.
@@ -189,9 +220,14 @@ pub trait Storage {
 
     /// Return the latest persisted block height, or 0 if no blocks exist.
     ///
+    /// Absent is 0: the state before any block after the genesis is indexed
+    /// (the genesis is height 0). A stored value that is not 8 bytes is
+    /// corrupt.
+    ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] on database failure.
+    /// [`StorageError::Serialization`] for a malformed stored value;
+    /// [`StorageError::Database`] on database failure.
     fn get_latest_height(&self) -> Result<u64, StorageError>;
 
     /// Atomically increment the transaction sequence counter and return the new value.
@@ -200,7 +236,8 @@ pub trait Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] on database failure.
+    /// [`StorageError::Serialization`] if the stored counter is not 8 bytes;
+    /// [`StorageError::Database`] on database failure.
     fn next_tx_seq(&self) -> Result<u64, StorageError>;
 
     /// Store a mapping from sequence number to transaction hash.
@@ -214,14 +251,16 @@ pub trait Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] on database failure.
+    /// [`StorageError::Serialization`] if the stored value is not a 32-byte
+    /// hash; [`StorageError::Database`] on database failure.
     fn get_tx_hash_by_seq(&self, seq: u64) -> Result<Option<Hash>, StorageError>;
 
     /// Return the last transaction sequence number included in a block, or 0 if none.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] on database failure.
+    /// [`StorageError::Serialization`] if the stored value is not 8 bytes;
+    /// [`StorageError::Database`] on database failure.
     fn get_last_included_tx_seq(&self) -> Result<u64, StorageError>;
 
     /// Set the last transaction sequence number included in a block.
@@ -266,6 +305,21 @@ pub trait Storage {
     /// Returns [`StorageError`] on database failure.
     fn get_task(&self, task_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Where the transaction with canonical hash `hash` was applied:
+    /// `(block height, position in the block body)`, or `None` if this store
+    /// holds no location for it (RFC 0007 §3, storage schema 5).
+    ///
+    /// The value is only what was stored. It is not checked against the
+    /// block it names; a caller that returns it to anyone verifies it first
+    /// (RFC 0007 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Serialization`] if the stored value is not exactly 12
+    /// bytes: a malformed location is never `None`.
+    /// [`StorageError::Database`] on database failure.
+    fn get_tx_location(&self, hash: &Hash) -> Result<Option<(u64, u32)>, StorageError>;
+
     /// Apply a list of operations atomically, [`Durability::Buffered`].
     ///
     /// All operations succeed or all fail — no partial state is visible.
@@ -285,6 +339,14 @@ pub trait Storage {
     ///
     /// A [`BatchOp::PutChainIdentity`] is refused, and the whole batch with
     /// it, if the store already holds a different identity.
+    ///
+    /// A batch holding a [`BatchOp::PutBlockHeightIndex`] reads
+    /// `latest_height` and raises it, never lowers it. That read and the
+    /// write are not one atomic step, so two such batches written at once
+    /// could interleave them: a caller that commits blocks writes them one at
+    /// a time (the node's single writer; RFC 0007 review finding R-3). A
+    /// malformed stored `latest_height` fails the batch, which then writes
+    /// nothing.
     ///
     /// # Errors
     ///

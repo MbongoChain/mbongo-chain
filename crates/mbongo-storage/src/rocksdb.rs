@@ -55,8 +55,8 @@ use rocksdb::{
 use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
-    check_identity_write, hex_of, identity_from, BatchOp, ChainIdentity, Durability, Storage,
-    StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    check_identity_write, decode_tx_location, encode_tx_location, hex_of, identity_from, BatchOp,
+    ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// Column family name for account state.
@@ -76,18 +76,21 @@ const CF_RECEIPTS: &str = "receipts";
 /// Column family name for committed compute tasks (task id → opaque
 /// bytes), RFC 0005 §4.
 const CF_TASKS: &str = "tasks";
+/// Column family name for transaction locations (transaction hash →
+/// height `u64` big-endian ‖ position `u32` big-endian), RFC 0007 §3.
+const CF_TX_LOCATIONS: &str = "tx_locations";
 
 /// Meta key holding the on-disk schema version (`u32`, big-endian).
 const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
-/// Current on-disk schema version: 4 (RFC 0006). Versions 1 (v0.2, no
-/// `schema_version` key), 2 (v0.3) and 3 (v0.4) are refused, never
-/// migrated.
+/// Current on-disk schema version: 5 (RFC 0007). Versions 1 (v0.2, no
+/// `schema_version` key), 2 (v0.3), 3 (v0.4) and 4 (RFC 0006) are refused,
+/// never migrated.
 ///
 /// Crate-private: no production consumer outside this crate needs it.
-pub(crate) const SCHEMA_VERSION_CURRENT: u32 = 4;
+pub(crate) const SCHEMA_VERSION_CURRENT: u32 = 5;
 
-/// The column families of schema 4, `default` included: exactly these.
-const KNOWN_CFS: [&str; 9] = [
+/// The column families of schema 5, `default` included: exactly these.
+const KNOWN_CFS: [&str; 10] = [
     "default",
     CF_ACCOUNTS,
     CF_BLOCKS,
@@ -97,6 +100,7 @@ const KNOWN_CFS: [&str; 9] = [
     CF_TX_SEQ_INDEX,
     CF_RECEIPTS,
     CF_TASKS,
+    CF_TX_LOCATIONS,
 ];
 
 /// How [`RocksDbStorage::open_chain`] found the directory.
@@ -652,6 +656,15 @@ impl Storage for RocksDbStorage {
         self.db.get_cf(&cf, task_id).map_err(|_| StorageError::Database)
     }
 
+    fn get_tx_location(&self, hash: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
+        let cf = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
+        self.db
+            .get_pinned_cf(&cf, hash.0)
+            .map_err(|_| StorageError::Database)?
+            .map(|bytes| decode_tx_location(&bytes))
+            .transpose()
+    }
+
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         chain_identity_of(&self.db)
     }
@@ -679,6 +692,7 @@ impl Storage for RocksDbStorage {
         let cf_tx_seq_index = self.db.cf_handle(CF_TX_SEQ_INDEX).ok_or(StorageError::Database)?;
         let cf_receipts = self.db.cf_handle(CF_RECEIPTS).ok_or(StorageError::Database)?;
         let cf_tasks = self.db.cf_handle(CF_TASKS).ok_or(StorageError::Database)?;
+        let cf_tx_locations = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
 
         let mut batch = WriteBatchWithTransaction::<false>::default();
 
@@ -721,6 +735,13 @@ impl Storage for RocksDbStorage {
                 BatchOp::PutChainIdentity(identity) => {
                     batch.put_cf(&cf_meta, CHAIN_ID_KEY, identity.chain_id.0);
                     batch.put_cf(&cf_meta, GENESIS_HASH_KEY, identity.genesis_hash.0);
+                }
+                BatchOp::PutTxLocation(hash, height, position) => {
+                    batch.put_cf(
+                        &cf_tx_locations,
+                        hash.0,
+                        encode_tx_location(height, position),
+                    );
                 }
             }
         }

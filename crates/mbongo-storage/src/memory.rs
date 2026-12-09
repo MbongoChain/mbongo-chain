@@ -10,8 +10,8 @@ use parity_scale_codec::{Decode, Encode};
 use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
-    check_identity_write, identity_from, BatchOp, ChainIdentity, Durability, Storage, StorageError,
-    CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    check_identity_write, decode_tx_location, encode_tx_location, identity_from, BatchOp,
+    ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// In-memory storage that keeps all data in a `HashMap<Vec<u8>, Vec<u8>>`.
@@ -31,6 +31,9 @@ pub struct InMemoryStorage {
     receipts: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
     /// Maps task id (32 bytes) → opaque compute task bytes.
     tasks: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+    /// Maps transaction hash (32 bytes) → location (12 bytes: height `u64`
+    /// big-endian, position `u32` big-endian), RFC 0007 §3.
+    tx_locations: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl InMemoryStorage {
@@ -46,7 +49,30 @@ impl InMemoryStorage {
             meta: RwLock::new(HashMap::new()),
             receipts: RwLock::new(HashMap::new()),
             tasks: RwLock::new(HashMap::new()),
+            tx_locations: RwLock::new(HashMap::new()),
         }
+    }
+}
+
+#[cfg(test)]
+impl InMemoryStorage {
+    /// Writes `value` under `key`, unchecked, in the map that stands for the
+    /// RocksDB column family `family`. Tests only: how a corrupt value is
+    /// staged.
+    pub(crate) fn put_raw(&self, family: &str, key: &[u8], value: &[u8]) {
+        let map = match family {
+            "accounts" => &self.accounts,
+            "blocks" => &self.blocks,
+            "transactions" => &self.transactions,
+            "height_index" => &self.height_index,
+            "tx_seq_index" => &self.tx_seq_index,
+            "meta" => &self.meta,
+            "receipts" => &self.receipts,
+            "tasks" => &self.tasks,
+            "tx_locations" => &self.tx_locations,
+            other => panic!("no map {other}"),
+        };
+        map.write().unwrap().insert(key.to_vec(), value.to_vec());
     }
 }
 
@@ -229,6 +255,14 @@ impl Storage for InMemoryStorage {
         Ok(map.get(task_id.as_slice()).cloned())
     }
 
+    fn get_tx_location(&self, hash: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
+        let map = self.tx_locations.read().map_err(|_| StorageError::Database)?;
+        map.get(hash.0.as_slice())
+            .map(Vec::as_slice)
+            .map(decode_tx_location)
+            .transpose()
+    }
+
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         let meta = self.meta.read().map_err(|_| StorageError::Database)?;
         identity_from(
@@ -252,6 +286,7 @@ impl Storage for InMemoryStorage {
         let mut meta = self.meta.write().map_err(|_| StorageError::Database)?;
         let mut receipts = self.receipts.write().map_err(|_| StorageError::Database)?;
         let mut tasks = self.tasks.write().map_err(|_| StorageError::Database)?;
+        let mut tx_locations = self.tx_locations.write().map_err(|_| StorageError::Database)?;
 
         // An identity is checked against the stored one before anything is
         // written, so a refused batch writes nothing.
@@ -304,6 +339,12 @@ impl Storage for InMemoryStorage {
                     meta.insert(CHAIN_ID_KEY.to_vec(), identity.chain_id.0.to_vec());
                     meta.insert(GENESIS_HASH_KEY.to_vec(), identity.genesis_hash.0.to_vec());
                 }
+                BatchOp::PutTxLocation(hash, height, position) => {
+                    tx_locations.insert(
+                        hash.0.to_vec(),
+                        encode_tx_location(height, position).to_vec(),
+                    );
+                }
             }
         }
 
@@ -347,11 +388,14 @@ mod tests {
             assert!(handle.join().is_err());
         });
 
+        let tx_hash = Hash([0x5Bu8; 32]);
         let result = store.write_batch(vec![
             BatchOp::PutReceipt(task_id, vec![1, 2, 3]),
             BatchOp::PutTask(task_id, vec![4, 5, 6]),
+            BatchOp::PutTxLocation(tx_hash, 1, 0),
         ]);
         assert!(result.is_err(), "batch must fail with a poisoned lock");
+        assert_eq!(store.get_tx_location(&tx_hash).unwrap(), None);
 
         // The receipts and tasks maps are untouched: the failed batch
         // wrote nothing.
