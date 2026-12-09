@@ -520,7 +520,8 @@ impl<S: Storage> NodeBackend<S> {
     /// 6. Rule (w): `state_root` equals the root computed from the parent's
     ///    and from what the block changes (RFC 0006 §4, §5).
     ///
-    /// On success the block, its transactions, and all account updates are
+    /// On success the block, its transactions, the location of each applied
+    /// transaction (RFC 0007 §3), and all account updates are
     /// committed atomically: synced on an authority node, buffered on any
     /// other (RFC 0006 §3). On any failure, including a `state_root`
     /// mismatch, nothing is written.
@@ -666,8 +667,17 @@ impl<S: Storage> NodeBackend<S> {
         // block is held to every rule: the first transaction that fails
         // rejects the whole block, and none is skipped for failing.
         let mut view = BlockView::new(self)?;
+        // RFC 0007 §3 write rule: one location per transaction this block
+        // applies, at its height and its position in the body, taken from
+        // this execution result. A skipped transaction gains none: its
+        // applied location is already stored. Production's selection view
+        // never writes, so it emits none.
+        let mut locations = Vec::new();
         for (i, tx) in block.body.transactions.iter().enumerate() {
             let executed = view.execute(i, tx)?;
+            if let Executed::Applied(effect) = &executed {
+                locations.push(tx_location_op(effect.tx_hash, block.header.height, i)?);
+            }
             view.commit(executed);
         }
 
@@ -682,6 +692,10 @@ impl<S: Storage> NodeBackend<S> {
         }
 
         let mut ops = view.into_ops(!block.body.transactions.is_empty());
+        // In the block's one batch, with its transactions and sequences: a
+        // block is never visible without its locations, nor a location
+        // without its block (RFC 0007 §3, atomicity).
+        ops.extend(locations);
 
         let block_hash = compute_block_hash(block);
         ops.push(BatchOp::PutBlock(block_hash, block.clone()));
@@ -1369,6 +1383,25 @@ pub enum ApplyBlockError {
     /// Storage error.
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+/// The location entry of the transaction applied at `position` in the body
+/// of the block at `height` (RFC 0007 §3). The canonical hash is the one its
+/// execution already computed; nothing is hashed again.
+///
+/// # Errors
+///
+/// A position that does not fit in `u32` fails the batch, and the block is
+/// not committed. This guard is node-local, not a validity rule: no block
+/// below about 661 GB reaches it (RFC 0007 §3).
+fn tx_location_op(tx_hash: Hash, height: u64, position: usize) -> Result<BatchOp, ApplyBlockError> {
+    let position = u32::try_from(position).map_err(|_| {
+        ApplyBlockError::Storage(format!(
+            "transaction position {position} does not fit the transaction location index; \
+             the block is not committed"
+        ))
+    })?;
+    Ok(BatchOp::PutTxLocation(tx_hash, height, position))
 }
 
 /// Computes a deterministic blake3 hash over the SCALE-encoded transaction.
@@ -7947,3 +7980,8 @@ mod producer_tests;
 #[cfg(test)]
 #[path = "backend_chain_info_tests.rs"]
 mod chain_info_tests;
+
+/// EXP-4B1: the transaction location index (RFC 0007 §3).
+#[cfg(test)]
+#[path = "backend_tx_location_tests.rs"]
+mod tx_location_tests;
