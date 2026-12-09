@@ -10,9 +10,17 @@ use parity_scale_codec::{Decode, Encode};
 use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
-    check_identity_write, decode_tx_location, encode_tx_location, identity_from, BatchOp,
-    ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    check_identity_write, decode_hash, decode_tx_location, encode_tx_location, identity_from,
+    u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY,
+    GENESIS_HASH_KEY,
 };
+
+/// `meta` key of the highest indexed block height, as in RocksDB.
+const LATEST_HEIGHT_KEY: &[u8] = b"latest_height";
+/// `meta` key of the transaction sequence counter, as in RocksDB.
+const TX_SEQ_KEY: &[u8] = b"tx_seq";
+/// `meta` key of the last sequence included in a block, as in RocksDB.
+const LAST_INCLUDED_TX_SEQ_KEY: &[u8] = b"last_included_tx_seq";
 
 /// In-memory storage that keeps all data in a `HashMap<Vec<u8>, Vec<u8>>`.
 ///
@@ -73,6 +81,11 @@ impl InMemoryStorage {
             other => panic!("no map {other}"),
         };
         map.write().unwrap().insert(key.to_vec(), value.to_vec());
+    }
+
+    /// The `meta` lock, for a test to poison. Tests only.
+    pub(crate) fn meta_for_poisoning(&self) -> &RwLock<HashMap<Vec<u8>, Vec<u8>>> {
+        &self.meta
     }
 }
 
@@ -139,63 +152,39 @@ impl Storage for InMemoryStorage {
 
     fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, StorageError> {
         let idx = self.height_index.read().map_err(|_| StorageError::Database)?;
-        let key = height.to_be_bytes().to_vec();
-        let hash_bytes = match idx.get(&key) {
-            Some(b) => b.clone(),
-            None => return Ok(None),
+        let Some(hash_bytes) = idx.get(height.to_be_bytes().as_slice()) else {
+            return Ok(None);
         };
+        let hash = decode_hash(hash_bytes)?;
         drop(idx);
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&hash_bytes);
-        let hash = Hash(arr);
         self.get_block(&hash)
     }
 
     fn put_block_height_index(&self, height: u64, hash: Hash) -> Result<(), StorageError> {
+        // The locks in write_batch_with's order. Read first: a malformed
+        // latest_height fails before anything is written.
         let mut idx = self.height_index.write().map_err(|_| StorageError::Database)?;
+        let mut meta = self.meta.write().map_err(|_| StorageError::Database)?;
+        let current = u64_or_zero(meta.get(LATEST_HEIGHT_KEY).map(Vec::as_slice))?;
         idx.insert(height.to_be_bytes().to_vec(), hash.0.to_vec());
         drop(idx);
-
         // Update latest height if this height is greater.
-        let mut meta = self.meta.write().map_err(|_| StorageError::Database)?;
-        let current = meta
-            .get(b"latest_height".as_ref())
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
         if height > current {
-            meta.insert(b"latest_height".to_vec(), height.to_be_bytes().to_vec());
+            meta.insert(LATEST_HEIGHT_KEY.to_vec(), height.to_be_bytes().to_vec());
         }
         Ok(())
     }
 
     fn get_latest_height(&self) -> Result<u64, StorageError> {
         let meta = self.meta.read().map_err(|_| StorageError::Database)?;
-        match meta.get(b"latest_height".as_ref()) {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        u64_or_zero(meta.get(LATEST_HEIGHT_KEY).map(Vec::as_slice))
     }
 
     fn next_tx_seq(&self) -> Result<u64, StorageError> {
         let mut meta = self.meta.write().map_err(|_| StorageError::Database)?;
-        let current = meta
-            .get(b"tx_seq".as_ref())
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
+        let current = u64_or_zero(meta.get(TX_SEQ_KEY).map(Vec::as_slice))?;
         let next = current + 1;
-        meta.insert(b"tx_seq".to_vec(), next.to_be_bytes().to_vec());
+        meta.insert(TX_SEQ_KEY.to_vec(), next.to_be_bytes().to_vec());
         Ok(next)
     }
 
@@ -207,31 +196,23 @@ impl Storage for InMemoryStorage {
 
     fn get_tx_hash_by_seq(&self, seq: u64) -> Result<Option<Hash>, StorageError> {
         let idx = self.tx_seq_index.read().map_err(|_| StorageError::Database)?;
-        match idx.get(&seq.to_be_bytes().to_vec()) {
-            Some(b) => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(b);
-                Ok(Some(Hash(arr)))
-            }
-            None => Ok(None),
-        }
+        idx.get(seq.to_be_bytes().as_slice())
+            .map(Vec::as_slice)
+            .map(decode_hash)
+            .transpose()
     }
 
     fn get_last_included_tx_seq(&self) -> Result<u64, StorageError> {
         let meta = self.meta.read().map_err(|_| StorageError::Database)?;
-        match meta.get(b"last_included_tx_seq".as_ref()) {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        u64_or_zero(meta.get(LAST_INCLUDED_TX_SEQ_KEY).map(Vec::as_slice))
     }
 
     fn set_last_included_tx_seq(&self, seq: u64) -> Result<(), StorageError> {
         let mut meta = self.meta.write().map_err(|_| StorageError::Database)?;
-        meta.insert(b"last_included_tx_seq".to_vec(), seq.to_be_bytes().to_vec());
+        meta.insert(
+            LAST_INCLUDED_TX_SEQ_KEY.to_vec(),
+            seq.to_be_bytes().to_vec(),
+        );
         Ok(())
     }
 
@@ -299,6 +280,14 @@ impl Storage for InMemoryStorage {
                 check_identity_write(stored, new)?;
             }
         }
+        // Read before anything is applied: a malformed stored latest_height
+        // fails the batch with nothing written, as in RocksDB.
+        let current_latest = if ops.iter().any(|op| matches!(op, BatchOp::PutBlockHeightIndex(..)))
+        {
+            u64_or_zero(meta.get(LATEST_HEIGHT_KEY).map(Vec::as_slice))?
+        } else {
+            0
+        };
 
         let mut max_height: Option<u64> = None;
 
@@ -324,10 +313,13 @@ impl Storage for InMemoryStorage {
                     tx_seq_index.insert(seq.to_be_bytes().to_vec(), hash.0.to_vec());
                 }
                 BatchOp::SetTxSeq(seq) => {
-                    meta.insert(b"tx_seq".to_vec(), seq.to_be_bytes().to_vec());
+                    meta.insert(TX_SEQ_KEY.to_vec(), seq.to_be_bytes().to_vec());
                 }
                 BatchOp::SetLastIncludedTxSeq(seq) => {
-                    meta.insert(b"last_included_tx_seq".to_vec(), seq.to_be_bytes().to_vec());
+                    meta.insert(
+                        LAST_INCLUDED_TX_SEQ_KEY.to_vec(),
+                        seq.to_be_bytes().to_vec(),
+                    );
                 }
                 BatchOp::PutReceipt(task_id, bytes) => {
                     receipts.insert(task_id.to_vec(), bytes);
@@ -348,18 +340,11 @@ impl Storage for InMemoryStorage {
             }
         }
 
-        // Update latest_height if any height index entries were written.
+        // Update latest_height if any height index entries were written:
+        // raised, never lowered.
         if let Some(height) = max_height {
-            let current = meta
-                .get(b"latest_height".as_ref())
-                .map(|b| {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(b);
-                    u64::from_be_bytes(arr)
-                })
-                .unwrap_or(0);
-            if height > current {
-                meta.insert(b"latest_height".to_vec(), height.to_be_bytes().to_vec());
+            if height > current_latest {
+                meta.insert(LATEST_HEIGHT_KEY.to_vec(), height.to_be_bytes().to_vec());
             }
         }
 

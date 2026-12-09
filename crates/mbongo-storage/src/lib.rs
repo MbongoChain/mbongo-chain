@@ -1445,6 +1445,208 @@ mod tests {
         }
     }
 
+    // ── Corruption-safe readers (RFC 0007 §4.2; EXP-4B1 D4) ──────────────
+
+    /// A memory store and a RocksDB store, each holding test chain 1's
+    /// genesis, then `value` written raw under `key` in `family`.
+    fn corrupted(
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> (InMemoryStorage, RocksDbStorage, tempfile::TempDir) {
+        let memory = InMemoryStorage::new();
+        write_genesis(&memory, 1);
+        memory.put_raw(family, key, value);
+        let dir = tempfile::tempdir().unwrap();
+        write_genesis(&RocksDbStorage::open(dir.path()).unwrap(), 1);
+        {
+            let db = raw(dir.path());
+            db.put_cf(&db.cf_handle(family).unwrap(), key, value).unwrap();
+        }
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        (memory, rocks, dir)
+    }
+
+    type Read = Box<dyn Fn(&dyn Storage) -> Result<(), StorageError>>;
+
+    #[test]
+    fn malformed_stored_values_are_errors_not_panics() {
+        let h = Hash([0x61; 32]);
+        let cases: Vec<(&str, &[u8], Vec<u8>, Read)> = vec![
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 7],
+                Box::new(|s| s.get_latest_height().map(drop)),
+            ),
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 9],
+                Box::new(|s| s.get_latest_height().map(drop)),
+            ),
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 9],
+                Box::new(move |s| s.put_block_height_index(5, h)),
+            ),
+            (
+                "meta",
+                b"tx_seq",
+                vec![1; 7],
+                Box::new(|s| s.next_tx_seq().map(drop)),
+            ),
+            (
+                "meta",
+                b"last_included_tx_seq",
+                vec![1; 9],
+                Box::new(|s| s.get_last_included_tx_seq().map(drop)),
+            ),
+            (
+                "height_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 31],
+                Box::new(|s| s.get_block_by_height(1).map(drop)),
+            ),
+            (
+                "height_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 33],
+                Box::new(|s| s.get_block_by_height(1).map(drop)),
+            ),
+            (
+                "tx_seq_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 31],
+                Box::new(|s| s.get_tx_hash_by_seq(1).map(drop)),
+            ),
+            (
+                "tx_seq_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 33],
+                Box::new(|s| s.get_tx_hash_by_seq(1).map(drop)),
+            ),
+            (
+                "tx_locations",
+                &[0x61; 32],
+                vec![1; 11],
+                Box::new(move |s| s.get_tx_location(&h).map(drop)),
+            ),
+            (
+                "tx_locations",
+                &[0x61; 32],
+                vec![1; 13],
+                Box::new(move |s| s.get_tx_location(&h).map(drop)),
+            ),
+        ];
+        assert_eq!(cases.len(), 11, "cases stated before they run");
+        for (family, key, value, read) in &cases {
+            let (memory, rocks, _dir) = corrupted(family, key, value);
+            for (store, name) in [(&memory as &dyn Storage, "memory"), (&rocks, "rocksdb")] {
+                assert!(
+                    matches!(read(store), Err(StorageError::Serialization)),
+                    "{name}: {family}/{key:?} of {} bytes",
+                    value.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_over_a_malformed_latest_height_writes_nothing() {
+        // The commit path reads latest_height before writing: a malformed
+        // value fails the whole batch, block and location included.
+        let (memory, rocks, _dir) = corrupted("meta", b"latest_height", &[1; 9]);
+        let (hash, block) = sample_block();
+        let tx = Hash([0x62; 32]);
+        for (store, name) in [(&memory as &dyn Storage, "memory"), (&rocks, "rocksdb")] {
+            let result = store.write_batch(vec![
+                BatchOp::PutBlock(hash, block.clone()),
+                BatchOp::PutBlockHeightIndex(1, hash),
+                BatchOp::PutTxLocation(tx, 1, 0),
+            ]);
+            assert!(matches!(result, Err(StorageError::Serialization)), "{name}");
+            assert!(store.get_block(&hash).unwrap().is_none(), "{name}");
+            assert_eq!(store.get_tx_location(&tx).unwrap(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn absent_counters_are_zero_and_malformed_ones_are_errors() {
+        // R-1: after the genesis, latest_height is absent (block 0 does not
+        // raise it), and absent means height 0. Present with any length but
+        // 8, even empty, is corruption, never 0.
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            assert_eq!(store.get_latest_height().unwrap(), 0);
+            assert_eq!(store.get_last_included_tx_seq().unwrap(), 0);
+            assert_eq!(store.get_tx_hash_by_seq(1).unwrap(), None);
+            assert!(store.get_block_by_height(1).unwrap().is_none());
+            assert!(store.get_block_by_height(0).unwrap().is_some());
+        }
+        drop(rocks);
+        let meta = &snapshot(dir.path())["meta"];
+        let keys: Vec<&[u8]> = meta.iter().map(|(k, _)| k.as_slice()).collect();
+        assert!(!keys.contains(&b"latest_height".as_slice()), "{keys:?}");
+        assert!(
+            !keys.contains(&b"last_included_tx_seq".as_slice()),
+            "{keys:?}"
+        );
+        for len in [0usize, 1, 7, 9] {
+            let (memory, rocks, _dir) = corrupted("meta", b"latest_height", &vec![0; len]);
+            for store in [&memory as &dyn Storage, &rocks] {
+                assert!(
+                    matches!(store.get_latest_height(), Err(StorageError::Serialization)),
+                    "{len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_failure_is_not_a_malformed_value() {
+        // The memory store reports a poisoned lock as a database failure.
+        let store = InMemoryStorage::new();
+        write_genesis(&store, 1);
+        std::thread::scope(|s| {
+            let poison = s.spawn(|| {
+                let _guard = store.meta_for_poisoning().write().unwrap();
+                panic!("poison the meta lock");
+            });
+            assert!(poison.join().is_err());
+        });
+        assert!(matches!(
+            store.get_latest_height(),
+            Err(StorageError::Database)
+        ));
+        assert!(matches!(
+            store.get_last_included_tx_seq(),
+            Err(StorageError::Database)
+        ));
+    }
+
+    #[test]
+    fn latest_height_is_never_lowered() {
+        // R-3: a batch indexing a lower height leaves latest_height where it
+        // was, on both stores.
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            store.write_batch(vec![BatchOp::PutBlockHeightIndex(5, Hash([5; 32]))]).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
+            store.write_batch(vec![BatchOp::PutBlockHeightIndex(3, Hash([3; 32]))]).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
+            store.put_block_height_index(2, Hash([2; 32])).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
+        }
+    }
+
     /// The cost of a synced write against a buffered one, on this machine.
     /// A measurement, not a check: it changes nothing the node does.
     ///

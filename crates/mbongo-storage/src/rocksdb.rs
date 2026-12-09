@@ -60,14 +60,16 @@ use std::path::Path;
 
 use parity_scale_codec::{Decode, Encode};
 use rocksdb::{
-    ColumnFamilyDescriptor, IteratorMode, Options, WriteBatchWithTransaction, WriteOptions, DB,
+    AsColumnFamilyRef, ColumnFamilyDescriptor, IteratorMode, Options, WriteBatchWithTransaction,
+    WriteOptions, DB,
 };
 
 use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
-    check_identity_write, decode_tx_location, encode_tx_location, hex_of, identity_from, BatchOp,
-    ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    check_identity_write, decode_hash, decode_tx_location, encode_tx_location, hex_of,
+    identity_from, u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError,
+    CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// Column family name for account state.
@@ -93,6 +95,13 @@ const CF_TX_LOCATIONS: &str = "tx_locations";
 
 /// Meta key holding the on-disk schema version (`u32`, big-endian).
 const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
+/// Meta key of the highest indexed block height (`u64`, big-endian); absent
+/// before any block after the genesis.
+const LATEST_HEIGHT_KEY: &[u8] = b"latest_height";
+/// Meta key of the transaction sequence counter (`u64`, big-endian).
+const TX_SEQ_KEY: &[u8] = b"tx_seq";
+/// Meta key of the last sequence included in a block (`u64`, big-endian).
+const LAST_INCLUDED_TX_SEQ_KEY: &[u8] = b"last_included_tx_seq";
 /// Current on-disk schema version: 5 (RFC 0007). Versions 1 (v0.2, no
 /// `schema_version` key), 2 (v0.3), 3 (v0.4) and 4 (RFC 0006) are refused,
 /// never migrated.
@@ -290,6 +299,16 @@ impl RocksDbStorage {
     #[cfg(test)]
     pub(crate) fn schema_version(&self) -> Result<Option<u32>, StorageError> {
         read_schema_version(&self.db)
+    }
+}
+
+impl RocksDbStorage {
+    /// The `u64` counter of `meta` under `key`: absent is 0, present and 8
+    /// bytes is its value, anything else is [`StorageError::Serialization`]
+    /// (RFC 0007 review finding R-1).
+    fn meta_u64(&self, cf_meta: &impl AsColumnFamilyRef, key: &[u8]) -> Result<u64, StorageError> {
+        let value = self.db.get_pinned_cf(cf_meta, key).map_err(|_| StorageError::Database)?;
+        u64_or_zero(value.as_deref())
     }
 }
 
@@ -546,37 +565,28 @@ impl Storage for RocksDbStorage {
     fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, StorageError> {
         let cf = self.db.cf_handle(CF_HEIGHT_INDEX).ok_or(StorageError::Database)?;
         let key = height.to_be_bytes();
-        let hash_bytes = match self.db.get_cf(&cf, key).map_err(|_| StorageError::Database)? {
-            Some(b) => b,
-            None => return Ok(None),
+        let Some(hash_bytes) =
+            self.db.get_pinned_cf(&cf, key).map_err(|_| StorageError::Database)?
+        else {
+            return Ok(None);
         };
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&hash_bytes);
-        let hash = Hash(arr);
+        let hash = decode_hash(&hash_bytes)?;
         self.get_block(&hash)
     }
 
     fn put_block_height_index(&self, height: u64, hash: Hash) -> Result<(), StorageError> {
         let cf_idx = self.db.cf_handle(CF_HEIGHT_INDEX).ok_or(StorageError::Database)?;
+        let cf_meta = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
+        // Read first: a malformed latest_height fails before anything is
+        // written.
+        let current = self.meta_u64(&cf_meta, LATEST_HEIGHT_KEY)?;
         self.db
             .put_cf(&cf_idx, height.to_be_bytes(), hash.0)
             .map_err(|_| StorageError::Database)?;
-
         // Update latest height if this height is greater.
-        let cf_meta = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        let current = self
-            .db
-            .get_cf(&cf_meta, b"latest_height")
-            .map_err(|_| StorageError::Database)?
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
         if height > current {
             self.db
-                .put_cf(&cf_meta, b"latest_height", height.to_be_bytes())
+                .put_cf(&cf_meta, LATEST_HEIGHT_KEY, height.to_be_bytes())
                 .map_err(|_| StorageError::Database)?;
         }
         Ok(())
@@ -584,31 +594,15 @@ impl Storage for RocksDbStorage {
 
     fn get_latest_height(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        match self.db.get_cf(&cf, b"latest_height").map_err(|_| StorageError::Database)? {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        self.meta_u64(&cf, LATEST_HEIGHT_KEY)
     }
 
     fn next_tx_seq(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        let current = self
-            .db
-            .get_cf(&cf, b"tx_seq")
-            .map_err(|_| StorageError::Database)?
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
+        let current = self.meta_u64(&cf, TX_SEQ_KEY)?;
         let next = current + 1;
         self.db
-            .put_cf(&cf, b"tx_seq", next.to_be_bytes())
+            .put_cf(&cf, TX_SEQ_KEY, next.to_be_bytes())
             .map_err(|_| StorageError::Database)?;
         Ok(next)
     }
@@ -622,36 +616,22 @@ impl Storage for RocksDbStorage {
 
     fn get_tx_hash_by_seq(&self, seq: u64) -> Result<Option<Hash>, StorageError> {
         let cf = self.db.cf_handle(CF_TX_SEQ_INDEX).ok_or(StorageError::Database)?;
-        match self.db.get_cf(&cf, seq.to_be_bytes()).map_err(|_| StorageError::Database)? {
-            Some(b) => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&b);
-                Ok(Some(Hash(arr)))
-            }
-            None => Ok(None),
-        }
+        self.db
+            .get_pinned_cf(&cf, seq.to_be_bytes())
+            .map_err(|_| StorageError::Database)?
+            .map(|bytes| decode_hash(&bytes))
+            .transpose()
     }
 
     fn get_last_included_tx_seq(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        match self
-            .db
-            .get_cf(&cf, b"last_included_tx_seq")
-            .map_err(|_| StorageError::Database)?
-        {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        self.meta_u64(&cf, LAST_INCLUDED_TX_SEQ_KEY)
     }
 
     fn set_last_included_tx_seq(&self, seq: u64) -> Result<(), StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
         self.db
-            .put_cf(&cf, b"last_included_tx_seq", seq.to_be_bytes())
+            .put_cf(&cf, LAST_INCLUDED_TX_SEQ_KEY, seq.to_be_bytes())
             .map_err(|_| StorageError::Database)
     }
 
@@ -748,10 +728,10 @@ impl Storage for RocksDbStorage {
                     batch.put_cf(&cf_tx_seq_index, seq.to_be_bytes(), hash.0);
                 }
                 BatchOp::SetTxSeq(seq) => {
-                    batch.put_cf(&cf_meta, b"tx_seq", seq.to_be_bytes());
+                    batch.put_cf(&cf_meta, TX_SEQ_KEY, seq.to_be_bytes());
                 }
                 BatchOp::SetLastIncludedTxSeq(seq) => {
-                    batch.put_cf(&cf_meta, b"last_included_tx_seq", seq.to_be_bytes());
+                    batch.put_cf(&cf_meta, LAST_INCLUDED_TX_SEQ_KEY, seq.to_be_bytes());
                 }
                 BatchOp::PutReceipt(task_id, bytes) => {
                     batch.put_cf(&cf_receipts, task_id, bytes);
@@ -773,20 +753,15 @@ impl Storage for RocksDbStorage {
             }
         }
 
-        // Update latest_height if any height index entries were written.
+        // Update latest_height if any height index entries were written:
+        // raised, never lowered. The read is outside the batch, which is
+        // sound only with one writer at a time (the node's writer lock; RFC
+        // 0007 review finding R-3). A malformed stored value fails the whole
+        // batch before anything is written.
         if let Some(height) = max_height {
-            let current = self
-                .db
-                .get_cf(&cf_meta, b"latest_height")
-                .map_err(|_| StorageError::Database)?
-                .map(|b| {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(&b);
-                    u64::from_be_bytes(arr)
-                })
-                .unwrap_or(0);
+            let current = self.meta_u64(&cf_meta, LATEST_HEIGHT_KEY)?;
             if height > current {
-                batch.put_cf(&cf_meta, b"latest_height", height.to_be_bytes());
+                batch.put_cf(&cf_meta, LATEST_HEIGHT_KEY, height.to_be_bytes());
             }
         }
 

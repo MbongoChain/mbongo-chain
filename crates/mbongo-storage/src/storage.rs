@@ -73,6 +73,29 @@ pub(crate) fn decode_tx_location(bytes: &[u8]) -> Result<(u64, u32), StorageErro
     Ok((u64::from_be_bytes(height), u32::from_be_bytes(position)))
 }
 
+/// Decodes a stored big-endian `u64` (`latest_height`, `tx_seq`,
+/// `last_included_tx_seq`). Any other length is corrupt:
+/// [`StorageError::Serialization`].
+pub(crate) fn decode_u64(bytes: &[u8]) -> Result<u64, StorageError> {
+    let value: [u8; 8] = bytes.try_into().map_err(|_| StorageError::Serialization)?;
+    Ok(u64::from_be_bytes(value))
+}
+
+/// Decodes a stored 32-byte hash (a `height_index` or `tx_seq_index`
+/// value). Any other length is corrupt: [`StorageError::Serialization`].
+pub(crate) fn decode_hash(bytes: &[u8]) -> Result<Hash, StorageError> {
+    let value: [u8; 32] = bytes.try_into().map_err(|_| StorageError::Serialization)?;
+    Ok(Hash(value))
+}
+
+/// A stored `u64` counter: absent is 0 (no block after the genesis, or no
+/// transaction yet), present and 8 bytes is its value, anything else is
+/// [`StorageError::Serialization`]. Absence and corruption never give the
+/// same answer (RFC 0007 review finding R-1).
+pub(crate) fn u64_or_zero(bytes: Option<&[u8]>) -> Result<u64, StorageError> {
+    bytes.map_or(Ok(0), decode_u64)
+}
+
 /// The chain a store belongs to (RFC 0006, storage schema 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainIdentity {

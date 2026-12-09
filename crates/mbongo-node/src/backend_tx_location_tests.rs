@@ -482,3 +482,134 @@ fn a_position_beyond_u32_fails_the_batch() {
         _ => panic!("a position beyond u32 must fail the batch"),
     }
 }
+
+// ── Corrupt and absent metadata on the commit path (EXP-4B1 D4, R-1) ────
+
+/// A data directory of its own under the system temporary directory,
+/// removed when dropped.
+pub(super) struct Scratch(pub(super) std::path::PathBuf);
+
+impl Scratch {
+    pub(super) fn new(name: &str) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mbongo-tx-location-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Opens the closed database at `path` with raw RocksDB, every column
+/// family, to read or damage it as a test needs.
+pub(super) fn raw_db(path: &std::path::Path) -> rocksdb::DB {
+    let names = rocksdb::DB::list_cf(&rocksdb::Options::default(), path).unwrap();
+    rocksdb::DB::open_cf(&rocksdb::Options::default(), path, &names).unwrap()
+}
+
+/// A follower on a RocksDB directory, at the dev genesis.
+fn rocks_node(dir: &Scratch) -> NodeBackend<mbongo_storage::RocksDbStorage> {
+    let node = NodeBackend::new(mbongo_storage::RocksDbStorage::open(&dir.0).unwrap(), false);
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    node
+}
+
+#[test]
+fn an_absent_latest_height_after_genesis_is_height_zero() {
+    // R-1: the genesis batch indexes height 0 and leaves latest_height
+    // absent. That is height 0, not corruption: block 1 applies, and the key
+    // then holds 1.
+    let dir = Scratch::new("r1-absent");
+    {
+        let node = rocks_node(&dir);
+        assert_eq!(node.latest_height().unwrap(), 0);
+    }
+    {
+        let db = raw_db(&dir.0);
+        let meta = db.cf_handle("meta").unwrap();
+        assert_eq!(db.get_cf(&meta, b"latest_height").unwrap(), None);
+    }
+    let node = rocks_node(&dir);
+    let tx = signed_transfer(&dev_key(), CAROL, 1, 0);
+    commit(&node, vec![tx.clone()]);
+    assert_eq!(location(&node, &tx), Some((1, 0)));
+    drop(node);
+    let db = raw_db(&dir.0);
+    let meta = db.cf_handle("meta").unwrap();
+    assert_eq!(
+        db.get_cf(&meta, b"latest_height").unwrap(),
+        Some(1u64.to_be_bytes().to_vec())
+    );
+}
+
+#[test]
+fn malformed_commit_metadata_refuses_the_block_without_a_panic() {
+    // At height 1, a present but malformed latest_height (R-1),
+    // last_included_tx_seq, or height-index value of the tip: block 2 is
+    // refused with a storage error, nothing of it is written, nothing panics.
+    type Damage = fn(&rocksdb::DB);
+    let cases: [(&str, Damage); 4] = [
+        ("latest_height of 0 bytes", |db| {
+            db.put_cf(&db.cf_handle("meta").unwrap(), b"latest_height", []).unwrap();
+        }),
+        ("latest_height of 9 bytes", |db| {
+            db.put_cf(&db.cf_handle("meta").unwrap(), b"latest_height", [0u8; 9]).unwrap();
+        }),
+        ("last_included_tx_seq of 7 bytes", |db| {
+            db.put_cf(
+                &db.cf_handle("meta").unwrap(),
+                b"last_included_tx_seq",
+                [0u8; 7],
+            )
+            .unwrap();
+        }),
+        ("height index of the tip of 31 bytes", |db| {
+            db.put_cf(
+                &db.cf_handle("height_index").unwrap(),
+                1u64.to_be_bytes(),
+                [0u8; 31],
+            )
+            .unwrap();
+        }),
+    ];
+    assert_eq!(cases.len(), 4, "cases stated before they run");
+    // Blocks 1 and 2, built on an intact node of the same chain.
+    let (first, second) = (
+        signed_transfer(&dev_key(), CAROL, 1, 0),
+        signed_transfer(&dev_key(), CAROL, 1, 1),
+    );
+    let intact = genesis_node();
+    let block1 = commit(&intact, vec![first.clone()]);
+    let block2 = build_valid_block(&intact, vec![second.clone()]);
+    for (case, damage) in cases {
+        let dir = Scratch::new("malformed");
+        {
+            let node = rocks_node(&dir);
+            node.apply_block(&block1).unwrap();
+        }
+        damage(&raw_db(&dir.0));
+        let node = rocks_node(&dir);
+        match node.apply_block(&block2) {
+            Err(ApplyBlockError::Storage(msg)) => {
+                assert!(msg.contains("Serialization"), "{case}: {msg}");
+            }
+            other => panic!("{case}: expected a storage error, got {other:?}"),
+        }
+        assert_eq!(location(&node, &second), None, "{case}");
+        assert_eq!(location(&node, &first), Some((1, 0)), "{case}");
+        assert!(
+            node.storage.get_transaction(&compute_tx_hash(&second)).unwrap().is_none(),
+            "{case}"
+        );
+    }
+}
