@@ -22,15 +22,50 @@ pub(crate) const MAX_REMEMBERED: usize = 4096;
 /// How much longer than the mempool's own limit one is remembered.
 const GRACE: Duration = Duration::from_secs(600);
 
-/// The last thing this node saw happen to a transaction that it does not hold.
+/// What this node saw happen to a transaction that it does not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fate {
     /// Left this node's mempool, and was not in a block.
     Evicted(&'static str),
-    /// The producer accepted it, at this Unix time.
+    /// Sent to the producer, once or more.
+    Sent(Attempts),
+}
+
+/// Every attempt to forward one transaction, taken together. What one attempt
+/// proves about itself says nothing about the others, so a failure never
+/// erases an earlier doubt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Attempts {
+    /// When the producer last said that it has it, as a Unix time.
+    accepted_at: Option<u64>,
+    /// Attempts with no end yet.
+    running: u32,
+    /// An attempt ended with no way to know what the producer did.
+    doubt: bool,
+    /// How the last attempt that the producer did not accept ended.
+    failure: Option<SubmitFailure>,
+}
+
+/// What [`Activity`] answers about a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    Evicted(&'static str),
     Forwarded(u64),
-    /// No attempt through this node was accepted. The last one ended so.
+    /// The producer may or may not have it.
+    OutcomeUnknown,
+    /// No attempt reached its admission, or it refused.
     ForwardFailed(SubmitFailure),
+}
+
+impl Attempts {
+    fn known(&self) -> Option<Known> {
+        match (self.accepted_at, self.failure) {
+            (Some(at), _) => Some(Known::Forwarded(at)),
+            _ if self.doubt || self.running > 0 => Some(Known::OutcomeUnknown),
+            (None, Some(failure)) => Some(Known::ForwardFailed(failure)),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,6 +84,8 @@ struct Record {
 /// and never held across an `.await`.
 pub(crate) struct Activity {
     record: Mutex<Record>,
+    /// The height and hash of the last tip that was asked for.
+    tip: Mutex<Option<(u64, Hash)>>,
     /// How long a transaction is remembered.
     keep: Duration,
 }
@@ -59,6 +96,7 @@ impl Activity {
     pub(crate) fn new(mempool_ttl: Duration) -> Self {
         Self {
             record: Mutex::default(),
+            tip: Mutex::default(),
             keep: mempool_ttl.saturating_add(GRACE),
         }
     }
@@ -85,34 +123,16 @@ impl Activity {
         }
     }
 
-    /// A forward of `hash` begins. If nobody waits for its end, its outcome
-    /// stays unknown, so that is what is remembered from now on.
-    pub(crate) fn forwarding(&self, hash: Hash, now: Instant) {
-        let unknown = Fate::ForwardFailed(SubmitFailure::OutcomeUnknown);
-        self.record().remember(hash, unknown, now);
-    }
-
-    /// The forward of `hash` ended at `unix_time`.
-    pub(crate) fn forwarded<T>(
-        &self,
-        hash: Hash,
-        result: &Result<T, BackendError>,
-        unix_time: u64,
-        now: Instant,
-    ) {
-        let mut record = self.record();
-        let (outcome, fate) = match result {
-            Ok(_) => {
-                record.last_forwarded_at = Some(unix_time);
-                ("accepted", Fate::Forwarded(unix_time))
-            }
-            Err(e) => {
-                let failure = e.submit_failure();
-                (failure.as_str(), Fate::ForwardFailed(failure))
-            }
-        };
-        *record.forwards.entry(outcome).or_default() += 1;
-        record.remember(hash, fate, now);
+    /// A forward of `hash` begins. Until [`Attempt::ended`], its outcome is
+    /// unknown, and it stays so if the attempt is dropped without an end: the
+    /// client went away, and nobody read the producer's answer.
+    pub(crate) fn forwarding(&self, hash: Hash, now: Instant) -> Attempt<'_> {
+        self.record().attempts(hash, now, |a| a.running = a.running.saturating_add(1));
+        Attempt {
+            activity: self,
+            hash,
+            ended: false,
+        }
     }
 
     /// How many peers are connected, and the highest height one of them
@@ -123,21 +143,76 @@ impl Activity {
         record.peer_height = highest_reported;
     }
 
-    fn fate_of(&self, hash: &Hash, now: Instant) -> Option<Fate> {
+    fn known(&self, hash: &Hash, now: Instant) -> Option<Known> {
         let record = self.record();
         let (fate, at) = record.fates.get(hash)?;
-        (now.saturating_duration_since(*at) <= self.keep).then_some(*fate)
+        if now.saturating_duration_since(*at) > self.keep {
+            return None;
+        }
+        match fate {
+            Fate::Evicted(reason) => Some(Known::Evicted(reason)),
+            Fate::Sent(attempts) => attempts.known(),
+        }
+    }
+}
+
+/// One forward that has begun.
+pub(crate) struct Attempt<'a> {
+    activity: &'a Activity,
+    hash: Hash,
+    ended: bool,
+}
+
+impl Attempt<'_> {
+    /// The forward ended with `result`, at `unix_time`.
+    pub(crate) fn ended<T>(
+        mut self,
+        result: &Result<T, BackendError>,
+        unix_time: u64,
+        now: Instant,
+    ) {
+        self.ended = true;
+        let failure = result.as_ref().err().map(BackendError::submit_failure);
+        // The producer holds it in a block, and says so by refusing it again.
+        let accepted = matches!(failure, None | Some(SubmitFailure::AlreadyIncluded));
+        let doubt = matches!(
+            failure,
+            Some(SubmitFailure::OutcomeUnknown | SubmitFailure::BadResponse)
+        );
+        let mut record = self.activity.record();
+        let outcome = failure.map_or("accepted", SubmitFailure::as_str);
+        *record.forwards.entry(outcome).or_default() += 1;
+        if accepted {
+            record.last_forwarded_at = Some(unix_time);
+        }
+        record.attempts(self.hash, now, |a| {
+            a.running = a.running.saturating_sub(1);
+            a.doubt |= doubt;
+            if accepted {
+                a.accepted_at = Some(unix_time);
+            } else {
+                a.failure = failure;
+            }
+        });
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let mut record = self.activity.record();
+            record.attempts(self.hash, Instant::now(), |a| {
+                a.running = a.running.saturating_sub(1);
+                a.doubt = true;
+            });
+        }
     }
 }
 
 impl Record {
     fn remember(&mut self, hash: Hash, fate: Fate, now: Instant) {
-        if let Some((known, at)) = self.fates.get_mut(&hash) {
-            // The producer had it: a later failure does not undo that.
-            let failed = matches!(fate, Fate::ForwardFailed(_));
-            if !(failed && matches!(known, Fate::Forwarded(_))) {
-                (*known, *at) = (fate, now);
-            }
+        if let Some(known) = self.fates.get_mut(&hash) {
+            *known = (fate, now);
             return;
         }
         if self.order.len() >= MAX_REMEMBERED {
@@ -148,6 +223,20 @@ impl Record {
         self.fates.insert(hash, (fate, now));
         self.order.push_back(hash);
     }
+
+    /// Changes what is remembered of the attempts to forward `hash`.
+    fn attempts(&mut self, hash: Hash, now: Instant, change: impl FnOnce(&mut Attempts)) {
+        let (mut attempts, at) = match self.fates.get(&hash) {
+            Some((Fate::Sent(attempts), at)) => (*attempts, *at),
+            _ => (Attempts::default(), now),
+        };
+        let before = attempts.accepted_at;
+        change(&mut attempts);
+        // Once accepted, only another acceptance makes the memory last longer.
+        let renewed = before.is_none() || attempts.accepted_at != before;
+        let at = if renewed { now } else { at };
+        self.remember(hash, Fate::Sent(attempts), at);
+    }
 }
 
 fn by_name(counts: &BTreeMap<&'static str, u64>) -> BTreeMap<String, u64> {
@@ -155,19 +244,36 @@ fn by_name(counts: &BTreeMap<&'static str, u64>) -> BTreeMap<String, u64> {
 }
 
 impl<S: Storage> NodeBackend<S> {
-    /// See [`mbongo_api::rest::ApiBackend::node_status`].
-    pub(super) async fn status_now(&self) -> Result<NodeStatus, ApiError> {
+    /// The height and hash of the last committed block.
+    ///
+    /// Storage keeps no hash that can be read without the block, and a block can
+    /// be megabytes. So it is read once for each height, however many callers
+    /// there are: the lock is held meanwhile, and a committed block never
+    /// changes.
+    fn tip(&self) -> Result<(u64, Hash), ApiError> {
         // The cause goes to the log. The caller may be anyone.
         let unreadable = |e: String| {
             log::warn!("status: cannot read the chain tip: {e}");
             ApiError::Internal("storage error".to_string())
         };
+        let mut known = self.activity.tip.lock().unwrap_or_else(PoisonError::into_inner);
         let height = self.storage.get_latest_height().map_err(|e| unreadable(e.to_string()))?;
+        if let Some(tip) = known.filter(|(at, _)| *at == height) {
+            return Ok(tip);
+        }
         let head = self
             .storage
             .get_block_by_height(height)
             .map_err(|e| unreadable(e.to_string()))?
             .ok_or_else(|| unreadable(format!("no block at height {height}")))?;
+        let tip = (height, compute_block_hash(&head));
+        *known = Some(tip);
+        Ok(tip)
+    }
+
+    /// See [`mbongo_api::rest::ApiBackend::node_status`].
+    pub(super) async fn status_now(&self) -> Result<NodeStatus, ApiError> {
+        let (height, head_hash) = self.tip()?;
         let mempool = {
             let pool = self.mempool.read().await;
             MempoolStatus {
@@ -192,7 +298,7 @@ impl<S: Storage> NodeBackend<S> {
             not_ready: not_ready.into_iter().map(str::to_string).collect(),
             accepts_transactions: self.is_producer || self.forwarder.is_some(),
             height,
-            head_hash: compute_block_hash(&head).to_string(),
+            head_hash: head_hash.to_string(),
             peers: record.peers as u64,
             unverified_peer_height: record.peer_height,
             mempool,
@@ -229,14 +335,15 @@ impl<S: Storage> NodeBackend<S> {
             answer.status = "included".to_string();
         } else if pending {
             answer.status = "pending".to_string();
-        } else if let Some(fate) = self.activity.fate_of(hash, Instant::now()) {
-            let (status, reason) = match fate {
-                Fate::Evicted(reason) => ("evicted", Some(reason)),
-                Fate::Forwarded(at) => {
+        } else if let Some(known) = self.activity.known(hash, Instant::now()) {
+            let (status, reason) = match known {
+                Known::Evicted(reason) => ("evicted", Some(reason)),
+                Known::Forwarded(at) => {
                     answer.forwarded_at = Some(at);
                     ("forwarded", None)
                 }
-                Fate::ForwardFailed(failure) => ("forward_failed", Some(failure.as_str())),
+                Known::OutcomeUnknown => ("outcome_unknown", None),
+                Known::ForwardFailed(failure) => ("forward_failed", Some(failure.as_str())),
             };
             answer.status = status.to_string();
             answer.reason = reason.map(str::to_string);

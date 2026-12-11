@@ -1545,10 +1545,10 @@ impl<S: Storage> NodeBackend<S> {
                  transaction was neither sent nor kept",
             ));
         };
-        self.activity.forwarding(hash, Instant::now());
+        let attempt = self.activity.forwarding(hash, Instant::now());
         let result = forwarder.submit(tx, &hash).await;
         let unix_time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        self.activity.forwarded(hash, &result, unix_time, Instant::now());
+        attempt.ended(&result, unix_time, Instant::now());
         result
     }
 

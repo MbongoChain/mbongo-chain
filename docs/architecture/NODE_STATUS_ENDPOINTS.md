@@ -18,15 +18,16 @@ the network as a whole.
 | `GET /ready` | Can it do its work now? | `200` or `503`, with `{"ready": …, "not_ready": […]}` |
 | `GET /status` | What is it doing? | `200` with the fields below, ready or not. `500 {"error": "storage error"}` if it cannot read its own tip |
 
-Restart a process on `/health`, never on `/ready`: a producer that waits to catch up, or a follower
-whose producer is down, gains nothing from a restart.
+Restart a process on `/health`, never on `/ready` alone: a producer that waits to catch up, or a follower
+whose producer is down, gains nothing from a restart. `operator_needed` asks for a person, who reads the
+log first (RFC 0006 §3, Recovery).
 
 **Ready means:**
 
 | Role | Ready when | Otherwise |
 |---|---|---|
-| Producer | It may produce (RFC 0006 §3) | `catching_up` or `production_stopped`. The details of a stop are in the log only |
-| Follower | At least one peer is connected | `no_peers` |
+| Producer | It may produce (RFC 0006 §3). **Not checked: that a block can be written.** With a full disk it stays ready, and `height` stops | `catching_up` and `production_stopped` end by themselves. `operator_needed` does not: the log says why |
+| Follower | At least one peer is connected. **Any** peer, even one of another network, so it does not say that the producer is reachable. While a batch of blocks is applied, a lost peer can be counted for a little longer | `no_peers` |
 | Both | It can read its tip | `storage` |
 
 **Not known, and so not claimed: whether a follower is at the tip.** A peer's height is its word, and
@@ -44,9 +45,9 @@ node you trust.
 | `height`, `head_hash` | The last block this node committed |
 | `peers`, `unverified_peer_height` | Connected peers, and the highest height one of them reported. `null` if none has answered |
 | `mempool.pending`, `mempool.max_pending` | On a follower, `pending` is always 0 |
-| `evictions` | Count by reason, since the start |
-| `forwards` | Count by outcome, since the start: `accepted`, or a failure class of JSON-RPC |
-| `last_forwarded_at` | Unix time of the last one the producer accepted, or `null` |
+| `evictions` | Count by reason, since the start. Approximate: one evicted while its block was being built can still be included |
+| `forwards` | Count by outcome, since the start: `accepted`, or a failure class of JSON-RPC. One that its client abandoned is not counted |
+| `last_forwarded_at` | Unix time of the last one the producer had, or `null` |
 
 It gives no address of a peer or of the producer, no path, no key, no error text and no transaction.
 The REST API has no authentication, and it answers any web page (CORS `*`), as before. So what is not
@@ -60,33 +61,48 @@ for everyone is not in it.
 |---|---|---|
 | `included` | The transaction is in a block this node committed | Anything about finality, see below |
 | `pending` | It is in this node's mempool. Producer only | That it will be included |
-| `forwarded` | The producer accepted it at `forwarded_at` | That it still holds it. It may have dropped it or restarted since |
-| `forward_failed` | No attempt through this node was accepted. `reason` is the class of the last one | With `outcome_unknown` or `bad_response`: **whether it was admitted.** It may still be included |
+| `forwarded` | The producer admitted it, or had it in a block already, at `forwarded_at` | That it still holds it. It may have dropped it or restarted since |
+| `outcome_unknown` | It was sent, and the answer was lost, proved nothing, or has not come yet | **Whether it was admitted.** It may still be included |
+| `forward_failed` | No attempt through this node was admitted. `reason` is the class of the last one | Anything about attempts through other nodes |
 | `evicted` | It left this node's mempool and was not in a block. `reason` says why | That it can never be included. It can be submitted again, here or elsewhere |
 | `unknown` | Nothing | That it does not exist. See below |
+
+**A doubt is never erased.** If one attempt ended with no way to know, the status stays `outcome_unknown`,
+whatever later attempts did, until the producer has it or the block arrives. A later `not_delivered` is
+about the later attempt only.
 
 `reason` for `evicted`: `stale_nonce`, `superseded`, `expired`, `dependent`, `failed`.
 
 **Admission is not inclusion.** A hash returned by `submit_transaction` means admitted by the producer,
 or already in a block. Only `included` means in a block.
 
-**No finality is claimed.** A node never removes a block it committed, and v0.4 has one authority and
-no fork choice, so `included` does not go back on that node. The protocol defines no finality rule, and
-this endpoint does not add one.
+**No finality is claimed.** The protocol defines no finality rule, and this endpoint does not add one. A
+running node never removes a block it committed. But a follower's last blocks can be lost if its machine
+crashes or loses power, and `included` then becomes `unknown` until it has synced them again.
 
 **`unknown` is `200`, not `404`.** A node that predates this endpoint answers `404`, so a client can tell
 "this node knows nothing of it" from "this node cannot be asked". It means one of: never seen here;
 seen, and forgotten; or on a node that has not caught up. A hash that is not one is `400`.
 
-**Memory, not history.** `pending` and `included` are read from the mempool and from storage. The other
-three come from a table in memory: 4096 transactions, the oldest out first, each kept for the mempool's
+**Memory, not history.** `pending` and `included` are read from the mempool and from storage. The
+others come from a table in memory: 4096 transactions, the first seen out first, each kept for the mempool's
 time limit plus 10 minutes, and all lost on restart. There is no new index, and nothing is written to
 disk. Anyone who can submit enough valid signatures can push older entries out of the table, which
 only turns them into `unknown`.
 
-**After `outcome_unknown`:** ask the follower again after a few blocks. `included` settles it. If the
-hash stays `forward_failed` or becomes `unknown` while the follower's height advances, submit the **same**
-transaction again: it has one nonce, so it cannot be included twice.
+**After `outcome_unknown`:** ask again after a few blocks. `included` settles it. Otherwise submit the
+**same** transaction again, as often as needed: it has one nonce, so it cannot be included twice. **Do not
+sign another one in its place** while this one may still be included: both could be.
+
+**Cost of a query.** None depends on the length of the chain:
+
+| Endpoint | Work |
+|---|---|
+| `/health` | None |
+| `/ready`, `/status` | One small read for the height, and counters in memory. The head block is read and hashed **once for each new height**, however many callers there are. A read that fails is tried again by the next caller |
+| `/transactions/{hash}/status` | One lookup by key in storage, and two in memory. No scan, and no block is read |
+
+The REST API has no limit on requests, as before, so keep it on loopback or behind something that has.
 
 ## 3. Compatibility
 
@@ -102,6 +118,7 @@ Once it is merged, a status can name the block too.
 | Design, section 6 | Here | Why |
 |---|---|---|
 | `status` added to `GET /transactions/{hash}` | Its own path | Clients read `200` there as "in a block". A pending transaction would have changed that |
+| `outcome_unknown` is a kind of `forward_failed`, and the last attempt counts | A status of its own, which later failures do not replace | A client that reads `not_delivered` after a lost answer could sign a second transaction, and pay twice |
 | Unknown is 404 | `200`, `unknown` | As explained above |
 | Storage is read before the mempool | The mempool first | A transaction that is included between the two reads would have been found in neither |
 | A map of 16384 blocks in memory, for `block_hash` and `block_height` | Left out | RFC 0007 brings a complete index. Two mechanisms for one answer would be worse than one |

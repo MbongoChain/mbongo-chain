@@ -123,7 +123,8 @@ pub struct NodeStatus {
     /// follower: it has a peer. It does not say that a follower is at the tip,
     /// which a node cannot know.
     pub ready: bool,
-    /// Why it is not ready: `catching_up`, `production_stopped` or `no_peers`.
+    /// Why it is not ready: `catching_up`, `production_stopped`,
+    /// `operator_needed` or `no_peers`.
     pub not_ready: Vec<String>,
     /// Whether it takes transactions: a producer, or a follower with a route
     /// to one. It does not say that the route works.
@@ -164,8 +165,9 @@ pub struct TransactionStatus {
     pub hash: String,
     /// `included`: in a block this node committed. `pending`: in this node's
     /// mempool, which is no promise of inclusion. `forwarded`: the producer
-    /// accepted it at `forwarded_at`, and may have dropped it since.
-    /// `forward_failed`: no attempt through this node was accepted.
+    /// had it at `forwarded_at`, and may have dropped it since.
+    /// `outcome_unknown`: it was sent, and the producer may or may not have it.
+    /// `forward_failed`: no attempt through this node was admitted.
     /// `evicted`: it left this node's mempool and was not in a block.
     /// `unknown`: this node knows nothing of it, which is not proof that it
     /// does not exist.

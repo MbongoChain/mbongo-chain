@@ -318,6 +318,26 @@ impl SyncTracker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_summary_counts_connected_peers_and_what_they_answered() {
+        let (mut tracker, now) = (SyncTracker::default(), Instant::now());
+        let (a, b) = (PeerId::random(), PeerId::random());
+        assert_eq!(tracker.summary(), (0, None));
+        tracker.peer_connected(a);
+        tracker.peer_connected(b);
+        // Connected, and nothing answered: no height, which is not height 0.
+        assert_eq!(tracker.summary(), (2, None));
+        tracker.height_answered(a, 0);
+        assert_eq!(tracker.summary(), (2, Some(0)));
+        tracker.height_answered(b, 9);
+        assert_eq!(tracker.summary(), (2, Some(9)));
+        // A peer that leaves takes its word with it, in backoff or not.
+        tracker.peer_disconnected(b, true, now);
+        assert_eq!(tracker.summary(), (1, Some(0)));
+        tracker.peer_disconnected(a, false, now);
+        assert_eq!(tracker.summary(), (0, None));
+    }
+
     fn tracker_with(peers: &[PeerId]) -> SyncTracker {
         let mut tracker = SyncTracker::default();
         for peer in peers {

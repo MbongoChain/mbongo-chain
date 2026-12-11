@@ -190,10 +190,12 @@ impl ProducerGate {
     }
 
     /// The same as [`Self::check`], as a short name for the status endpoint,
-    /// which does not show the details: `catching_up`, `production_stopped`,
-    /// or nothing when the authority may produce.
+    /// which does not show the details: `catching_up`, `production_stopped`
+    /// (until a block is applied), `operator_needed` (until a restart), or
+    /// nothing when the authority may produce.
     pub(crate) fn blocked_by(&self, now: Instant) -> Option<&'static str> {
         self.with(now, |state| match state {
+            State::Enforced { stop: Some(s), .. } if s.alert.is_some() => Some("operator_needed"),
             State::Enforced { stop: Some(_), .. } => Some("production_stopped"),
             State::Enforced {
                 catch_up: CatchUp::Waiting { .. },
@@ -271,7 +273,7 @@ mod tests {
         gate.block_applied(at(t, 32), 5);
         agree(32, None);
         gate.cannot_apply(at(t, 33), 6, "a reason that is not shown");
-        agree(33, Some("production_stopped"));
+        agree(33, Some("operator_needed"));
     }
 
     #[test]
