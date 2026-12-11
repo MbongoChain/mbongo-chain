@@ -1627,3 +1627,30 @@ async fn the_list_is_followed_as_the_file_changes() {
     admitted(&route, &transfer(1, 1)).await;
     assert_eq!(s.producer.submissions(), 2);
 }
+
+/// A connection that is refused after its handshake keeps its pending place
+/// until it ends: otherwise refused connections would hold no place at all,
+/// and their number no limit.
+#[tokio::test]
+async fn a_refused_connection_keeps_its_pending_place() {
+    let limits = Limits {
+        hello: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    // follower-b is trusted by the anchors, and not on the list.
+    let s = setup(&["follower-a"], limits).await;
+    let mut refused = Vec::new();
+    for _ in 0..limits.pending_per_source {
+        refused.push(s.open(raw_tls(&s.files, Some("follower-b"), "producer", TLS13)).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The source's four places are held: the next connection is closed unread.
+    let mut next = TcpStream::connect(s.address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), next.read(&mut byte)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "a fifth place was given: {read:?}"
+    );
+    drop(refused);
+}
