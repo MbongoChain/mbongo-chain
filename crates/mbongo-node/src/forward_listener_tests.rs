@@ -1679,3 +1679,17 @@ async fn a_refused_connection_keeps_its_pending_place() {
     );
     drop(refused);
 }
+
+/// A refused connection ends after its one answer, and does not wait for the
+/// handshake time to run out.
+#[tokio::test]
+async fn a_refused_connection_ends_after_its_answer() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-b"), "producer", TLS13)).await;
+    let answer = send_on(&mut stream, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
+    assert_eq!(s.producer.submissions(), 0);
+}
