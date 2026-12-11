@@ -45,6 +45,12 @@ const TX_PAGES = {
 };
 const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/block/2/tx/2", "/block/1/tx/0", "/transactions"];
 const TIP = 3n;
+// Once per run, /transactions is loaded with a slow identity that is no longer
+// in the Explorer's cache (2 s, lib/cache.ts). React then shows the header's
+// network badge some 100 to 300 ms after the load event. It used to happen by
+// chance, on whichever page the cache expired, and failed one run in a while.
+const SLOW = { page: "/transactions", width: WIDTHS[0], identityMs: 150, cacheMs: 2_100 };
+let identityDelayMs = 0;
 
 // ── Stub node: a consistent four-block chain with full-length values ─────
 const H = (b) => "0x" + b.repeat(32);
@@ -65,8 +71,12 @@ const stub = createServer((req, res) => {
     else if (m === "get_chain_info") payload = `"result":{"chain_id":"${H("2f")}","genesis_hash":"${HASH(0n)}","authorities":["${H("33")}"]}`;
     else if (m === "get_block_by_height" && h !== undefined && BigInt(h) <= TIP) payload = `"result":${block(BigInt(h))}`;
     else payload = `"error":{"code":-32603,"message":"not found"}`;
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(`{"jsonrpc":"2.0","id":${id},${payload}}`);
+    const answer = () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(`{"jsonrpc":"2.0","id":${id},${payload}}`);
+    };
+    if (m === "get_chain_info" && identityDelayMs > 0) setTimeout(answer, identityDelayMs);
+    else answer();
   });
 });
 
@@ -128,7 +138,11 @@ function cdp(child) {
   return { send, once };
 }
 
-// Runs in the page: waits for the streamed content, then measures.
+// Runs in the page: waits for the streamed content, then measures. Two parts are
+// streamed separately: the page's content in main, and the network badge in the
+// header, which holds the only screen-reader text of /transactions. The badge is
+// recognised by data-identity and not by that text, so a badge without the text
+// still fails the check on it.
 const MEASURE = `(async () => {
   const deadline = Date.now() + 10000;
   const ready = () => {
@@ -136,8 +150,9 @@ const MEASURE = `(async () => {
     const target = m && m.querySelector(".table-scroll, .detail-table, .error-card, .lookup-form");
     return target && target.getBoundingClientRect().width > 0 && !document.querySelector("main [hidden] .table-scroll, main [hidden] .detail-table");
   };
-  while (!ready()) {
-    if (Date.now() > deadline) return { error: "content never rendered" };
+  const badge = () => document.querySelector("header [data-identity]");
+  while (!ready() || !badge()) {
+    if (Date.now() > deadline) return { error: ready() ? "the header's network badge never rendered" : "content never rendered" };
     await new Promise((r) => setTimeout(r, 50));
   }
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -277,6 +292,9 @@ try {
   for (const width of WIDTHS) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 768 }, sessionId);
     for (const p of PAGES) {
+      const slow = p === SLOW.page && width === SLOW.width;
+      if (slow) await new Promise((r) => setTimeout(r, SLOW.cacheMs));
+      identityDelayMs = slow ? SLOW.identityMs : 0;
       const loaded = once("Page.loadEventFired", sessionId);
       await send("Page.navigate", { url: base + p }, sessionId);
       await loaded;
