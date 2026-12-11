@@ -21,7 +21,7 @@ use reqwest::Url;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::{ring, CryptoProvider};
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::{CertificateError, ClientConfig, RootCertStore, ServerConfig};
@@ -276,6 +276,16 @@ fn shown(path: &Path, why: &str) -> String {
     format!("{}: {why}", path.display())
 }
 
+/// Why a PEM file was refused. Never the library's own words: for a file that
+/// has lost its line breaks they hold the file, which can be a private key.
+fn pem_error(error: &pem::Error) -> String {
+    match error {
+        pem::Error::Io(e) => e.to_string(),
+        pem::Error::NoItemsFound => "it holds nothing of the expected kind".to_string(),
+        _ => "not a valid PEM file".to_string(),
+    }
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = std::fs::read(path).map_err(|e| shown(path, &e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| shown(path, &e.to_string()))
@@ -305,7 +315,7 @@ fn read_certificates(
     let path = beside(config, name)?;
     let certificates = CertificateDer::pem_file_iter(&path)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|e| shown(&path, &e.to_string()))?;
+        .map_err(|e| shown(&path, &pem_error(&e)))?;
     if certificates.is_empty() {
         return Err(shown(&path, "no certificate"));
     }
@@ -355,7 +365,7 @@ impl Identity {
         let key_path = beside(config, key)?;
         check_private(&key_path, "forwarding key file")?;
         let key = PrivateKeyDer::from_pem_file(&key_path)
-            .map_err(|e| shown(&key_path, &e.to_string()))?;
+            .map_err(|e| shown(&key_path, &pem_error(&e)))?;
         Ok(Self { path, chain, key })
     }
 

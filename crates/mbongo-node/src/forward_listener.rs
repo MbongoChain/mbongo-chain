@@ -27,10 +27,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::backend::forwarder::Notes;
 use crate::forward_config::{Fingerprint, Followers, ListenerConfig};
-
-/// Least time between two log lines about refused connections.
-const NOTE_EVERY: Duration = Duration::from_secs(10);
 
 /// What the listener allows at once.
 ///
@@ -120,24 +118,6 @@ impl<K: Eq + Hash> Drop for Slot<K> {
     }
 }
 
-/// Logs refusals without letting whoever causes them fill the log.
-#[derive(Default)]
-struct Notes(Mutex<(Option<Instant>, u64)>);
-
-impl Notes {
-    fn warn(&self, what: &str) {
-        let quiet = {
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.0.is_some_and(|at| at.elapsed() < NOTE_EVERY) {
-                state.1 = state.1.saturating_add(1);
-                return;
-            }
-            std::mem::replace(&mut *state, (Some(Instant::now()), 0)).1
-        };
-        log::warn!("forward listener: {what} ({quiet} refusals not shown before this)");
-    }
-}
-
 struct Shared<B> {
     config: ListenerConfig,
     limits: Limits,
@@ -171,7 +151,7 @@ pub async fn run<B: RpcBackend>(
             Ok(accepted) => accepted,
             Err(e) => {
                 // Out of file descriptors, for one: wait for some to close.
-                shared.notes.warn(&format!("cannot accept a connection: {e}"));
+                shared.notes.warn("forwarding: cannot accept a connection", &e.to_string());
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -180,12 +160,18 @@ pub async fn run<B: RpcBackend>(
         // knows that nothing was sent.
         let from = peer.ip();
         if rate.try_admit(from, Instant::now()).is_err() {
-            shared.notes.warn(&format!("too many new connections, last from {from}"));
+            shared.notes.warn(
+                "forwarding: too many new connections",
+                &format!("from {from}"),
+            );
             continue;
         }
         let source = source_key(from, limits.rate.ipv6_prefix);
         let (Some(total), Some(one)) = (shared.total.take(()), shared.sources.take(source)) else {
-            shared.notes.warn(&format!("too many open connections, last from {from}"));
+            shared.notes.warn(
+                "forwarding: too many open connections",
+                &format!("from {from}"),
+            );
             continue;
         };
         let (shared, acceptor) = (Arc::clone(&shared), acceptor.clone());
@@ -206,15 +192,20 @@ async fn serve<B: RpcBackend>(
     let notes = &shared.notes;
     let tls = match timeout(shared.limits.handshake, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => return notes.warn(&format!("handshake with {from} refused: {e}")),
-        Err(_) => return notes.warn(&format!("handshake with {from} timed out")),
+        Ok(Err(e)) => return notes.warn("forwarding: handshake refused", &format!("{from}: {e}")),
+        Err(_) => return notes.warn("forwarding: handshake timed out", &from.to_string()),
     };
     // The verifier makes a certificate mandatory. Without one, this ends here.
     let Some(certificate) = tls.get_ref().1.peer_certificates().and_then(<[_]>::first) else {
-        return notes.warn(&format!("{from} gave no certificate"));
+        return notes.warn("forwarding: no certificate", &from.to_string());
     };
     let fingerprint = Fingerprint::of(certificate);
     let (access, _slot) = authorize(shared, fingerprint, from).await;
+    let time = match access {
+        ForwardAccess::Granted(_) => shared.limits.exchange,
+        // Only an answer is left to give.
+        _ => shared.limits.exchange.min(shared.limits.handshake),
+    };
     let connection = http1::Builder::new()
         .keep_alive(false)
         .timer(TokioTimer::new())
@@ -224,8 +215,8 @@ async fn serve<B: RpcBackend>(
             TokioIo::new(tls),
             TowerToHyperService::new(forward_router(access)),
         );
-    if timeout(shared.limits.exchange, connection).await.is_err() {
-        notes.warn(&format!("a request from {from} took too long"));
+    if timeout(time, connection).await.is_err() {
+        notes.warn("forwarding: a request took too long", &from.to_string());
     }
 }
 
@@ -237,27 +228,31 @@ async fn authorize<B: RpcBackend>(
 ) -> (ForwardAccess<B>, Option<Slot<Fingerprint>>) {
     let notes = &shared.notes;
     let path = shared.config.path.clone();
-    let list = match tokio::task::spawn_blocking(move || Followers::read(&path)).await {
-        Ok(list) => list,
-        Err(e) => Err(e.to_string()),
+    let read = tokio::task::spawn_blocking(move || Followers::read(&path));
+    let list = match timeout(shared.limits.handshake, read).await {
+        Ok(Ok(list)) => list,
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("reading it took too long".to_string()),
     };
     let name = match &list {
         Ok(list) => list.name_of(certificate),
         Err(e) => {
-            notes.warn(&format!(
-                "the list cannot be read, so no node is accepted: {e}"
-            ));
+            notes.warn(
+                "forwarding: NO NODE IS ACCEPTED, the list cannot be read",
+                e,
+            );
             return (ForwardAccess::NotAuthorized, None);
         }
     };
     let Some(name) = name else {
-        notes.warn(&format!(
-            "{from} is not on the list: certificate {certificate}"
-        ));
+        notes.warn(
+            "forwarding: a trusted certificate is not on the list",
+            &format!("{from}, {certificate}"),
+        );
         return (ForwardAccess::NotAuthorized, None);
     };
     let Some(slot) = shared.followers.take(certificate) else {
-        notes.warn(&format!("{name} has too many open connections"));
+        notes.warn("forwarding: a follower has too many open connections", name);
         return (ForwardAccess::Busy, None);
     };
     log::debug!("forward listener: {name} connected from {from}");

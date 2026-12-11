@@ -105,6 +105,23 @@ fn a_wrong_listener_file_is_refused() {
         assert!(err.contains("listener.json"), "{err}");
         files.assert_no_secret(&err);
     }
+    // A key that has lost its line breaks, whole and cut short. The library's
+    // error would hold the whole file, as decimal bytes.
+    let one_line = std::fs::read_to_string(files.path("producer.key"))
+        .unwrap()
+        .replace(['\r', '\n'], "");
+    let cut = one_line.trim_end_matches('-').to_string();
+    for text in [one_line, cut] {
+        files.write("broken.pem", &text);
+        for field in ["key", "certificate", "client_anchors"] {
+            let changes = json!({ field: "broken.pem" });
+            let path = files.write("listener.json", &with(good.clone(), &changes));
+            let Err(err) = ListenerConfig::load(&path, &[]) else {
+                panic!("accepted: {changes}");
+            };
+            assert!(err.ends_with("not a valid PEM file"), "{changes}: {err}");
+        }
+    }
     // The file it was made from is accepted, so each change is the reason.
     let path = files.write("listener.json", &good.to_string());
     assert!(ListenerConfig::load(&path, &[]).is_ok());

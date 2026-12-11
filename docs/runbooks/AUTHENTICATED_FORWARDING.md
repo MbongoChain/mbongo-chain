@@ -65,7 +65,8 @@ channel**, such as a call. The security of the link rests on that check. A `.pem
 `.key` file is not.
 
 On Unix, a node refuses a key file that others can read. **On Windows it does not check:** restrict
-the file yourself.
+the file yourself. On both, nothing checks who can **write** `listener.json`, and whoever can write it
+decides who may forward. Keep it writable by the node's operator only.
 
 ## 3. Configure
 
@@ -119,15 +120,15 @@ In `error.data.kind`:
 
 | Kind | Here it means | What to do |
 |---|---|---|
-| `not_authorized` | The producer knows the certificate and does not accept the node. **Not admitted** | The operators act. A retry changes nothing |
+| `not_authorized` | The producer knows the certificate and does not accept the node. **Not admitted** | The operators act, on the list or on the file that holds it: the producer also says this while it cannot read its list |
 | `not_delivered` | No transaction was sent: no route, a refused or expired certificate, a wrong producer, a limit | Retry later. The follower's log names the TLS reason |
 | `outcome_unknown` | Sent, and no answer. **It may be in the mempool or in a block** | Look for the transaction before anything else. Sending the same one again is safe: it has one hash and one nonce |
 
 The other kinds are in section 3 of
 [`S3_TRANSACTION_SERVICE_DESIGN.md`](../architecture/S3_TRANSACTION_SERVICE_DESIGN.md).
 
-If a certificate expires while a follower runs, one transaction can be reported as
-`outcome_unknown`, though it was not admitted. The next is `not_delivered`.
+If a certificate expires, or the producer stops trusting it, while a follower runs, one transaction can
+be reported as `outcome_unknown`, though it was not admitted. The next is `not_delivered`.
 
 ## 5. Withdraw a follower
 
@@ -175,7 +176,9 @@ list.
 
 **A stolen key:** for a follower, section 5, at once. For the producer, replace its certificate and
 remove the old one from every follower. Until that is done, whoever holds the key can pose as the
-producer to them. It cannot forge a transaction or a block with it.
+producer to them. It cannot forge a transaction or a block with it. **Expiry does not end this:** a
+follower trusts whatever `trust_anchors` names, so the holder of that key can issue itself a new
+certificate with a later date. Only removing the old certificate from each follower does.
 
 ## 7. Expiry
 
@@ -194,7 +197,7 @@ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 | Limit | Value |
 |---|---|
 | Connections to the listener, in all | 128 |
-| From one source address | 48 open, and 64 new per second after a burst of 128 |
+| From one source: an IPv4 address, or an IPv6 /64 network | 48 open, and 64 new per second after a burst of 128 |
 | Of one follower | 40 |
 | New connections in all | 256 per second after a burst of 512 |
 | Handshake | 5 s |
@@ -202,8 +205,9 @@ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 | Request size | 64 KiB, about three times the largest transaction |
 
 They are constants, set for a few followers. A refused connection is closed before the handshake, so
-the follower reports `not_delivered`. **Several followers behind one address share its limits.**
-Someone who controls four addresses that the firewall lets through can fill the listener. Block
-production and the ordinary RPC are not behind it.
+the follower reports `not_delivered`. **Followers behind one source share its limits,** and on IPv6 so do
+all the machines of one /64 network. Someone who controls three sources that the firewall lets through
+can fill the listener, and stop forwarding for as long as they keep at it. Block production and the
+ordinary RPC are not behind it.
 
-The log shows refusals at most once every 10 seconds, with a count of those not shown.
+The log shows each kind of refusal at most once every 10 seconds, with a count of those not shown.

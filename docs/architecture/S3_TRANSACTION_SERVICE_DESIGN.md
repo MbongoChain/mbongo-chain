@@ -601,6 +601,8 @@ version is added to `Cargo.lock`.
 | A chain key used as the TLS key | Refused, for the network's authority and the node's own P2P identity. An account key cannot be recognised |
 | A certificate that the other side could not accept (dates, use) | Refused at start |
 | Too many connections of one follower | `not_delivered` before a transaction, `producer_error` for one. Nothing is admitted either way |
+| "Expiry bounds" a stolen credential | True for a follower's, which the list also stops. **Not for the producer's:** a follower trusts the certificate as an anchor, so whoever has its key can issue another with a later date. It has to be removed from each follower |
+| Admission, on every route | The stored transaction is looked up again once the producer holds its writer. Before, a transaction sent again while its own block was being committed could be answered `rejected`, though it was included. That race is older than forwarding |
 | Test certificates | Files in `crates/mbongo-node/tests/forward-tls`, made by `openssl`, with public keys for tests only. So the node's tests need no certificate crate |
 
 ### 14.3 Tests

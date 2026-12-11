@@ -16,8 +16,10 @@
 //! - [`Forwarder::secure`]: TLS 1.3 to the producer's forward listener, with a
 //!   certificate on each side (`forward_config`).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use mbongo_core::{ChainId, Hash, Transaction};
@@ -39,6 +41,32 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// message, so that passing it on does not repeat it.
 const ERROR_PREFIX: &str = "internal backend error: ";
 
+/// Least time between two log lines of one kind.
+const NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// Warnings that others can cause, written at most once every [`NOTE_EVERY`]
+/// for each kind. One kind never hides another.
+#[derive(Default)]
+pub(crate) struct Notes(Mutex<HashMap<&'static str, (std::time::Instant, u64)>>);
+
+impl Notes {
+    /// Warns of `kind`, with `detail`.
+    pub(crate) fn warn(&self, kind: &'static str, detail: &str) {
+        let now = std::time::Instant::now();
+        let quiet = {
+            let mut kinds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match kinds.get_mut(kind) {
+                Some((last, quiet)) if now.duration_since(*last) < NOTE_EVERY => {
+                    *quiet = quiet.saturating_add(1);
+                    return;
+                }
+                _ => kinds.insert(kind, (now, 0)).map_or(0, |(_, quiet)| quiet),
+            }
+        };
+        log::warn!("{kind}: {detail} ({quiet} more of these since the last line)");
+    }
+}
+
 /// The route to the producer.
 pub struct Forwarder {
     url: reqwest::Url,
@@ -51,6 +79,7 @@ pub struct Forwarder {
     /// it failed to answer properly.
     same_chain: AtomicBool,
     permits: Semaphore,
+    notes: Notes,
 }
 
 /// Why a request to the target gave no JSON-RPC answer.
@@ -126,6 +155,7 @@ impl Forwarder {
             chain_id,
             same_chain: AtomicBool::new(false),
             permits: Semaphore::new(MAX_IN_FLIGHT),
+            notes: Notes::default(),
         })
     }
 
@@ -233,7 +263,7 @@ impl Forwarder {
             .map_err(|e| {
                 if let Some(why) = tls_reason(&e) {
                     // For the operator, who alone can act on it.
-                    log::warn!("TLS with the producer failed: {why}");
+                    self.notes.warn("TLS with the producer failed", &why);
                 }
                 if e.is_connect() {
                     NoAnswer::NotSent("no connection".to_string())

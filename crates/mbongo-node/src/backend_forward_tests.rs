@@ -269,3 +269,46 @@ async fn a_storage_failure_is_not_a_refusal() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A transaction sent again while the block that holds it is being committed:
+/// the answer is that it is included, and never a refusal.
+#[tokio::test]
+async fn a_resend_that_waits_for_its_own_block_is_told_that_it_is_included() {
+    let node = dev_producer(InMemoryStorage::new());
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    let sk = key(0x3A);
+    fund(&node, &sk, 100);
+    let transfer = signed_transfer(&sk, Address([9; 32]), 5, 0);
+    let task = signed_task_tx(
+        &sk,
+        1,
+        task_for(address(&sk), address(&sk), [8; 32], vec![]),
+    );
+    for tx in [&transfer, &task] {
+        node.submit_transaction(tx.clone()).await.unwrap();
+    }
+    // The writer is fair: the block first, then the two that wait behind it.
+    let writer = node.lock_writer().await;
+    let spawn = |tx: &Transaction| {
+        let (node, tx) = (node.clone(), tx.clone());
+        tokio::spawn(async move { node.submit_forwarded_transaction(tx).await })
+    };
+    let block = tokio::spawn({
+        let node = node.clone();
+        async move { node.produce_block().await }
+    });
+    tokio::task::yield_now().await;
+    let again = [spawn(&transfer), spawn(&task)];
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!block.is_finished() && !again[0].is_finished());
+    drop(writer);
+    block.await.unwrap().unwrap();
+    assert_eq!(node.get_block_height().await.unwrap(), 1);
+    let [transfer_again, task_again] = again;
+    let hash = compute_tx_hash(&transfer).to_string();
+    assert_eq!(transfer_again.await.unwrap().unwrap(), hash);
+    let (kind, message) = class(task_again.await.unwrap());
+    assert_eq!(kind, SubmitFailure::AlreadyIncluded, "{message}");
+}

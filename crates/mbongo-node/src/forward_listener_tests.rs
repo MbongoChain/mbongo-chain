@@ -559,6 +559,79 @@ async fn a_node_removed_after_the_check_is_told_so_and_nothing_is_admitted() {
     assert_eq!(s.producer.submissions(), 1);
 }
 
+/// The producer stops trusting the certificate itself after the follower has
+/// checked the network. TLS 1.3 tells the follower so only after it has sent
+/// the transaction, so it cannot know, and says that. The next one it can.
+#[tokio::test]
+async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_delivered() {
+    let (one, two) = (Files::new(), Files::new());
+    let config = |files: &Files, anchors: &str| {
+        let mut file = files.listener(&["follower-a"]);
+        file["client_anchors"] = json!(anchors);
+        let path = files.write("listener.json", &file.to_string());
+        ListenerConfig::load(&path, &[]).unwrap()
+    };
+    let (trusting, not) = (
+        config(&one, "followers.pem"),
+        config(&two, "follower-b.pem"),
+    );
+    let producer = producer();
+    let listener = TcpListener::bind(trusting.listen).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let first = tokio::spawn(run(listener, trusting, Limits::default(), producer.clone()));
+    let s = Setup {
+        files: one,
+        producer: producer.clone(),
+        address,
+    };
+    let route = s.follower("follower-a");
+    admitted(&route, &transfer(1, 0)).await;
+
+    first.abort();
+    let _ = first.await;
+    let mut tries = 0;
+    let listener = loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => break listener,
+            Err(e) if tries > 100 => panic!("{e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+        tries += 1;
+    };
+    tokio::spawn(run(listener, not, Limits::default(), producer));
+    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    assert_eq!(kind, SubmitFailure::OutcomeUnknown, "{message}");
+    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+    assert_eq!(s.producer.submissions(), 1);
+}
+
+/// One request per connection: a second one sent with it is not read.
+#[tokio::test]
+async fn a_second_request_on_a_connection_is_not_served() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let tls = raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let stream = TcpStream::connect(s.address).await.unwrap();
+    let name = "localhost".try_into().unwrap();
+    let mut stream = connector.connect(name, stream).await.unwrap();
+    let two: String = (0..2)
+        .map(|nonce| {
+            let body = request("submit_transaction", &json!(transfer(1, nonce).0)).to_string();
+            format!(
+                "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .collect();
+    stream.write_all(two.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+    let answer = String::from_utf8_lossy(&answer);
+    assert_eq!(answer.matches("HTTP/1.1 200").count(), 1, "{answer}");
+    assert_eq!(s.producer.submissions(), 1);
+}
+
 // ── no other way ─────────────────────────────────────────────────────
 
 /// T14. The route is TLS or nothing: a plain server in the producer's place

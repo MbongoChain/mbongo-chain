@@ -1642,6 +1642,13 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             let _writer = self.lock_writer().await;
             let mut pool = mempool.write().await;
 
+            // Again, now that no block can commit. The wait above may have
+            // been for the block that holds this very transaction, and the
+            // nonce rules would then refuse one that is included.
+            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                return stored_submission(&tx, &tx_hash);
+            }
+
             // Idempotent re-submission of an already pending transaction.
             // This moved ahead of the nonce rules: the transaction
             // occupying this nonce slot is this very transaction, so a

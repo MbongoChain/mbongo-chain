@@ -474,11 +474,18 @@ async fn scenario(tls: bool) {
         let text = String::from_utf8(tls_file(name)).unwrap();
         text.lines().nth(1).unwrap().to_string()
     });
-    let signatures = expected.map(|tx| hex::encode(tx.signature));
+    // As hex, and as `Debug` would print the bytes.
+    let signatures = expected.map(|tx| {
+        let bytes = format!("{:?}", &tx.signature[..16]);
+        [
+            hex::encode(tx.signature),
+            bytes.trim_matches(['[', ']']).to_string(),
+        ]
+    });
     for n in all {
         let log = std::fs::read_to_string(n.log_path()).unwrap();
         assert!(log.contains("DEBUG"), "the log was not written");
-        for secret in keys.iter().chain(&signatures) {
+        for secret in keys.iter().chain(signatures.iter().flatten()) {
             assert!(!log.contains(secret.as_str()), "{} shows {secret}", n.rpc);
         }
     }
