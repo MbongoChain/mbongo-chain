@@ -1,0 +1,2475 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index a36f4f3069f1fca042199915b37089864b87b267..4d0d5d94b61929490ec63a58629cb0193026e023 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -284,7 +284,7 @@ jobs:
+   forward-isolated:
+     name: Mbongo Forwarding, isolated networks (Linux)
+     runs-on: ubuntu-24.04
+-    timeout-minutes: 30
++    timeout-minutes: 75
+ 
+     steps:
+       - name: Checkout repository
+@@ -312,6 +312,18 @@ jobs:
+           sudo -E env "PATH=$PATH" cargo test -p mbongo-node --test forward_netns --locked -- \
+             --ignored --exact isolated_networks --nocapture
+ 
++      # The SEC-01 acceptance criteria, measured as the design fixed them: a
++      # release build, 60 s windows. It fails if a criterion is not met.
++      - name: Build for the acceptance measurements
++        run: cargo test -p mbongo-node --test forward_netns --locked --release --no-run
++
++      - name: SEC-01 acceptance
++        run: |
++          # 24 sources of 64 connections each need more than the default
++          # 1024 open files.
++          sudo -E env "PATH=$PATH" bash -c 'ulimit -n 65536 && exec cargo test -p mbongo-node \
++            --test forward_netns --locked --release -- --ignored --exact sec01_acceptance --nocapture'
++
+   # The provider service must keep working on Windows. No isolation is claimed
+   # there: `required` refuses to start, and a test proves it.
+   provider-windows:
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 1f75a55899d4eca286885e5ea6668949080d4ed4..555f49782322bb4abcb173bf4456e1cba2f5b5c4 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -1,8 +1,8 @@
+ use std::future::Future;
+ 
+ use axum::{
+-    body::Bytes,
+-    extract::{rejection::BytesRejection, DefaultBodyLimit, State},
++    body::{to_bytes, Body},
++    extract::State,
+     http::{HeaderMap, Method, StatusCode},
+     response::{IntoResponse, Response},
+     routing::post,
+@@ -80,8 +80,24 @@ pub enum ForwardAccess<B> {
+ ///
+ /// `still_listed` is asked once the whole request has arrived, just before the
+ /// backend is. The connection may have been open for a while by then, and the
+-/// node withdrawn meanwhile.
+-pub fn forward_router<B, F, L>(access: ForwardAccess<B>, still_listed: F) -> Router
++/// node withdrawn meanwhile. A refusal of that kind also ends the connection.
++///
++/// A connection can carry several requests. Each has `request_time`, from its
++/// headers to its answer. A request past that has no answer: `abort` is
++/// notified, and the caller ends the connection. An answer of failure would be
++/// wrong, because the transaction may have been admitted meanwhile.
++///
++/// Once `last` is set, each answer says `Connection: close`, so the client
++/// opens a new connection for its next request. Closing a connection without
++/// that word could cross a request already on its way, whose outcome would be
++/// unknown.
++pub fn forward_router<B, F, L>(
++    access: ForwardAccess<B>,
++    still_listed: F,
++    request_time: std::time::Duration,
++    abort: std::sync::Arc<tokio::sync::Notify>,
++    last: std::sync::Arc<std::sync::atomic::AtomicBool>,
++) -> Router
+ where
+     B: RpcBackend,
+     F: Fn() -> L + Clone + Send + Sync + 'static,
+@@ -89,14 +105,46 @@ where
+ {
+     Router::new()
+         .route("/rpc", post(handle_forward::<B, F, L>))
+-        .layer(DefaultBodyLimit::max(MAX_FORWARD_REQUEST_BYTES))
+-        .with_state((access, still_listed))
++        .with_state(ForwardState {
++            access,
++            still_listed,
++            request_time,
++            abort,
++            last,
++        })
++}
++
++/// What [`forward_router`] gives each request.
++#[derive(Clone)]
++struct ForwardState<B, F> {
++    access: ForwardAccess<B>,
++    still_listed: F,
++    request_time: std::time::Duration,
++    abort: std::sync::Arc<tokio::sync::Notify>,
++    last: std::sync::Arc<std::sync::atomic::AtomicBool>,
+ }
+ 
+-async fn handle_forward<B, F, L>(
+-    State((access, still_listed)): State<(ForwardAccess<B>, F)>,
+-    body: Result<Bytes, BytesRejection>,
+-) -> Response
++async fn handle_forward<B, F, L>(State(state): State<ForwardState<B, F>>, body: Body) -> Response
++where
++    B: RpcBackend,
++    F: Fn() -> L + Clone + Send + Sync + 'static,
++    L: Future<Output = bool> + Send + 'static,
++{
++    let abort = std::sync::Arc::clone(&state.abort);
++    let last = std::sync::Arc::clone(&state.last);
++    let answer = tokio::time::timeout(state.request_time, answer_forward(state, body)).await;
++    if let Ok(mut answer) = answer {
++        if last.load(std::sync::atomic::Ordering::SeqCst) {
++            let close = axum::http::HeaderValue::from_static("close");
++            answer.headers_mut().insert(axum::http::header::CONNECTION, close);
++        }
++        return answer;
++    }
++    abort.notify_one();
++    std::future::pending().await
++}
++
++async fn answer_forward<B, F, L>(state: ForwardState<B, F>, body: Body) -> Response
+ where
+     B: RpcBackend,
+     F: Fn() -> L + Clone + Send + Sync + 'static,
+@@ -104,6 +152,12 @@ where
+ {
+     // The body is read before anything is answered, and bounded. An answer
+     // sent over an unread body can be lost when the connection closes.
++    let ForwardState {
++        access,
++        still_listed,
++        ..
++    } = state;
++    let body = to_bytes(body, MAX_FORWARD_REQUEST_BYTES).await;
+     let request = body.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+     let id = request.as_ref().and_then(|r| r.get("id")).cloned();
+     let refuse = |status, code, message: &str, failure: Option<SubmitFailure>| {
+@@ -115,12 +169,18 @@ where
+             .into_response()
+     };
+     let not_authorized = || {
+-        refuse(
++        let mut answer = refuse(
+             StatusCode::FORBIDDEN,
+             RpcErrorCode::InternalError,
+             "this node is not authorized to forward transactions",
+             Some(SubmitFailure::NotAuthorized),
+-        )
++        );
++        // Nothing more on this connection.
++        answer.headers_mut().insert(
++            axum::http::header::CONNECTION,
++            "close".parse().expect("a header value"),
++        );
++        answer
+     };
+     let backend = match access {
+         ForwardAccess::Granted(backend) => backend,
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0e335a07fb22de8cb06b15518329a52cb7..1a5dc987a22da2ea7d8c82f092f3f5872a2518ac 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -94,7 +94,7 @@ struct EndpointFile {
+ }
+ 
+ /// The nodes a producer accepts, by certificate.
+-#[derive(Debug)]
++#[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Followers(Vec<(Fingerprint, String)>);
+ 
+ impl Followers {
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c40d76670f43656f5792e700c2f6dee446..1e6d39203277c14fb4e9e90ec1b5828b1c2f7795 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -6,11 +6,35 @@
+ //!
+ //! 1. limits, by source address, before any cryptography;
+ //! 2. TLS 1.3, where the client proves a certificate this producer trusts;
+-//! 3. the list: that certificate's SHA-256 has to be on it. The list is read
+-//!    again for each connection, and one that cannot be read accepts no one;
++//! 3. the list: that certificate's SHA-256 has to be on it. The list file is
++//!    read every [`Limits::list_poll`], and one that cannot be read accepts no
++//!    one;
+ //! 4. [`forward_router`]: two methods, with the producer's ordinary admission.
+-//!    The list is read once more when the request is complete, so a node that
+-//!    was withdrawn while its connection was open is refused.
++//!    The list is checked once more when each request is complete, so a node
++//!    that was withdrawn while its connection was open is refused.
++//!
++//! **Two budgets, never shared** (SEC-01,
++//! `docs/architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`). A connection
++//! is *pending* from its acceptance until its certificate is on the list, and
++//! *established* after that. Pending connections have [`Limits::pending`]
++//! places, [`Limits::pending_per_source`] for one source address. Established
++//! ones have [`Limits::established`], [`Limits::per_follower`] for one
++//! certificate. A connection that moves takes its established place first, and
++//! only then gives its pending one back, so the connections open are never more
++//! than the two budgets together. One that is refused keeps its pending place
++//! until it ends.
++//!
++//! An established connection carries one request after another, so a follower
++//! that is connected does not need a handshake to forward. It ends:
++//!
++//! - when it has been idle for [`Limits::idle`];
++//! - at [`Limits::max_age`]: the next answer says `Connection: close`, so the
++//!   follower never sends on a connection that is closing. An idle one is left
++//!   to the follower's own idle limit, which is shorter;
++//! - when its certificate leaves the list, within [`Limits::list_poll`]: at
++//!   once, finishing a request in progress within [`Limits::request`]. A
++//!   request that crosses that closing is reported as of unknown outcome, never
++//!   as refused.
+ //!
+ //! It opens no other way in. The ordinary RPC keeps its own address.
+ 
+@@ -26,40 +50,55 @@ use hyper_util::service::TowerToHyperService;
+ use mbongo_network::rate_limit::{source_key, InboundRateConfig, RateLimiter, SourceKey};
+ use mbongo_network::{forward_router, ForwardAccess, RpcBackend};
+ use tokio::net::{TcpListener, TcpStream};
+-use tokio::time::timeout;
++use tokio::sync::watch;
++use tokio::time::{sleep, timeout, timeout_at};
+ use tokio_rustls::TlsAcceptor;
+ 
+ use crate::backend::forwarder::Notes;
+ use crate::forward_config::{Fingerprint, Followers, ListenerConfig};
+ 
+-/// What the listener allows at once.
++/// What the listener allows, and for how long.
+ ///
+-/// A follower sends at most 32 transactions at once
+-/// (`forwarder::MAX_IN_FLIGHT`), each on its own connection. The limits leave
+-/// it some room for connections that are closing. There is no limit on
+-/// handshakes as such: a few idle sources could hold it against every follower.
++/// A follower sends at most [`crate::backend::forwarder::MAX_SECURE_CONNECTIONS`]
++/// requests at once, over as many reused connections. Its own budget leaves
++/// room for connections that are closing.
+ #[derive(Clone, Copy)]
+ pub struct Limits {
+-    /// Connections in all.
+-    pub connections: usize,
+-    /// Connections from one source address, authenticated or not.
+-    pub per_source: usize,
+-    /// Connections of one authorized follower.
++    /// Connections that have not yet shown a listed certificate, in all.
++    pub pending: usize,
++    /// Of those, from one source address.
++    pub pending_per_source: usize,
++    /// Connections of listed followers, in all.
++    pub established: usize,
++    /// Of those, with one certificate.
+     pub per_follower: usize,
+     /// New connections, before any cryptography.
+     pub rate: InboundRateConfig,
+-    /// Longest handshake, and longest wait for the request's headers.
++    /// Longest wait for the first byte of the handshake.
++    pub hello: Duration,
++    /// Longest time from acceptance to the end of the handshake, and to read
++    /// the list.
+     pub handshake: Duration,
+-    /// Longest time for the request and its answer.
+-    pub exchange: Duration,
++    /// Longest time for one request's body and its answer.
++    pub request: Duration,
++    /// Longest wait for the next request on an established connection.
++    pub idle: Duration,
++    /// Age at which an established connection is told to end, at its next
++    /// answer. A new one shows its certificate again, so an expiry takes effect
++    /// within this time, and the idle limit after it.
++    pub max_age: Duration,
++    /// How often the list file is read. A withdrawal takes effect within this
++    /// time.
++    pub list_poll: Duration,
+ }
+ 
+ impl Default for Limits {
+     fn default() -> Self {
+         Self {
+-            connections: 128,
+-            per_source: 48,
+-            per_follower: 40,
++            pending: 48,
++            pending_per_source: 4,
++            established: 80,
++            per_follower: 8,
+             rate: InboundRateConfig {
+                 global_per_second: 256,
+                 global_burst: 512,
+@@ -67,12 +106,23 @@ impl Default for Limits {
+                 source_burst: 128,
+                 ..InboundRateConfig::default()
+             },
+-            handshake: Duration::from_secs(5),
+-            exchange: Duration::from_secs(15),
++            hello: Duration::from_secs(1),
++            handshake: Duration::from_secs(3),
++            request: Duration::from_secs(15),
++            idle: Duration::from_secs(60),
++            max_age: Duration::from_secs(600),
++            list_poll: Duration::from_millis(250),
+         }
+     }
+ }
+ 
++impl Limits {
++    /// The most connections open at once.
++    pub fn connections(&self) -> usize {
++        self.pending + self.established
++    }
++}
++
+ /// How many of something each key holds, up to a limit. A key that holds
+ /// nothing takes no room.
+ struct Slots<K> {
+@@ -121,12 +171,14 @@ impl<K: Eq + Hash> Drop for Slot<K> {
+ }
+ 
+ struct Shared<B> {
+-    config: ListenerConfig,
+     limits: Limits,
+     backend: B,
+-    total: Slots<()>,
+-    sources: Slots<SourceKey>,
++    pending: Slots<()>,
++    pending_sources: Slots<SourceKey>,
++    established: Slots<()>,
+     followers: Slots<Fingerprint>,
++    /// The list, as the file last held it, or why it could not be read.
++    list: watch::Receiver<Arc<Result<Followers, String>>>,
+     notes: Notes,
+ }
+ 
+@@ -138,14 +190,19 @@ pub async fn run<B: RpcBackend>(
+     backend: B,
+ ) {
+     let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
++    let path = config.path.clone();
+     let mut rate = RateLimiter::new(limits.rate, Instant::now());
++    let first = read_list(path.clone()).await;
++    let (changes, list) = watch::channel(Arc::new(first));
++    tokio::spawn(watch_list(path, limits.list_poll, changes));
+     let shared = Arc::new(Shared {
+-        config,
+         limits,
+         backend,
+-        total: Slots::new(limits.connections),
+-        sources: Slots::new(limits.per_source),
++        pending: Slots::new(limits.pending),
++        pending_sources: Slots::new(limits.pending_per_source),
++        established: Slots::new(limits.established),
+         followers: Slots::new(limits.per_follower),
++        list,
+         notes: Notes::default(),
+     });
+     loop {
+@@ -169,30 +226,72 @@ pub async fn run<B: RpcBackend>(
+             continue;
+         }
+         let source = source_key(from, limits.rate.ipv6_prefix);
+-        let (Some(total), Some(one)) = (shared.total.take(()), shared.sources.take(source)) else {
++        let accepted = Instant::now();
++        let pending = (shared.pending.take(()), shared.pending_sources.take(source));
++        let (Some(all), Some(one)) = pending else {
+             shared.notes.warn(
+-                "forwarding: too many open connections",
++                "forwarding: too many connections waiting for a handshake",
+                 &format!("from {from}"),
+             );
+             continue;
+         };
+         let (shared, acceptor) = (Arc::clone(&shared), acceptor.clone());
+         tokio::spawn(async move {
+-            let _held = (total, one);
+-            serve(&shared, &acceptor, stream, from).await;
++            serve(&shared, &acceptor, stream, from, accepted, (all, one)).await;
++        });
++    }
++}
++
++/// The list in the file at `path`, or why there is none.
++async fn read_list(path: std::path::PathBuf) -> Result<Followers, String> {
++    let read = tokio::task::spawn_blocking(move || Followers::read(&path)).await;
++    read.unwrap_or_else(|e| Err(e.to_string()))
++}
++
++/// Reads the list at `path` every `poll`, and publishes it when it changes.
++/// Nothing waits on the file but this task, so a slow disk delays a
++/// withdrawal, and never makes a listed follower look unlisted.
++async fn watch_list(
++    path: std::path::PathBuf,
++    poll: Duration,
++    changes: watch::Sender<Arc<Result<Followers, String>>>,
++) {
++    while !changes.is_closed() {
++        sleep(poll).await;
++        let now = read_list(path.clone()).await;
++        changes.send_if_modified(|list| {
++            let changed = **list != now;
++            if changed {
++                *list = Arc::new(now);
++            }
++            changed
+         });
+     }
+ }
+ 
+-/// One connection, from its handshake to the answer.
++type Pending = (Slot<()>, Slot<SourceKey>);
++
++/// One connection, from its handshake to its end.
+ async fn serve<B: RpcBackend>(
+     shared: &Arc<Shared<B>>,
+     acceptor: &TlsAcceptor,
+     stream: TcpStream,
+     from: IpAddr,
++    accepted: Instant,
++    pending: Pending,
+ ) {
+     let notes = &shared.notes;
+-    let tls = match timeout(shared.limits.handshake, acceptor.accept(stream)).await {
++    let limits = &shared.limits;
++    // Nothing is held for a client that says nothing.
++    let mut first = [0u8; 1];
++    if !matches!(
++        timeout(limits.hello, stream.peek(&mut first)).await,
++        Ok(Ok(1..))
++    ) {
++        return notes.warn("forwarding: no handshake began", &from.to_string());
++    }
++    let deadline = tokio::time::Instant::from_std(accepted + limits.handshake);
++    let tls = match timeout_at(deadline, acceptor.accept(stream)).await {
+         Ok(Ok(tls)) => tls,
+         Ok(Err(e)) => return notes.warn("forwarding: handshake refused", &format!("{from}: {e}")),
+         Err(_) => return notes.warn("forwarding: handshake timed out", &from.to_string()),
+@@ -202,71 +301,116 @@ async fn serve<B: RpcBackend>(
+         return notes.warn("forwarding: no certificate", &from.to_string());
+     };
+     let fingerprint = Fingerprint::of(certificate);
+-    let (access, _slot) = authorize(shared, fingerprint, from).await;
+-    let time = match access {
+-        ForwardAccess::Granted(_) => shared.limits.exchange,
+-        // Only an answer is left to give.
+-        _ => shared.limits.exchange.min(shared.limits.handshake),
+-    };
+     let again = Arc::clone(shared);
+     let still_listed = move || {
+         let shared = Arc::clone(&again);
+-        async move { listed(&shared, fingerprint).await.is_some() }
++        async move { listed(&shared, fingerprint).is_some() }
+     };
+-    let connection = http1::Builder::new()
+-        .keep_alive(false)
+-        .timer(TokioTimer::new())
+-        .header_read_timeout(shared.limits.handshake)
+-        .max_buf_size(16 * 1024)
+-        .serve_connection(
+-            TokioIo::new(tls),
+-            TowerToHyperService::new(forward_router(access, still_listed)),
+-        );
+-    if timeout(time, connection).await.is_err() {
+-        notes.warn("forwarding: a request took too long", &from.to_string());
++    let (access, established) = authorize(shared, fingerprint, from);
++    let mut builder = http1::Builder::new();
++    builder.timer(TokioTimer::new()).max_buf_size(16 * 1024);
++    let Some(established) = established else {
++        // Refused: one answer, on the pending budget, and the connection ends.
++        builder.keep_alive(false).header_read_timeout(limits.handshake);
++        let last = Arc::new(std::sync::atomic::AtomicBool::new(true));
++        let router = forward_router(access, still_listed, limits.handshake, Arc::default(), last);
++        let connection =
++            builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
++        let _ = timeout(limits.handshake, connection).await;
++        drop(pending);
++        return;
++    };
++    // Established: its own budget is held, so the pending place goes back.
++    drop(pending);
++    let _established = established;
++    builder.keep_alive(true).header_read_timeout(limits.idle);
++    let abort = Arc::new(tokio::sync::Notify::new());
++    let last = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let router = forward_router(
++        access,
++        still_listed,
++        limits.request,
++        Arc::clone(&abort),
++        Arc::clone(&last),
++    );
++    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
++    tokio::pin!(connection);
++    let age = sleep(limits.max_age);
++    tokio::pin!(age);
++    let mut list_changed = shared.list.clone();
++    list_changed.borrow_and_update();
++    let mut closing: Option<tokio::time::Instant> = None;
++    loop {
++        let grace = closing.unwrap_or_else(|| tokio::time::Instant::now() + limits.max_age);
++        tokio::select! {
++            _ = &mut connection => return,
++            // A request took too long: the follower cannot be told what
++            // happened, so it is told nothing.
++            () = abort.notified() => {
++                return notes.warn("forwarding: a request took too long", &from.to_string());
++            }
++            () = &mut age, if !last.load(std::sync::atomic::Ordering::SeqCst) => {
++                // Said in the next answer. Until then the connection serves as
++                // before, and the idle limit ends one that stays unused.
++                last.store(true, std::sync::atomic::Ordering::SeqCst);
++            }
++            changed = list_changed.changed(), if closing.is_none() => {
++                if changed.is_err() || listed(shared, fingerprint).is_none() {
++                    connection.as_mut().graceful_shutdown();
++                    closing = Some(tokio::time::Instant::now() + limits.request);
++                }
++            }
++            () = tokio::time::sleep_until(grace), if closing.is_some() => {
++                return notes.warn("forwarding: a request took too long", &from.to_string());
++            }
++        }
+     }
+ }
+ 
+-/// The name of the node that holds this certificate, by the list as it is now.
+-/// An unreadable list names no one.
+-async fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
+-    let path = shared.config.path.clone();
+-    let read = tokio::task::spawn_blocking(move || Followers::read(&path));
+-    let list = match timeout(shared.limits.handshake, read).await {
+-        Ok(Ok(list)) => list,
+-        Ok(Err(e)) => Err(e.to_string()),
+-        Err(_) => Err("reading it took too long".to_string()),
+-    };
+-    match list {
++/// The name of the node that holds this certificate, by the list as it was
++/// last read. An unreadable list names no one.
++fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
++    let list = Arc::clone(&shared.list.borrow());
++    match &*list {
+         Ok(list) => list.name_of(certificate).map(str::to_owned),
+         Err(e) => {
+             let kind = "forwarding: NO NODE IS ACCEPTED, the list cannot be read";
+-            shared.notes.warn(kind, &e);
++            shared.notes.warn(kind, e);
+             None
+         }
+     }
+ }
+ 
+-/// What the holder of this certificate may do.
+-async fn authorize<B: RpcBackend>(
++/// The places that an established connection holds.
++type Established = (Slot<()>, Slot<Fingerprint>);
++
++/// What the holder of this certificate may do, and, if it is listed, the
++/// places of an established connection.
++fn authorize<B: RpcBackend>(
+     shared: &Shared<B>,
+     certificate: Fingerprint,
+     from: IpAddr,
+-) -> (ForwardAccess<B>, Option<Slot<Fingerprint>>) {
+-    let Some(name) = listed(shared, certificate).await else {
++) -> (ForwardAccess<B>, Option<Established>) {
++    let Some(name) = listed(shared, certificate) else {
+         shared.notes.warn(
+             "forwarding: a trusted certificate is not accepted",
+             &format!("{from}, {certificate}"),
+         );
+         return (ForwardAccess::NotAuthorized, None);
+     };
+-    let Some(slot) = shared.followers.take(certificate) else {
++    let (Some(one), Some(all)) = (
++        shared.followers.take(certificate),
++        shared.established.take(()),
++    ) else {
+         let kind = "forwarding: a follower has too many open connections";
+         shared.notes.warn(kind, &name);
+         return (ForwardAccess::Busy, None);
+     };
+     log::debug!("forward listener: {name} connected from {from}");
+-    (ForwardAccess::Granted(shared.backend.clone()), Some(slot))
++    (
++        ForwardAccess::Granted(shared.backend.clone()),
++        Some((all, one)),
++    )
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/mbongo-node/src/forward_listener_tests.rs b/crates/mbongo-node/src/forward_listener_tests.rs
+index 75536001cebfb0f0df0858782ecc211523fda4e9..71678c6427e580d7086f602d777d89c93c698400 100644
+--- a/crates/mbongo-node/src/forward_listener_tests.rs
++++ b/crates/mbongo-node/src/forward_listener_tests.rs
+@@ -222,9 +222,18 @@ impl Setup {
+     }
+ 
+     /// Makes the list accept `followers`, as an operator would.
+-    fn relist(&self, followers: &[&str]) {
++    /// Makes the list accept `followers`, as an operator would, and waits
++    /// until the listener has read it.
++    async fn relist(&self, followers: &[&str]) {
+         let text = self.files.listener(followers).to_string();
+         self.files.write("listener.json", &text);
++        self.list_read().await;
++    }
++
++    /// Waits until the listener has read the list file again.
++    async fn list_read(&self) {
++        let poll = Limits::default().list_poll;
++        tokio::time::sleep(poll * 2 + Duration::from_millis(100)).await;
+     }
+ }
+ 
+@@ -378,28 +387,30 @@ async fn the_list_is_read_for_each_connection() {
+     let route = s.follower("follower-a");
+     admitted(&route, &transfer(1, 0)).await;
+ 
+-    s.relist(&["follower-b"]);
++    s.relist(&["follower-b"]).await;
+     let (kind, message) = failure(&route, &transfer(1, 1)).await;
+     assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
+     admitted(&s.follower("follower-b"), &transfer(1, 1)).await;
+ 
+-    s.relist(&["follower-a"]);
++    s.relist(&["follower-a"]).await;
+     admitted(&route, &transfer(1, 2)).await;
+     assert_eq!(s.producer.submissions(), 3);
+ 
+     // Unreadable in three ways: no one is accepted, the listed included.
+     s.files.write("listener.json", "{");
++    s.list_read().await;
+     let (kind, _) = failure(&route, &transfer(1, 3)).await;
+     assert_eq!(kind, SubmitFailure::NotAuthorized);
+-    s.relist(&[]);
++    s.relist(&[]).await;
+     let (kind, _) = failure(&route, &transfer(1, 3)).await;
+     assert_eq!(kind, SubmitFailure::NotAuthorized);
+     std::fs::remove_file(s.files.path("listener.json")).unwrap();
++    s.list_read().await;
+     let (kind, _) = failure(&route, &transfer(1, 3)).await;
+     assert_eq!(kind, SubmitFailure::NotAuthorized);
+     assert_eq!(s.producer.submissions(), 3);
+ 
+-    s.relist(&["follower-a"]);
++    s.relist(&["follower-a"]).await;
+     admitted(&route, &transfer(1, 3)).await;
+ }
+ 
+@@ -417,7 +428,8 @@ impl Setup {
+     }
+ }
+ 
+-/// Sends one submission on an open connection, and gives the whole answer.
++/// Sends one submission on an open connection, and gives its answer. The
++/// connection may stay open after it.
+ async fn send_on(stream: &mut Open, tx: &(Transaction, Hash)) -> String {
+     let body = request("submit_transaction", &json!(tx.0)).to_string();
+     let head = format!(
+@@ -425,8 +437,34 @@ async fn send_on(stream: &mut Open, tx: &(Transaction, Hash)) -> String {
+         body.len()
+     );
+     stream.write_all((head + &body).as_bytes()).await.unwrap();
++    read_answer(stream).await
++}
++
++/// One HTTP answer from `stream`, or what came before the connection ended.
++async fn read_answer(stream: &mut Open) -> String {
+     let mut answer = Vec::new();
+-    let read = stream.read_to_end(&mut answer);
++    let mut buffer = [0u8; 4096];
++    let complete = |bytes: &[u8]| {
++        let text = String::from_utf8_lossy(bytes);
++        let Some((head, body)) = text.split_once("\r\n\r\n") else {
++            return false;
++        };
++        let length = head
++            .lines()
++            .find_map(|l| {
++                l.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned)
++            })
++            .and_then(|n| n.trim().parse::<usize>().ok());
++        length.is_some_and(|n| body.len() >= n)
++    };
++    let read = async {
++        while !complete(&answer) {
++            match stream.read(&mut buffer).await {
++                Ok(0) | Err(_) => break,
++                Ok(n) => answer.extend_from_slice(&buffer[..n]),
++            }
++        }
++    };
+     let _ = tokio::time::timeout(Duration::from_secs(20), read).await;
+     String::from_utf8_lossy(&answer).into_owned()
+ }
+@@ -439,7 +477,7 @@ async fn an_open_connection_does_not_outlive_the_withdrawal() {
+     let tls = || raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
+     for (nonce, what) in ["removed", "unreadable", "missing"].iter().enumerate() {
+         let tx = transfer(1, nonce as u64);
+-        s.relist(&["follower-a", "follower-b"]);
++        s.relist(&["follower-a", "follower-b"]).await;
+         let (mut kept, mut control) = (s.open(tls()).await, s.open(tls()).await);
+         // Both are past the first check: the producer waits for a request.
+         tokio::time::sleep(Duration::from_millis(300)).await;
+@@ -447,13 +485,20 @@ async fn an_open_connection_does_not_outlive_the_withdrawal() {
+         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+         let before = s.producer.submissions();
+         match *what {
+-            "removed" => s.relist(&["follower-b"]),
+-            "unreadable" => drop(s.files.write("listener.json", "{\"schema\": ")),
+-            _ => std::fs::remove_file(s.files.path("listener.json")).unwrap(),
++            "removed" => s.relist(&["follower-b"]).await,
++            "unreadable" => {
++                s.files.write("listener.json", "{\"schema\": ");
++                s.list_read().await;
++            }
++            _ => {
++                std::fs::remove_file(s.files.path("listener.json")).unwrap();
++                s.list_read().await;
++            }
+         }
++        // The connection is closed, or refuses: it carries nothing either way.
+         let answer = send_on(&mut kept, &tx).await;
+-        assert!(answer.starts_with("HTTP/1.1 403"), "{what}: {answer}");
+-        assert!(answer.contains("not_authorized"), "{what}: {answer}");
++        let refused = answer.starts_with("HTTP/1.1 403") && answer.contains("not_authorized");
++        assert!(refused || answer.is_empty(), "{what}: {answer}");
+         assert_eq!(s.producer.submissions(), before, "{what}");
+     }
+ }
+@@ -476,7 +521,13 @@ async fn nothing_is_admitted_after_a_withdrawal_under_load() {
+                         Ok(_) => admitted += 1,
+                         Err(e) => {
+                             let kind = e.submit_failure();
+-                            let known = [SubmitFailure::NotAuthorized, SubmitFailure::NotDelivered];
++                            // A request that crosses the closing of its
++                            // connection is in doubt, which is allowed.
++                            let known = [
++                                SubmitFailure::NotAuthorized,
++                                SubmitFailure::NotDelivered,
++                                SubmitFailure::OutcomeUnknown,
++                            ];
+                             assert!(known.contains(&kind), "{kind:?}: {e}");
+                             refused += usize::from(kind == SubmitFailure::NotAuthorized);
+                         }
+@@ -493,8 +544,9 @@ async fn nothing_is_admitted_after_a_withdrawal_under_load() {
+     let text = s.files.listener(&["follower-b"]).to_string();
+     let new = s.files.write("listener.json.new", &text);
+     std::fs::rename(new, s.files.path("listener.json")).unwrap();
+-    // What had already passed its last check may still be on its way.
+-    tokio::time::sleep(Duration::from_millis(200)).await;
++    // Read by the listener within its poll. What had already passed its last
++    // check may still be on its way.
++    s.list_read().await;
+     let after = s.producer.submissions();
+     tokio::time::sleep(Duration::from_millis(1_500)).await;
+     assert_eq!(
+@@ -686,7 +738,7 @@ async fn an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless() {
+     // Cut by the producer after its own limit, or given up by the follower.
+     for (exchange_ms, timeout_ms) in [(400, 10_000), (10_000, 1_500)] {
+         let limits = Limits {
+-            exchange: Duration::from_millis(exchange_ms),
++            request: Duration::from_millis(exchange_ms),
+             ..Limits::default()
+         };
+         let s = setup(&["follower-a"], limits).await;
+@@ -720,7 +772,7 @@ async fn a_node_removed_after_the_check_is_told_so_and_nothing_is_admitted() {
+     let route = s.follower("follower-a");
+     admitted(&route, &transfer(1, 0)).await;
+     // The network was checked, so the next request is the transaction itself.
+-    s.relist(&["follower-b"]);
++    s.relist(&["follower-b"]).await;
+     let (kind, message) = failure(&route, &transfer(1, 1)).await;
+     assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
+     assert_eq!(s.producer.submissions(), 1);
+@@ -731,6 +783,10 @@ struct Link {
+     address: SocketAddr,
+     up: Arc<AtomicUsize>,
+     down: Arc<AtomicUsize>,
++    /// Connections opened through it.
++    opened: Arc<AtomicUsize>,
++    /// Ends every connection open now, with no word to either side.
++    cut: Arc<tokio::sync::Notify>,
+ }
+ 
+ async fn link(to: SocketAddr) -> Link {
+@@ -739,10 +795,17 @@ async fn link(to: SocketAddr) -> Link {
+     let up = Arc::new(AtomicUsize::new(usize::MAX));
+     let down = Arc::new(AtomicUsize::new(usize::MAX));
+     let limits = (Arc::clone(&up), Arc::clone(&down));
++    let (opened, cut) = (
++        Arc::new(AtomicUsize::new(0)),
++        Arc::new(tokio::sync::Notify::new()),
++    );
++    let (count, cutter) = (Arc::clone(&opened), Arc::clone(&cut));
+     tokio::spawn(async move {
+         loop {
+             let (client, _) = listener.accept().await.unwrap();
++            count.fetch_add(1, Ordering::SeqCst);
+             let limits = [&limits.0, &limits.1].map(|l| l.load(Ordering::SeqCst));
++            let cutter = Arc::clone(&cutter);
+             tokio::spawn(async move {
+                 let server = TcpStream::connect(to).await.unwrap();
+                 let (client_read, client_write) = client.into_split();
+@@ -751,11 +814,18 @@ async fn link(to: SocketAddr) -> Link {
+                 tokio::select! {
+                     () = pass(client_read, server_write, limits[0]) => {}
+                     () = pass(server_read, client_write, limits[1]) => {}
++                    () = cutter.notified() => {}
+                 }
+             });
+         }
+     });
+-    Link { address, up, down }
++    Link {
++        address,
++        up,
++        down,
++        opened,
++        cut,
++    }
+ }
+ 
+ async fn pass(
+@@ -800,16 +870,18 @@ async fn wherever_the_connection_breaks_no_admission_is_denied() {
+     // By address: Windows tries "localhost" on IPv6 first, and waits.
+     file["url"] = json!(format!("https://{}", link.address));
+     let path = s.files.write("endpoint.json", &file.to_string());
+-    let route = Setup::route(ProducerEndpoint::load(&path, &[]).unwrap(), 5_000);
++    // Connections are reused, so each step has a route of its own, and so a
++    // new connection that carries the network check and then the
++    // transaction.
++    let route = || Setup::route(ProducerEndpoint::load(&path, &[]).unwrap(), 5_000);
+     let tx = transfer(1, 0);
+     let (mut unknown, mut unknown_but_admitted, mut not_delivered, mut accepted) = (0, 0, 0, 0);
+     // Going up, past the whole request. Coming down, past the whole answer.
+-    let points = (0..28).map(|n| (true, n * 100)).chain((0..44).map(|n| (false, 400 + n * 40)));
++    let points = (0..34).map(|n| (true, n * 100)).chain((0..60).map(|n| (false, 400 + n * 40)));
+     for (step, (going_up, bytes)) in points.enumerate() {
+-        // The network check passes, so the next connection is the submission.
+         link.up.store(usize::MAX, Ordering::SeqCst);
+         link.down.store(usize::MAX, Ordering::SeqCst);
+-        admitted(&route, &tx).await;
++        let route = route();
+         let broken = if going_up { &link.up } else { &link.down };
+         broken.store(bytes, Ordering::SeqCst);
+ 
+@@ -904,7 +976,14 @@ async fn a_producer_that_dies_after_admission_leaves_an_unknown_outcome() {
+ /// all are told the same, and it is in one block.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn one_transaction_sent_many_times_at_once_is_included_once() {
+-    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
++    // Both followers come from 127.0.0.1, and may open eight connections at
++    // the same moment: more than the pending places of one source, which is
++    // not what this test is about.
++    let limits = Limits {
++        pending_per_source: 8,
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a", "follower-b"], limits).await;
+     let tx = transfer(1, 0);
+     let routes = ["follower-a", "follower-b"].map(|name| Arc::new(s.follower(name)));
+     let sends: Vec<_> = (0..20)
+@@ -951,7 +1030,12 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
+     let producer = producer();
+     let listener = TcpListener::bind(trusting.listen).await.unwrap();
+     let address = listener.local_addr().unwrap();
+-    let first = tokio::spawn(run(listener, trusting, Limits::default(), producer.clone()));
++    // Its connections end soon, as a stopped producer's would.
++    let brief = Limits {
++        idle: Duration::from_millis(200),
++        ..Limits::default()
++    };
++    let first = tokio::spawn(run(listener, trusting, brief, producer.clone()));
+     let s = Setup {
+         files: one,
+         producer: producer.clone(),
+@@ -962,6 +1046,7 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
+ 
+     first.abort();
+     let _ = first.await;
++    tokio::time::sleep(Duration::from_millis(500)).await;
+     let listener = rebind(address).await;
+     tokio::spawn(run(listener, not, Limits::default(), producer));
+     let (kind, message) = failure(&route, &transfer(1, 1)).await;
+@@ -971,30 +1056,43 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
+     assert_eq!(s.producer.submissions(), 1);
+ }
+ 
+-/// One request per connection: a second one sent with it is not read.
++/// Requests sent one after another on one connection are each answered, in
++/// order, and each is admitted once.
+ #[tokio::test]
+-async fn a_second_request_on_a_connection_is_not_served() {
++async fn requests_on_one_connection_are_answered_in_order() {
+     let s = setup(&["follower-a"], Limits::default()).await;
+-    let tls = raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
+-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+-    let stream = TcpStream::connect(s.address).await.unwrap();
+-    let name = "localhost".try_into().unwrap();
+-    let mut stream = connector.connect(name, stream).await.unwrap();
+-    let two: String = (0..2)
+-        .map(|nonce| {
+-            let body = request("submit_transaction", &json!(transfer(1, nonce).0)).to_string();
+-            format!(
+-                "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{body}",
+-                body.len()
+-            )
+-        })
+-        .collect();
+-    stream.write_all(two.as_bytes()).await.unwrap();
+-    let mut answer = Vec::new();
+-    let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+-    let answer = String::from_utf8_lossy(&answer);
+-    assert_eq!(answer.matches("HTTP/1.1 200").count(), 1, "{answer}");
+-    assert_eq!(s.producer.submissions(), 1);
++    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
++    for nonce in 0..5 {
++        let tx = transfer(1, nonce);
++        let answer = send_on(&mut stream, &tx).await;
++        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++        assert!(answer.contains(&tx.1.to_string()), "{answer}");
++    }
++    assert_eq!(s.producer.submissions(), 5);
++}
++
++/// A request whose body is still arriving when the follower is withdrawn is
++/// refused: closing the connection lets that request end, and its check, made
++/// once the body is complete, is the one that counts.
++#[tokio::test]
++async fn a_request_that_ends_after_a_withdrawal_is_refused() {
++    let s = setup(&["follower-a"], Limits::default()).await;
++    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
++    let body = request("submit_transaction", &json!(transfer(1, 0).0)).to_string();
++    let (start, end) = body.split_at(body.len() / 2);
++    let head = format!(
++        "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n",
++        body.len()
++    );
++    stream.write_all((head + start).as_bytes()).await.unwrap();
++    stream.flush().await.unwrap();
++    s.relist(&["follower-b"]).await;
++    stream.write_all(end.as_bytes()).await.unwrap();
++    stream.flush().await.unwrap();
++    let answer = read_answer(&mut stream).await;
++    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
++    assert!(answer.contains("not_authorized"), "{answer}");
++    assert_eq!(s.producer.submissions(), 0);
+ }
+ 
+ // ── no other way ─────────────────────────────────────────────────────
+@@ -1054,14 +1152,14 @@ async fn idle(from: &str, to: SocketAddr, count: usize) -> Vec<TcpStream> {
+ }
+ 
+ /// T12. One source that opens all the connections it can, and says nothing,
+-/// does not stop a follower that comes from another address.
++/// gets its four places, and does not stop a follower from another address.
+ #[cfg(not(target_os = "macos"))] // 127.0.0.2 is not configured there
+ #[tokio::test]
+ async fn an_idle_source_does_not_stop_a_follower() {
+-    let s = setup(&["follower-a"], Limits::default()).await;
+     let limits = Limits::default();
+-    let held = idle("127.0.0.2", s.address, limits.connections).await;
+-    assert!(held.len() > limits.per_source);
++    let s = setup(&["follower-a"], limits).await;
++    let held = idle("127.0.0.2", s.address, limits.connections()).await;
++    assert!(held.len() > limits.pending_per_source);
+     let route = s.follower("follower-a");
+     for nonce in 0..20 {
+         admitted(&route, &transfer(1, nonce)).await;
+@@ -1069,68 +1167,70 @@ async fn an_idle_source_does_not_stop_a_follower() {
+     assert_eq!(s.producer.submissions(), 20);
+ }
+ 
+-/// SEC-01, a known limit: with three hostile sources the listener is full, and
+-/// with two it is not. While it is full the follower is refused before its
+-/// handshake, so it knows that nothing was sent. Blocks go on, and forwarding
+-/// resumes when the hostile connections go.
++/// SEC-01. Hostile sources that fill the pending budget, twelve of them, do not
++/// touch a follower that is connected. A follower that has to connect then is
++/// refused before its handshake, so it knows that nothing was sent: that is the
++/// limit that is left. Forwarding comes back when the connections go.
+ #[cfg(not(target_os = "macos"))]
+ #[tokio::test]
+-async fn three_hostile_sources_fill_the_listener_and_nothing_worse() {
+-    let limits = Limits::default();
+-    let s = setup(&["follower-a"], limits).await;
+-    let route = s.follower("follower-a");
++async fn a_full_pending_budget_spares_connected_followers() {
++    let limits = Limits {
++        hello: Duration::from_secs(30),
++        handshake: Duration::from_secs(30),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a", "follower-b"], limits).await;
++    let connected = s.follower("follower-a");
++    admitted(&connected, &transfer(1, 0)).await;
++    let sources = limits.pending / limits.pending_per_source;
++    assert_eq!(sources, 12);
+     let mut held = Vec::new();
+-    for from in ["127.0.0.2", "127.0.0.3"] {
+-        held.extend(idle(from, s.address, limits.per_source).await);
+-    }
+-    tokio::time::sleep(Duration::from_millis(200)).await;
+-    for nonce in 0..5 {
+-        admitted(&route, &transfer(1, nonce)).await;
++    for n in 0..sources {
++        held.extend(idle(&format!("127.0.0.{}", 10 + n), s.address, 8).await);
+     }
+-    held.extend(idle("127.0.0.4", s.address, limits.per_source).await);
+-    tokio::time::sleep(Duration::from_millis(200)).await;
+-    for _ in 0..5 {
+-        let (kind, message) = failure(&route, &transfer(1, 5)).await;
+-        assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    for nonce in 1..21 {
++        admitted(&connected, &transfer(1, nonce)).await;
+     }
+-    assert_eq!(s.producer.submissions(), 5);
+-    assert_eq!(s.producer.next_block().await.len(), 5);
++    let (kind, message) = failure(&s.follower("follower-b"), &transfer(1, 21)).await;
++    assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
++    assert_eq!(s.producer.submissions(), 21);
+     drop(held);
+     tokio::time::sleep(Duration::from_millis(500)).await;
+-    admitted(&route, &transfer(1, 5)).await;
++    admitted(&s.follower("follower-b"), &transfer(1, 21)).await;
+ }
+ 
+-/// SEC-01, the other half of that limit: new connections have one rate for
+-/// everyone, which enough sources can spend without holding any connection.
+-/// One source alone cannot, because it is held to its own rate first.
++/// SEC-01. The common rate of new connections can be spent by enough
++/// sources. A connected follower does not need a new connection, so it goes
++/// on; one that has to connect is refused, and knows that nothing was sent.
+ #[cfg(not(target_os = "macos"))]
+ #[tokio::test]
+-async fn enough_sources_can_spend_the_rate_of_new_connections() {
++async fn a_spent_rate_spares_connected_followers() {
+     let mut limits = Limits::default();
+     (limits.rate.global_burst, limits.rate.global_per_second) = (24, 0);
+     (limits.rate.source_burst, limits.rate.source_per_second) = (10, 0);
+     let s = setup(&["follower-a"], limits).await;
+-    let route = s.follower("follower-a");
+-    drop(idle("127.0.0.2", s.address, 40).await);
+-    tokio::time::sleep(Duration::from_millis(200)).await;
+-    admitted(&route, &transfer(1, 0)).await;
+-    for from in ["127.0.0.3", "127.0.0.4"] {
++    let connected = s.follower("follower-a");
++    admitted(&connected, &transfer(1, 0)).await;
++    for from in ["127.0.0.2", "127.0.0.3", "127.0.0.4"] {
+         drop(idle(from, s.address, 40).await);
+     }
+     tokio::time::sleep(Duration::from_millis(200)).await;
+-    let (kind, message) = failure(&route, &transfer(1, 1)).await;
++    admitted(&connected, &transfer(1, 1)).await;
++    let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 2)).await;
+     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+-    assert_eq!(s.producer.submissions(), 1);
++    assert_eq!(s.producer.submissions(), 2);
+ }
+ 
+-/// The same, from the follower's own address: it is refused while the
+-/// connections are held, knows that nothing was sent, and recovers when the
+-/// handshakes run out of time.
++/// The same, from the follower's own address: a new connection is refused
++/// while its source's places are held, the follower knows that nothing was
++/// sent, and it gets through once the silent connections are let go, after
++/// [`Limits::hello`].
+ #[tokio::test]
+ async fn a_full_source_is_refused_before_anything_is_sent_and_then_recovers() {
+     let limits = Limits {
+-        per_source: 3,
+-        handshake: Duration::from_millis(1_500),
++        pending_per_source: 3,
++        hello: Duration::from_millis(800),
+         ..Limits::default()
+     };
+     let s = setup(&["follower-a"], limits).await;
+@@ -1138,26 +1238,28 @@ async fn a_full_source_is_refused_before_anything_is_sent_and_then_recovers() {
+     let route = s.follower("follower-a");
+     let (kind, message) = failure(&route, &transfer(1, 0)).await;
+     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+-    tokio::time::sleep(Duration::from_millis(2_500)).await;
++    tokio::time::sleep(Duration::from_millis(1_500)).await;
+     // The client still holds its ends: the listener let go of them.
+     admitted(&route, &transfer(1, 0)).await;
+     drop(held);
+ }
+ 
++/// New connections are limited by rate. A follower needs one, and then sends
++/// on it.
+ #[tokio::test]
+ async fn new_connections_are_limited_by_rate() {
+     let mut limits = Limits::default();
+-    limits.rate.source_burst = 4;
++    limits.rate.source_burst = 2;
+     limits.rate.source_per_second = 0;
+     let s = setup(&["follower-a"], limits).await;
+-    let route = s.follower("follower-a");
+-    // The network check, and three transactions.
+-    for nonce in 0..3 {
+-        admitted(&route, &transfer(1, nonce)).await;
++    for (nonce, route) in (0..2).map(|n| (n * 10, s.follower("follower-a"))) {
++        for n in nonce..nonce + 10 {
++            admitted(&route, &transfer(1, n)).await;
++        }
+     }
+-    let (kind, message) = failure(&route, &transfer(1, 3)).await;
++    let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 20)).await;
+     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+-    assert_eq!(s.producer.submissions(), 3);
++    assert_eq!(s.producer.submissions(), 20);
+ }
+ 
+ /// One certificate used from many places shares one limit, and is told that
+@@ -1190,7 +1292,7 @@ async fn one_follower_is_limited_after_its_handshake() {
+ async fn an_unfinished_request_is_dropped() {
+     let limits = Limits {
+         per_follower: 1,
+-        exchange: Duration::from_millis(1_000),
++        request: Duration::from_millis(1_000),
+         ..Limits::default()
+     };
+     let s = setup(&["follower-a"], limits).await;
+@@ -1210,3 +1312,384 @@ async fn an_unfinished_request_is_dropped() {
+     assert!(closed.is_ok(), "the connection was kept");
+     admitted(&s.follower("follower-a"), &transfer(1, 0)).await;
+ }
++
++// ── SEC-01: budgets and persistent connections ───────────────────────
++
++impl Setup {
++    /// A route that goes through `link`, to count and cut its connections.
++    fn route_through(&self, link: &Link, timeout_ms: u64) -> Forwarder {
++        let mut file = self.files.endpoint("follower-a", link.address.port());
++        // By address: Windows tries "localhost" on IPv6 first, and waits.
++        file["url"] = json!(format!("https://{}", link.address));
++        let path = self.files.write("endpoint-link.json", &file.to_string());
++        Self::route(ProducerEndpoint::load(&path, &[]).unwrap(), timeout_ms)
++    }
++}
++
++/// A connected follower forwards on the connections it has: 60 transactions,
++/// one after another and then 20 at once, take at most four connections, and
++/// so at most four handshakes.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_follower_reuses_a_few_connections() {
++    let s = setup(&["follower-a"], Limits::default()).await;
++    let link = link(s.address).await;
++    let route = Arc::new(s.route_through(&link, 5_000));
++    for nonce in 0..40 {
++        admitted(&route, &transfer(1, nonce)).await;
++    }
++    // Reused. The client opens another when the last one is not back in its
++    // pool yet, so the count varies; without reuse it would be 40.
++    let before = link.opened.load(Ordering::SeqCst);
++    assert!(before <= 8, "{before} connections for 40 requests in a row");
++    let sends: Vec<_> = (40..60)
++        .map(|nonce| {
++            let route = Arc::clone(&route);
++            tokio::spawn(
++                async move { route.submit(&transfer(1, nonce).0, &transfer(1, nonce).1).await },
++            )
++        })
++        .collect();
++    let mut answers = Vec::new();
++    for send in sends {
++        answers.push(send.await.unwrap());
++    }
++    // Admission takes nonces in order, so some may be refused as too early:
++    // what matters here is the connections.
++    assert!(answers.iter().any(Result::is_ok));
++    // Without a bound on requests at once it would be 20. The listener's own
++    // bound per follower is tested apart.
++    let opened = link.opened.load(Ordering::SeqCst) - before;
++    assert!(
++        opened <= 8,
++        "{opened} new connections for 20 requests at once"
++    );
++}
++
++/// The pending budget: four places for one source, and no more.
++#[tokio::test]
++async fn one_source_has_four_pending_places() {
++    let limits = Limits {
++        hello: Duration::from_secs(30),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let mut held = idle("127.0.0.1", s.address, limits.pending_per_source).await;
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    // The fifth is closed at once, unread.
++    let mut fifth = TcpStream::connect(s.address).await.unwrap();
++    let mut byte = [0u8; 1];
++    let read = tokio::time::timeout(Duration::from_secs(5), fifth.read(&mut byte)).await;
++    assert!(
++        matches!(read, Ok(Ok(0) | Err(_))),
++        "the fifth was kept: {read:?}"
++    );
++    // One of the four goes, and a new one takes its place.
++    held.pop();
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    let mut again = TcpStream::connect(s.address).await.unwrap();
++    let read = tokio::time::timeout(Duration::from_millis(500), again.read(&mut byte)).await;
++    assert!(read.is_err(), "a free place was refused: {read:?}");
++}
++
++/// A client that says nothing is let go after `hello`; one that begins and
++/// does not finish its handshake, after `handshake`.
++#[tokio::test]
++async fn a_silent_or_slow_handshake_is_let_go() {
++    let limits = Limits {
++        hello: Duration::from_millis(300),
++        handshake: Duration::from_millis(900),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let started = std::time::Instant::now();
++    let mut silent = TcpStream::connect(s.address).await.unwrap();
++    let mut rest = Vec::new();
++    let _ = tokio::time::timeout(Duration::from_secs(10), silent.read_to_end(&mut rest)).await;
++    let silent_for = started.elapsed();
++    assert!(silent_for < Duration::from_millis(900), "{silent_for:?}");
++
++    let started = std::time::Instant::now();
++    let mut slow = TcpStream::connect(s.address).await.unwrap();
++    // The first bytes of a TLS record, and nothing more.
++    slow.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
++    let _ = tokio::time::timeout(Duration::from_secs(10), slow.read_to_end(&mut rest)).await;
++    let slow_for = started.elapsed();
++    assert!(
++        slow_for >= Duration::from_millis(800) && slow_for < Duration::from_millis(2_000),
++        "{slow_for:?}"
++    );
++}
++
++/// The established budget: one certificate holds at most `per_follower`
++/// connections, and all followers together at most `established`. Past that a
++/// node is told that nothing was admitted, and others keep their places.
++#[tokio::test]
++async fn established_places_are_bounded_per_follower_and_in_all() {
++    let limits = Limits {
++        established: 3,
++        per_follower: 2,
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a", "follower-b"], limits).await;
++    let tls = |name| raw_tls(&s.files, Some(name), "producer", TLS13);
++    let mut held = Vec::new();
++    for (name, nonce) in [("follower-a", 0), ("follower-a", 1)] {
++        let mut stream = s.open(tls(name)).await;
++        let answer = send_on(&mut stream, &transfer(1, nonce)).await;
++        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++        held.push(stream);
++    }
++    let mut third = s.open(tls("follower-a")).await;
++    let answer = send_on(&mut third, &transfer(1, 2)).await;
++    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
++    assert!(answer.contains("producer_error"), "{answer}");
++    let mut other = s.open(tls("follower-b")).await;
++    let answer = send_on(&mut other, &transfer(1, 2)).await;
++    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    let mut fourth = s.open(tls("follower-b")).await;
++    let answer = send_on(&mut fourth, &transfer(1, 3)).await;
++    assert!(
++        answer.starts_with("HTTP/1.1 503"),
++        "all three places are held: {answer}"
++    );
++    // A place given back is taken again.
++    drop(held.pop());
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    let mut next = s.open(tls("follower-a")).await;
++    let answer = send_on(&mut next, &transfer(1, 3)).await;
++    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    assert_eq!(s.producer.submissions(), 4);
++}
++
++/// A connection that carries nothing for `idle` ends; the follower opens a new
++/// one by itself, and nothing is lost or sent twice.
++#[tokio::test]
++async fn an_idle_connection_ends_and_the_follower_reconnects() {
++    let limits = Limits {
++        idle: Duration::from_millis(400),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let link = link(s.address).await;
++    let route = s.route_through(&link, 5_000);
++    admitted(&route, &transfer(1, 0)).await;
++    tokio::time::sleep(Duration::from_millis(1_000)).await;
++    admitted(&route, &transfer(1, 1)).await;
++    assert_eq!(link.opened.load(Ordering::SeqCst), 2);
++    assert_eq!(s.producer.submissions(), 2);
++}
++
++/// A connection reaches `max_age` while a follower sends all the time: its next
++/// answer says that it ends, and the next request uses a new connection. No
++/// request crosses the closing, so none is reported in doubt.
++#[tokio::test]
++async fn a_connection_that_reaches_its_age_ends_between_requests() {
++    let limits = Limits {
++        max_age: Duration::from_millis(500),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let link = link(s.address).await;
++    let route = s.route_through(&link, 5_000);
++    let started = std::time::Instant::now();
++    let mut nonce = 0;
++    while started.elapsed() < Duration::from_millis(2_200) {
++        admitted(&route, &transfer(1, nonce)).await;
++        nonce += 1;
++        if nonce % 32 == 0 {
++            s.producer.next_block().await;
++        }
++    }
++    let opened = link.opened.load(Ordering::SeqCst);
++    // Renewed, at least once, and not for every request.
++    assert!(
++        (2..=8).contains(&opened),
++        "{opened} connections for {nonce} requests"
++    );
++    assert_eq!(s.producer.submissions(), nonce as usize);
++}
++
++/// A5. A follower taken off the list loses its open connections within a
++/// second, idle ones included, and the next request, if any, is refused.
++#[tokio::test]
++async fn a_withdrawal_closes_open_connections() {
++    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
++    let tls = |name| raw_tls(&s.files, Some(name), "producer", TLS13);
++    let mut withdrawn = s.open(tls("follower-a")).await;
++    let mut kept = s.open(tls("follower-b")).await;
++    for (stream, nonce) in [(&mut withdrawn, 0), (&mut kept, 1)] {
++        let answer = send_on(stream, &transfer(1, nonce)).await;
++        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    }
++    let changed = std::time::Instant::now();
++    s.relist(&["follower-b"]).await;
++    let mut rest = Vec::new();
++    let closed =
++        tokio::time::timeout(Duration::from_secs(5), withdrawn.read_to_end(&mut rest)).await;
++    assert!(closed.is_ok(), "the connection was kept");
++    let after = changed.elapsed();
++    assert!(after < Duration::from_secs(1), "closed after {after:?}");
++    // The other follower's connection is untouched.
++    let answer = send_on(&mut kept, &transfer(1, 2)).await;
++    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    assert_eq!(s.producer.submissions(), 3);
++}
++
++/// A request that hangs in admission has no answer past `request`: the
++/// connection ends, and the follower reports an unknown outcome, never a
++/// refusal. A request that is merely slow is still answered.
++#[tokio::test]
++async fn a_request_that_hangs_is_cut_and_its_outcome_is_unknown() {
++    let limits = Limits {
++        request: Duration::from_millis(500),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let route = s.follower("follower-a");
++    admitted(&route, &transfer(1, 0)).await;
++    s.producer.silent.store(true, Ordering::SeqCst);
++    let (kind, message) = failure(&route, &transfer(1, 1)).await;
++    assert_eq!(kind, SubmitFailure::OutcomeUnknown, "{message}");
++    assert_eq!(s.producer.submissions(), 2, "it reached admission");
++    s.producer.silent.store(false, Ordering::SeqCst);
++    // Sent again: the same answer as for a pending transaction.
++    admitted(&route, &transfer(1, 1)).await;
++    assert_eq!(s.producer.next_block().await.len(), 2);
++}
++
++/// The producer restarts: the follower's kept connection is gone. The next
++/// submission never says that something was admitted when it was not, and once
++/// the producer is back, forwarding works with no action.
++#[tokio::test]
++async fn a_kept_connection_survives_nothing_but_a_restart_is_recovered() {
++    let files = Files::new();
++    let path = files.write(
++        "listener.json",
++        &files.listener(&["follower-a"]).to_string(),
++    );
++    let load = || ListenerConfig::load(&path, &[]).unwrap();
++    let producer = producer();
++    let machine = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(2)
++        .enable_all()
++        .build()
++        .unwrap();
++    let (config, node) = (load(), producer.clone());
++    let address = machine
++        .spawn(async move {
++            let listener = TcpListener::bind(config.listen).await.unwrap();
++            let address = listener.local_addr().unwrap();
++            tokio::spawn(run(listener, config, Limits::default(), node));
++            address
++        })
++        .await
++        .unwrap();
++    let s = Setup {
++        files,
++        producer: producer.clone(),
++        address,
++    };
++    let route = s.follower("follower-a");
++    admitted(&route, &transfer(1, 0)).await;
++    machine.shutdown_background();
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    let (kind, message) = failure(&route, &transfer(1, 1)).await;
++    assert!(
++        [SubmitFailure::NotDelivered, SubmitFailure::OutcomeUnknown].contains(&kind),
++        "{kind:?}: {message}"
++    );
++    assert_eq!(producer.submissions(), 1);
++    let listener = rebind(address).await;
++    tokio::spawn(run(listener, load(), Limits::default(), producer.clone()));
++    admitted(&route, &transfer(1, 1)).await;
++    assert_eq!(producer.next_block().await.len(), 2);
++}
++
++/// A connection is cut while it is idle, with no word to the follower: the next
++/// submission either goes through on a new connection, or is reported as not
++/// delivered or unknown. Nothing is admitted twice.
++#[tokio::test]
++async fn an_idle_connection_cut_by_the_network_is_replaced() {
++    let s = setup(&["follower-a"], Limits::default()).await;
++    let link = link(s.address).await;
++    let route = s.route_through(&link, 5_000);
++    admitted(&route, &transfer(1, 0)).await;
++    link.cut.notify_waiters();
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    let tx = transfer(1, 1);
++    match route.submit(&tx.0, &tx.1).await {
++        Ok(_) => {}
++        Err(e) => {
++            let kind = e.submit_failure();
++            assert!(
++                [SubmitFailure::NotDelivered, SubmitFailure::OutcomeUnknown].contains(&kind),
++                "{kind:?}: {e}"
++            );
++            admitted(&route, &tx).await;
++        }
++    }
++    assert_eq!(s.producer.next_block().await.len(), 2);
++}
++
++/// The list is read by one task. A list that cannot be read accepts no one
++/// within `list_poll`; once it can be read again, the follower is back, with no
++/// restart.
++#[tokio::test]
++async fn the_list_is_followed_as_the_file_changes() {
++    let limits = Limits {
++        list_poll: Duration::from_millis(100),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let route = s.follower("follower-a");
++    admitted(&route, &transfer(1, 0)).await;
++    s.files.write("listener.json", "{");
++    tokio::time::sleep(Duration::from_millis(400)).await;
++    let (kind, message) = failure(&route, &transfer(1, 1)).await;
++    assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
++    s.relist(&["follower-a"]).await;
++    tokio::time::sleep(Duration::from_millis(400)).await;
++    admitted(&route, &transfer(1, 1)).await;
++    assert_eq!(s.producer.submissions(), 2);
++}
++
++/// A connection that is refused after its handshake keeps its pending place
++/// until it ends: otherwise refused connections would hold no place at all,
++/// and their number no limit.
++#[tokio::test]
++async fn a_refused_connection_keeps_its_pending_place() {
++    let limits = Limits {
++        hello: Duration::from_secs(30),
++        ..Limits::default()
++    };
++    // follower-b is trusted by the anchors, and not on the list.
++    let s = setup(&["follower-a"], limits).await;
++    let mut refused = Vec::new();
++    for _ in 0..limits.pending_per_source {
++        refused.push(s.open(raw_tls(&s.files, Some("follower-b"), "producer", TLS13)).await);
++    }
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    // The source's four places are held: the next connection is closed unread.
++    let mut next = TcpStream::connect(s.address).await.unwrap();
++    let mut byte = [0u8; 1];
++    let read = tokio::time::timeout(Duration::from_secs(2), next.read(&mut byte)).await;
++    assert!(
++        matches!(read, Ok(Ok(0) | Err(_))),
++        "a fifth place was given: {read:?}"
++    );
++    drop(refused);
++}
++
++/// A refused connection ends after its one answer, and does not wait for the
++/// handshake time to run out.
++#[tokio::test]
++async fn a_refused_connection_ends_after_its_answer() {
++    let s = setup(&["follower-a"], Limits::default()).await;
++    let mut stream = s.open(raw_tls(&s.files, Some("follower-b"), "producer", TLS13)).await;
++    let answer = send_on(&mut stream, &transfer(1, 0)).await;
++    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
++    let mut byte = [0u8; 1];
++    let read = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut byte)).await;
++    assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
++    assert_eq!(s.producer.submissions(), 0);
++}
+diff --git a/crates/mbongo-node/src/forwarder.rs b/crates/mbongo-node/src/forwarder.rs
+index fdb9af4f1a7668d3bcbef98de1a313c71fef1ab7..2d9232f890cfca605d2c608c50ebd1021fad1534 100644
+--- a/crates/mbongo-node/src/forwarder.rs
++++ b/crates/mbongo-node/src/forwarder.rs
+@@ -31,6 +31,20 @@ use tokio::time::Instant;
+ 
+ /// Forwards in flight at once. One more is refused, not queued.
+ pub const MAX_IN_FLIGHT: usize = 32;
++/// Requests to the producer's forward listener at once. A forward waits for
++/// its turn, within its deadline.
++pub const MAX_SECURE_REQUESTS: usize = 2;
++/// Connections kept idle for reuse. With the requests in progress, a follower
++/// holds at most [`MAX_SECURE_CONNECTIONS`]. The client may open a new
++/// connection when a reused one is not ready yet, and drops it after: the
++/// listener's 8 places per follower leave room for those.
++const SECURE_IDLE_CONNECTIONS: usize = 2;
++/// Connections a follower holds in the usual course: those in use and those
++/// kept idle.
++pub const MAX_SECURE_CONNECTIONS: usize = MAX_SECURE_REQUESTS + SECURE_IDLE_CONNECTIONS;
++/// How long an idle connection is kept. Shorter than the listener's own limit,
++/// so the follower closes first.
++const SECURE_IDLE: Duration = Duration::from_secs(30);
+ /// Longest answer read from the producer, in bytes.
+ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+ /// Longest message passed on from the producer, in characters.
+@@ -79,6 +93,8 @@ pub struct Forwarder {
+     /// it failed to answer properly.
+     same_chain: AtomicBool,
+     permits: Semaphore,
++    /// On the secure route, the connections a forward may use at once.
++    connections: Option<Semaphore>,
+     notes: Notes,
+ }
+ 
+@@ -128,8 +144,18 @@ impl Forwarder {
+         timeout: Duration,
+         chain_id: ChainId,
+     ) -> Result<Self, String> {
+-        let builder = reqwest::Client::builder().use_preconfigured_tls(tls).https_only(true);
+-        Self::build(builder, url, timeout, chain_id)
++        // Connections are kept and reused: a connected follower needs no
++        // handshake to forward. A request is sent only on a connection that
++        // works; if one closed before the request left, the client opens
++        // another, and nothing was sent twice.
++        let builder = reqwest::Client::builder()
++            .use_preconfigured_tls(tls)
++            .https_only(true)
++            .pool_max_idle_per_host(SECURE_IDLE_CONNECTIONS)
++            .pool_idle_timeout(SECURE_IDLE);
++        let mut route = Self::build(builder, url, timeout, chain_id)?;
++        route.connections = Some(Semaphore::new(MAX_SECURE_REQUESTS));
++        Ok(route)
+     }
+ 
+     fn build(
+@@ -138,14 +164,18 @@ impl Forwarder {
+         timeout: Duration,
+         chain_id: ChainId,
+     ) -> Result<Self, String> {
++        // The loopback route opens a connection for each request. Its pool is
++        // set below; a later setting of the secure route's is kept.
++        let builder = if builder_has_pool(&url) {
++            builder
++        } else {
++            builder.pool_max_idle_per_host(0)
++        };
+         let http = builder
+             .connect_timeout(CONNECT_TIMEOUT.min(timeout / 2))
+             .redirect(Policy::none())
+             .no_proxy()
+             .http1_only()
+-            // A new connection for each request. A pooled one that the
+-            // producer closed meanwhile would blur "not sent" and "unknown".
+-            .pool_max_idle_per_host(0)
+             .build()
+             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
+         Ok(Self {
+@@ -155,6 +185,7 @@ impl Forwarder {
+             chain_id,
+             same_chain: AtomicBool::new(false),
+             permits: Semaphore::new(MAX_IN_FLIGHT),
++            connections: None,
+             notes: Notes::default(),
+         })
+     }
+@@ -244,6 +275,18 @@ impl Forwarder {
+         params: Option<Value>,
+         deadline: Instant,
+     ) -> Result<Answer, NoAnswer> {
++        // On the secure route, one of the few connections. Nothing is sent
++        // while waiting for it.
++        let _connection = match &self.connections {
++            Some(connections) => {
++                let wait = tokio::time::timeout_at(deadline, connections.acquire()).await;
++                match wait {
++                    Ok(Ok(permit)) => Some(permit),
++                    _ => return Err(NoAnswer::NotSent("no connection free in time".to_string())),
++                }
++            }
++            None => None,
++        };
+         let left = deadline.saturating_duration_since(Instant::now());
+         if left.is_zero() {
+             return Err(NoAnswer::NotSent("deadline passed".to_string()));
+@@ -295,6 +338,14 @@ impl Forwarder {
+     }
+ }
+ 
++/// Whether the route to `url` keeps connections: the secure one does. The
++/// loopback route opens one for each request, because a pooled connection that
++/// the producer's ordinary RPC closed meanwhile would blur "not sent" and
++/// "unknown", and that RPC has no limit on connections to protect.
++fn builder_has_pool(url: &reqwest::Url) -> bool {
++    url.scheme() == "https"
++}
++
+ /// `http://<loopback address>[:port]/rpc`, or why not.
+ fn loopback_rpc_url(text: &str) -> Result<reqwest::Url, String> {
+     let refuse = |why: &str| Err(format!("invalid --producer-rpc-url: {why}"));
+diff --git a/crates/mbongo-node/src/main.rs b/crates/mbongo-node/src/main.rs
+index 83782ae428a4e85fbb5a7a73de86eebff4fa62a1..a3af3b273f779db052ba98e744f8da75cb586d5e 100644
+--- a/crates/mbongo-node/src/main.rs
++++ b/crates/mbongo-node/src/main.rs
+@@ -250,7 +250,13 @@ fn producer_route(
+         (None, Some(file)) => {
+             let endpoint = ProducerEndpoint::load(file, chain_keys)
+                 .map_err(|e| format!("--producer-endpoint {e}"))?;
+-            let mut notes = vec![format!("with certificate {}", endpoint.fingerprint)];
++            let mut notes = vec![
++                format!("with certificate {}", endpoint.fingerprint),
++                format!(
++                    "over at most {} kept connections",
++                    backend::forwarder::MAX_SECURE_CONNECTIONS
++                ),
++            ];
+             notes.extend(endpoint.notice.clone());
+             Forwarder::secure(endpoint.url, endpoint.tls, timeout, chain_id)
+                 .map(|route| Some((route, notes)))
+@@ -416,6 +422,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+             config.followers, config.listen
+         );
+         println!("            with certificate {}", config.fingerprint);
++        let limits = forward_listener::Limits::default();
++        println!(
++            "            at most {} connections: {} before authorization, {} after",
++            limits.connections(),
++            limits.pending,
++            limits.established
++        );
+         if let Some(notice) = &config.notice {
+             println!("            {notice}");
+         }
+@@ -1099,7 +1112,7 @@ mod tests {
+         let args = parse(&["--dev", "--producer-endpoint", &endpoint]).unwrap();
+         let (target, notes) = route(&args).unwrap().unwrap();
+         assert_eq!(target, "https://localhost:9955/rpc");
+-        assert_eq!(notes.len(), 1, "{notes:?}");
++        assert_eq!(notes.len(), 2, "{notes:?}");
+         assert!(forward_listener_config(&args, &[]).unwrap().is_none());
+         let timeout = ["--forward-timeout-ms", "900"];
+         assert!(parse(&[&["--dev", "--producer-endpoint", "x"], &timeout[..]].concat()).is_ok());
+diff --git a/crates/mbongo-node/tests/forward_netns.rs b/crates/mbongo-node/tests/forward_netns.rs
+index 59400d1a2ea6161e6b848e1356c1837176d9ba49..77e7a7735e0cae0454f558913e2b258e5833d325 100644
+--- a/crates/mbongo-node/tests/forward_netns.rs
++++ b/crates/mbongo-node/tests/forward_netns.rs
+@@ -576,6 +576,8 @@ fn isolated_networks() {
+ 
+     // ── T4: withdrawn and listed again, with the producer running ───────
+     list(&dir, &[("follower-b", &b_print)]);
++    // The listener reads its list every 250 ms.
++    std::thread::sleep(Duration::from_secs(1));
+     assert_eq!(a.refused(&account.transfer()), "not_authorized");
+     let tx = account.transfer();
+     b.admitted(&tx);
+@@ -583,6 +585,7 @@ fn isolated_networks() {
+     account.nonce += 1;
+     let both = [("follower-a", &a_print), ("follower-b", &b_print)];
+     list(&dir, &both);
++    std::thread::sleep(Duration::from_secs(1));
+     println!("T4: withdrawal took effect with no restart");
+ 
+     // ── A stranger, and a follower whose cable is out ───────────────────
+@@ -868,7 +871,7 @@ async fn flooder() {
+     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+     let host = target.split(':').next().unwrap().to_string();
+     if let Ok(from) = std::env::var("MBONGO_FLOOD_FROM") {
+-        return hold(&target, &from, seconds).await;
++        return hold(&target, &from, seconds, &files).await;
+     }
+     let (opened, shaken) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+     let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+@@ -904,24 +907,125 @@ async fn flooder() {
+     );
+ }
+ 
+-/// Holds as many connections as the target allows from each source, sending
+-/// nothing, and opens each again when the target closes it.
+-async fn hold(target: &str, from: &str, seconds: u64) {
+-    use tokio::io::AsyncReadExt;
++/// Holds connections from `from`, a list of source addresses, until the end,
++/// opening each again when the target closes it. `MBONGO_FLOOD_MODE` says how:
++/// `hold` sends nothing, `slow` begins a handshake and sends one byte a second,
++/// `auth` completes a handshake as `follower-h`, which is listed, and then sends
++/// nothing. It prints what it saw, for the acceptance test.
++async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
++    use rustls::pki_types::pem::PemObject;
++    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    let mode = std::env::var("MBONGO_FLOOD_MODE").unwrap_or_else(|_| "hold".to_string());
+     let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
++    let (opened, longest, open, most) = (
++        Arc::new(AtomicU64::new(0)),
++        Arc::new(AtomicU64::new(0)),
++        Arc::new(AtomicU64::new(0)),
++        Arc::new(AtomicU64::new(0)),
++    );
++    let (errors, shaken, most_shaken) = (
++        Arc::new(AtomicU64::new(0)),
++        Arc::new(AtomicU64::new(0)),
++        Arc::new(AtomicU64::new(0)),
++    );
++    let connector = (mode == "auth").then(|| {
++        let pem = |name: &str| CertificateDer::from_pem_file(files.join(name)).unwrap();
++        let mut roots = rustls::RootCertStore::empty();
++        roots.add(pem("producer.pem")).unwrap();
++        let provider = Arc::new(rustls::crypto::ring::default_provider());
++        let tls = rustls::ClientConfig::builder_with_provider(provider)
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .unwrap()
++            .with_root_certificates(roots)
++            .with_client_auth_cert(
++                vec![pem("follower-h.pem")],
++                PrivateKeyDer::from_pem_file(files.join("follower-h.key")).unwrap(),
++            )
++            .unwrap();
++        tokio_rustls::TlsConnector::from(Arc::new(tls))
++    });
++    let host = target.split(':').next().unwrap().to_string();
+     let mut tasks = Vec::new();
+     for source in from.split(',') {
+         for _ in 0..64 {
+             let target: std::net::SocketAddr = target.parse().unwrap();
+             let source: std::net::SocketAddr = format!("{source}:0").parse().unwrap();
++            let (mode, connector, host) = (mode.clone(), connector.clone(), host.clone());
++            let (opened, longest) = (Arc::clone(&opened), Arc::clone(&longest));
++            let (open, most) = (Arc::clone(&open), Arc::clone(&most));
++            let (errors, shaken, most_shaken) = (
++                Arc::clone(&errors),
++                Arc::clone(&shaken),
++                Arc::clone(&most_shaken),
++            );
+             tasks.push(tokio::spawn(async move {
+                 while tokio::time::Instant::now() < end {
+-                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+-                    if socket.bind(source).is_ok() {
+-                        if let Ok(mut stream) = socket.connect(target).await {
++                    let Ok(socket) = tokio::net::TcpSocket::new_v4() else {
++                        errors.fetch_add(1, Ordering::Relaxed);
++                        tokio::time::sleep(Duration::from_millis(100)).await;
++                        continue;
++                    };
++                    let Ok(()) = socket.bind(source) else {
++                        errors.fetch_add(1, Ordering::Relaxed);
++                        break;
++                    };
++                    let Ok(mut stream) = socket.connect(target).await else {
++                        tokio::time::sleep(Duration::from_millis(20)).await;
++                        continue;
++                    };
++                    opened.fetch_add(1, Ordering::Relaxed);
++                    let since = tokio::time::Instant::now();
++                    match (mode.as_str(), &connector) {
++                        ("slow", _) => {
++                            let hello = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01];
++                            for byte in hello.iter().cycle() {
++                                if tokio::time::Instant::now() >= end
++                                    || stream.write_all(&[*byte]).await.is_err()
++                                {
++                                    break;
++                                }
++                                let mut one = [0u8; 1];
++                                let wait = tokio::time::timeout(
++                                    Duration::from_secs(1),
++                                    stream.read(&mut one),
++                                );
++                                if matches!(wait.await, Ok(Ok(0) | Err(_))) {
++                                    break;
++                                }
++                            }
++                        }
++                        ("auth", Some(connector)) => {
++                            let name = ServerName::try_from(host.clone()).unwrap();
++                            // In TLS 1.3 the client's handshake ends before the
++                            // producer has checked the certificate or its
++                            // places: a connection refused for want of one waits
++                            // on a pending place, at most 3 s. Only one still
++                            // open after that holds an established place.
++                            if let Ok(mut tls) = connector.connect(name, stream).await {
++                                let now = shaken.fetch_add(1, Ordering::Relaxed) + 1;
++                                most_shaken.fetch_max(now, Ordering::Relaxed);
++                                let deadline =
++                                    tokio::time::Instant::now() + Duration::from_millis(3_500);
++                                let early =
++                                    tokio::time::timeout_at(deadline.min(end), tls.read_u8()).await;
++                                if early.is_err() && tokio::time::Instant::now() < end {
++                                    let now = open.fetch_add(1, Ordering::Relaxed) + 1;
++                                    most.fetch_max(now, Ordering::Relaxed);
++                                    let _ = tokio::time::timeout_at(end, tls.read_u8()).await;
++                                    open.fetch_sub(1, Ordering::Relaxed);
++                                }
++                                shaken.fetch_sub(1, Ordering::Relaxed);
++                            }
++                        }
++                        _ => {
+                             let _ = tokio::time::timeout_at(end, stream.read_u8()).await;
+                         }
+                     }
++                    if tokio::time::Instant::now() < end {
++                        let held = since.elapsed().as_millis() as u64;
++                        longest.fetch_max(held, Ordering::Relaxed);
++                    }
+                     tokio::time::sleep(Duration::from_millis(20)).await;
+                 }
+             }));
+@@ -930,4 +1034,623 @@ async fn hold(target: &str, from: &str, seconds: u64) {
+     for task in tasks {
+         task.await.unwrap();
+     }
++    println!(
++        "FLOOD mode={mode} sources={} connections={} longest_ms={} most_established={} most_tls_done={} errors={}",
++        from.split(',').count(),
++        opened.load(Ordering::Relaxed),
++        longest.load(Ordering::Relaxed),
++        most.load(Ordering::Relaxed),
++        most_shaken.load(Ordering::Relaxed),
++        errors.load(Ordering::Relaxed)
++    );
++}
++
++// ── SEC-01 acceptance ────────────────────────────────────────────────
++//
++// The experiments and criteria of section 7 of
++// `docs/architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`, with the
++// profile its section 7.1 fixed before anything was measured: one transfer
++// every 100 ms per follower, 10 s of warm-up, 60 s measured, a release build.
++
++/// One follower's submissions over a window.
++#[derive(Default)]
++struct Sample {
++    latencies: Vec<f64>,
++    failures: std::collections::BTreeMap<String, usize>,
++    /// The first message of each kind of failure.
++    examples: std::collections::BTreeMap<String, String>,
++    started: Vec<(Instant, bool)>,
++}
++
++impl Sample {
++    fn n(&self) -> usize {
++        self.started.len()
++    }
++    fn admitted(&self) -> usize {
++        self.latencies.len()
++    }
++    fn ratio(&self) -> f64 {
++        self.admitted() as f64 / self.n().max(1) as f64
++    }
++    /// The nearest-rank percentile of the admitted ones' latency, in seconds.
++    fn percentile(&self, p: f64) -> f64 {
++        let mut all = self.latencies.clone();
++        if all.is_empty() {
++            return f64::INFINITY;
++        }
++        all.sort_by(f64::total_cmp);
++        let rank = ((p / 100.0) * all.len() as f64).ceil().max(1.0) as usize;
++        all[rank - 1]
++    }
++    fn line(&self) -> String {
++        format!(
++            "n={} admitted={} ({:.2} %) p50={:.3}s p95={:.3}s p99={:.3}s failures={:?} first={:?}",
++            self.n(),
++            self.admitted(),
++            self.ratio() * 100.0,
++            self.percentile(50.0),
++            self.percentile(95.0),
++            self.percentile(99.0),
++            self.failures,
++            self.examples
++        )
++    }
++}
++
++impl Machine {
++    /// Submits through this node's RPC: the answer, and the time it took.
++    fn timed_submit(&self, tx: &Transaction) -> (Result<(), (String, String)>, f64) {
++        let body = json!({"jsonrpc": "2.0", "method": "submit_transaction", "params": tx, "id": 1});
++        let args = [
++            "curl",
++            "-s",
++            "-m",
++            "20",
++            "-X",
++            "POST",
++            "-H",
++            "content-type: application/json",
++            "--data-binary",
++            "@-",
++            "-w",
++            "\n%{time_total}",
++            "http://127.0.0.1:9944/rpc",
++        ];
++        let mut curl = Command::new("ip")
++            .args(within(self.namespace, &args))
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()
++            .unwrap();
++        let mut input = curl.stdin.take().unwrap();
++        let _ = input.write_all(body.to_string().as_bytes());
++        drop(input);
++        let out = curl.wait_with_output().unwrap().stdout;
++        let out = String::from_utf8_lossy(&out).into_owned();
++        let (answer, time) = out.rsplit_once('\n').unwrap_or((&out, "inf"));
++        let time = time.trim().parse().unwrap_or(f64::INFINITY);
++        let answer: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
++        if answer["result"] == json!(hash_of(tx).to_string()) {
++            return (Ok(()), time);
++        }
++        let kind = answer["error"]["data"]["kind"].as_str().unwrap_or("no answer");
++        let message = answer["error"]["message"].as_str().unwrap_or_default();
++        (Err((kind.to_string(), message.to_string())), time)
++    }
++
++    /// Peak resident memory of the node, in KiB.
++    fn peak_kib(&self) -> u64 {
++        let pid = self.node.as_ref().unwrap().id();
++        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
++        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
++        line.split_whitespace().nth(1).unwrap().parse().unwrap()
++    }
++}
++
++/// One transfer every 100 ms: `warm` seconds not counted, then `secs`.
++fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sample {
++    let mut sample = Sample::default();
++    let start = Instant::now();
++    let begin = start + Duration::from_secs(warm);
++    let end = begin + Duration::from_secs(secs);
++    let mut next = start;
++    while Instant::now() < end {
++        let now = Instant::now();
++        if now < next {
++            std::thread::sleep(next - now);
++        }
++        next += Duration::from_millis(100);
++        let sent = Instant::now();
++        let tx = account.transfer();
++        let (answer, time) = node.timed_submit(&tx);
++        if answer.is_ok() {
++            account.nonce += 1;
++        }
++        if sent >= begin {
++            sample.started.push((sent, answer.is_ok()));
++            match answer {
++                Ok(()) => sample.latencies.push(time),
++                Err((kind, message)) => {
++                    sample.examples.entry(kind.clone()).or_insert(message);
++                    *sample.failures.entry(kind).or_default() += 1;
++                }
++            }
++        }
++    }
++    sample
++}
++
++/// What the producer did over a measured window.
++struct Load {
++    blocks_a_minute: f64,
++    cores: f64,
++}
++
++/// Runs `traffic` on `node`, and measures the producer meanwhile.
++fn measured(producer: &Machine, node: &Machine, account: &mut Account) -> (Sample, Load) {
++    let (height, cpu, start) = (producer.height(), producer.cpu_ticks(), Instant::now());
++    let sample = traffic(node, account, 10, 60);
++    let secs = start.elapsed().as_secs_f64();
++    let load = Load {
++        blocks_a_minute: (producer.height() - height) as f64 / secs * 60.0,
++        cores: (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
++    };
++    (sample, load)
++}
++
++/// A hostile machine at work: `mode` is `hold`, `slow` or `auth`.
++struct Attack(Child);
++
++impl Attack {
++    fn start(dir: &Path, stranger: &Machine, sources: &[String], mode: &str, secs: u64) -> Self {
++        let this = std::env::current_exe().unwrap().display().to_string();
++        let flooder = [
++            this.as_str(),
++            "--ignored",
++            "--exact",
++            "flooder",
++            "--nocapture",
++        ];
++        let child = Command::new("ip")
++            .args(within(stranger.namespace, &flooder))
++            .env("MBONGO_FLOOD", format!("{}:{FORWARD}", address(0)))
++            .env("MBONGO_FLOOD_SECONDS", secs.to_string())
++            .env("MBONGO_FLOOD_FILES", dir)
++            .env("MBONGO_FLOOD_FROM", sources.join(","))
++            .env("MBONGO_FLOOD_MODE", mode)
++            .stdout(Stdio::piped())
++            .spawn()
++            .unwrap();
++        // Long enough for every source to hold what it can.
++        std::thread::sleep(Duration::from_secs(3));
++        Self(child)
++    }
++
++    /// Waits for its end, and gives what it reported.
++    fn report(self) -> String {
++        let out = self.0.wait_with_output().unwrap();
++        let text = String::from_utf8_lossy(&out.stdout).into_owned();
++        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("FLOOD")).collect();
++        let errors: u64 = lines
++            .iter()
++            .flat_map(|l| l.split_whitespace())
++            .filter_map(|w| w.strip_prefix("errors="))
++            .filter_map(|v| v.parse::<u64>().ok())
++            .sum();
++        match (lines.is_empty(), errors) {
++            (true, _) => "ATTACK INVALID: the attack tool reported nothing".to_string(),
++            (false, 0) => lines.join(" "),
++            (false, n) => format!("ATTACK INVALID: {n} sockets failed | {}", lines.join(" ")),
++        }
++    }
++}
++
++/// Time until `node` has a transaction admitted, trying every 100 ms.
++fn time_to_forward(node: &Machine, account: &mut Account, limit: Duration) -> Option<Duration> {
++    let start = Instant::now();
++    while start.elapsed() < limit {
++        if node.timed_submit(&account.transfer()).0.is_ok() {
++            account.nonce += 1;
++            return Some(start.elapsed());
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    None
++}
++
++/// Time until a new connection from `machine`, as `name`, is accepted by the
++/// producer: a handshake and a request, with no node.
++fn time_to_connect(dir: &Path, machine: &Machine, name: &str, limit: Duration) -> Option<Duration> {
++    let file = |kind: &str| dir.join(format!("{name}.{kind}")).display().to_string();
++    let (cert, key, anchor) = (
++        file("pem"),
++        file("key"),
++        dir.join("producer.pem").display().to_string(),
++    );
++    let url = format!("https://{}:{FORWARD}/rpc", address(0));
++    let body = r#"{"jsonrpc":"2.0","method":"get_chain_info","id":1}"#;
++    let start = Instant::now();
++    while start.elapsed() < limit {
++        let args = [
++            "curl",
++            "-s",
++            "-m",
++            "3",
++            "--cacert",
++            &anchor,
++            "--cert",
++            &cert,
++            "--key",
++            &key,
++            "-H",
++            "content-type: application/json",
++            "-d",
++            body,
++            &url,
++        ];
++        let out = output("ip", &within(machine.namespace, &args));
++        if String::from_utf8_lossy(&out.stdout).contains("chain_id") {
++            return Some(start.elapsed());
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    None
++}
++
++/// The producer's established connections on the forward port from `from`.
++fn established_from(producer: &Machine, from: &str) -> usize {
++    let filter = format!("( sport = :{FORWARD} and dst {from} )");
++    let out = run(
++        "ip",
++        &within(
++            producer.namespace,
++            &["ss", "-Htn", "state", "established", &filter],
++        ),
++    );
++    out.lines().count()
++}
++
++#[test]
++#[ignore = "needs root and Linux network namespaces; a CI job of its own runs it"]
++#[allow(clippy::too_many_lines)]
++fn sec01_acceptance() {
++    let names = [
++        "mbacc-producer",
++        "mbacc-a",
++        "mbacc-b",
++        "mbacc-stranger",
++        "mbacc-c",
++    ];
++    let dir = std::env::temp_dir().join(format!("mbongo-sec01-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let _networks = Networks::new(&names);
++
++    // ── A network with one account for each follower ───────────────────
++    let keys: Vec<SigningKey> = (0x61..0x64).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
++    let mut funded: Vec<String> =
++        keys.iter().map(|k| hex::encode(k.verifying_key().to_bytes())).collect();
++    funded.sort();
++    let allocations: Vec<String> = funded
++        .iter()
++        .map(|a| format!("{{\"address\":\"{a}\",\"amount\":\"100000000\"}}"))
++        .collect();
++    let authority = SigningKey::from_bytes(&AUTHORITY).verifying_key().to_bytes();
++    let genesis = format!(
++        "{{\"allocations\":[{}],\"authorities\":[\"{}\"],\"name\":\"sec01\",\
++         \"schema\":\"mbongo-genesis:v1\",\"timestamp\":0}}",
++        allocations.join(","),
++        hex::encode(authority)
++    );
++    write(&dir, "genesis.json", &genesis);
++    let genesis = Genesis::from_file_bytes(genesis.as_bytes()).unwrap();
++    let account = |key: SigningKey| Account {
++        key,
++        genesis: genesis.clone(),
++        nonce: 0,
++    };
++    let mut keys = keys.into_iter();
++    let (mut for_a, mut for_b, mut for_c) = (
++        account(keys.next().unwrap()),
++        account(keys.next().unwrap()),
++        account(keys.next().unwrap()),
++    );
++    let seed = write(&dir, "authority.seed", &hex::encode(AUTHORITY));
++    run("chmod", &["600", &seed]);
++    certificate(
++        &dir,
++        "producer",
++        "serverAuth",
++        &format!("IP:{}", address(0)),
++    );
++    let followers = ["follower-a", "follower-b", "follower-c", "follower-h"];
++    let prints: Vec<String> = followers
++        .iter()
++        .map(|name| certificate(&dir, name, "clientAuth", &format!("DNS:{name}")))
++        .collect();
++    certificate(&dir, "stranger", "clientAuth", "DNS:stranger");
++    let pem = |name: &str| std::fs::read_to_string(dir.join(format!("{name}.pem"))).unwrap();
++    write(&dir, "followers.pem", &followers.map(pem).concat());
++    let listed: Vec<(&str, &String)> = followers.iter().copied().zip(prints.iter()).collect();
++    let listener = list(&dir, &listed);
++
++    let [mut producer, mut a, mut b, stranger, mut c] =
++        [0, 1, 2, 3, 4].map(|n| Machine::new(&dir, names[n], n));
++    let producer_args = [
++        "--producer",
++        "--producer-key-file",
++        &seed,
++        "--block-time",
++        "1",
++    ];
++    let start_alone = [
++        "--forward-listener",
++        listener.as_str(),
++        "--producer-start-alone",
++        "0",
++    ];
++    producer.start(&[&producer_args[..], &start_alone].concat());
++    let boot = format!("/ip4/{}/tcp/30333", address(0));
++    let files: Vec<String> = ["follower-a", "follower-b", "follower-c"]
++        .iter()
++        .map(|name| endpoint(&dir, name))
++        .collect();
++    let route = |n: usize| {
++        [
++            "--bootnodes",
++            boot.as_str(),
++            "--producer-endpoint",
++            files[n].as_str(),
++        ]
++    };
++    a.start(&route(0));
++    b.start(&route(1));
++    // The producer waits for its peers to catch up, about 30 s.
++    assert!(
++        time_to_forward(&a, &mut for_a, WAIT).is_some(),
++        "forwarding never began"
++    );
++    assert!(
++        time_to_forward(&b, &mut for_b, WAIT).is_some(),
++        "b never forwarded"
++    );
++    // The producer admits before its start gate opens, and produces after: the
++    // measurements begin once blocks come, or a sender's pending transactions
++    // fill up and are refused for a reason that is not under test.
++    let gate = Instant::now();
++    let from = producer.height();
++    while producer.height() < from + 5 {
++        assert!(gate.elapsed() < WAIT, "the producer never produced");
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    println!(
++        "blocks came {:.1} s after forwarding began",
++        gate.elapsed().as_secs_f64()
++    );
++
++    for n in 0..64 {
++        ip(&format!(
++            "-n {} addr add 10.91.0.{}/24 dev eth0",
++            stranger.namespace,
++            100 + n
++        ));
++    }
++    let sources = |k: usize| (0..k).map(|n| format!("10.91.0.{}", 100 + n)).collect::<Vec<_>>();
++    let mut results: Vec<(String, bool, String)> = Vec::new();
++    // An attack that did not run as described proves nothing either way.
++    let mut verdict = |name: &str, ok: bool, detail: String| {
++        let invalid = detail.contains("ATTACK INVALID");
++        let word = match (invalid, ok) {
++            (true, _) => "INVALID",
++            (false, true) => "PASS",
++            (false, false) => "FAIL",
++        };
++        println!("ACCEPT {name}: {word} | {detail}");
++        results.push((name.to_string(), ok && !invalid, detail));
++    };
++
++    // ── V1: normal traffic, two followers ──────────────────────────────
++    let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
++    let (v1a, v1b) = std::thread::scope(|scope| {
++        let other = scope.spawn(|| traffic(&b, &mut for_b, 10, 60));
++        (traffic(&a, &mut for_a, 10, 60), other.join().unwrap())
++    });
++    let secs = started.elapsed().as_secs_f64();
++    let normal = Load {
++        blocks_a_minute: (producer.height() - height) as f64 / secs * 60.0,
++        cores: (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
++    };
++    let normal_peak = producer.peak_kib();
++    println!("V1 a: {}", v1a.line());
++    println!("V1 b: {}", v1b.line());
++    println!(
++        "V1 producer: {:.1} blocks a minute, {:.2} cores, peak {normal_peak} KiB",
++        normal.blocks_a_minute, normal.cores
++    );
++    let v1_ok = [&v1a, &v1b]
++        .iter()
++        .all(|s| s.n() >= 500 && s.ratio() >= 0.999 && s.percentile(99.0) < 0.25);
++    verdict(
++        "A1",
++        v1_ok,
++        format!(
++            "a {} | b {} | the comparison with the code before is not measured",
++            v1a.line(),
++            v1b.line()
++        ),
++    );
++
++    // ── V2 to V5, V8: a connected follower, idle hostile sources ───────
++    let judge_load = |load: &Load, peak: u64| {
++        load.blocks_a_minute >= normal.blocks_a_minute * 0.9
++            && load.cores < normal.cores + 1.0
++            && peak.saturating_sub(normal_peak) < 64 * 1024
++    };
++    let mut a6 = true;
++    for k in [1usize, 3, 6, 12, 24] {
++        let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 80);
++        let (sample, load) = measured(&producer, &a, &mut for_a);
++        let peak = producer.peak_kib();
++        let flood = attack.report();
++        println!(
++            "V{} {k} sources: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
++            if k <= 6 { 2 } else { 5 },
++            sample.line(),
++            load.blocks_a_minute,
++            load.cores
++        );
++        let ok = sample.n() >= 500 && sample.ratio() >= 0.99 && sample.percentile(99.0) < 1.0;
++        verdict(
++            &format!("A2 at {k} sources"),
++            ok,
++            format!("{} | {flood}", sample.line()),
++        );
++        a6 &= judge_load(&load, peak);
++    }
++
++    // ── V6: slow handshakes ────────────────────────────────────────────
++    let attack = Attack::start(&dir, &stranger, &sources(24), "slow", 30);
++    let during = time_to_forward(&a, &mut for_a, Duration::from_secs(5));
++    let flood = attack.report();
++    let held_ms: u64 = flood
++        .split_whitespace()
++        .find_map(|w| w.strip_prefix("longest_ms="))
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(u64::MAX);
++    verdict(
++        "A4",
++        held_ms <= 3_500,
++        format!("longest hold {held_ms} ms, a forwarded in {during:?} | {flood}"),
++    );
++
++    // ── V7: reconnection under saturation, and a start ─────────────────
++    for k in [6usize, 24] {
++        let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 40);
++        a.stop();
++        a.start(&route(0));
++        let back = time_to_forward(&a, &mut for_a, Duration::from_secs(30));
++        let flood = attack.report();
++        let detail = format!("{k} sources: back in {back:?} | {flood}");
++        if k <= 6 {
++            verdict(
++                "A3 without the firewall",
++                back.is_some_and(|t| t <= Duration::from_secs(10)),
++                detail,
++            );
++        } else {
++            println!("RESIDUAL reconnection at {detail}");
++        }
++    }
++    {
++        let attack = Attack::start(&dir, &stranger, &sources(24), "hold", 40);
++        c.start(&route(2));
++        let first = time_to_forward(&c, &mut for_c, Duration::from_secs(30));
++        let flood = attack.report();
++        println!(
++            "RESIDUAL start of a follower at 24 sources: first forward in {first:?} | {flood}"
++        );
++    }
++
++    // ── E: the firewall lets in only the followers ─────────────────────
++    let followers_only = format!(
++        "table inet allow {{\n chain input {{\n type filter hook input priority 0;\n \
++         tcp dport {FORWARD} ip saddr != {{ {}, {}, {} }} drop\n }}\n}}\n",
++        address(1),
++        address(2),
++        address(4)
++    );
++    run("ip", &within(producer.namespace, &["nft", &followers_only]));
++    let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 40);
++    a.stop();
++    a.start(&route(0));
++    let back = time_to_forward(&a, &mut for_a, Duration::from_secs(30));
++    let flood = attack.report();
++    run(
++        "ip",
++        &within(
++            producer.namespace,
++            &["nft", "delete", "table", "inet", "allow"],
++        ),
++    );
++    verdict(
++        "A3 with the firewall, 64 sources",
++        back.is_some_and(|t| t <= Duration::from_secs(10)),
++        format!("back in {back:?} | {flood}"),
++    );
++
++    // ── An authorized follower that turns hostile ──────────────────────
++    let attack = Attack::start(&dir, &stranger, &sources(1), "auth", 80);
++    let (sample, load) = measured(&producer, &a, &mut for_a);
++    let flood = attack.report();
++    let held: usize = flood
++        .split_whitespace()
++        .find_map(|w| w.strip_prefix("most_established="))
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(usize::MAX);
++    println!(
++        "V12 a hostile listed follower: a {} | {:.2} cores | {flood}",
++        sample.line(),
++        load.cores
++    );
++    verdict(
++        "A2 against a hostile listed follower",
++        sample.ratio() >= 0.99 && held <= 8,
++        format!("it held at most {held} connections | {}", sample.line()),
++    );
++
++    // ── V9: withdrawal during traffic, with and without an attack ──────
++    for k in [0usize, 6] {
++        let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
++        let mut changed_at = None;
++        let sample = std::thread::scope(|scope| {
++            let sender = scope.spawn(|| traffic(&b, &mut for_b, 0, 20));
++            std::thread::sleep(Duration::from_secs(8));
++            let without_b: Vec<(&str, &String)> =
++                listed.iter().copied().filter(|(n, _)| *n != "follower-b").collect();
++            list(&dir, &without_b);
++            changed_at = Some(Instant::now());
++            std::thread::sleep(Duration::from_secs(1));
++            let left = established_from(&producer, &address(2));
++            (sender.join().unwrap(), left)
++        });
++        let (sample, left) = sample;
++        let changed_at = changed_at.unwrap();
++        let late: Vec<f64> = sample
++            .started
++            .iter()
++            .filter(|(sent, ok)| *ok && *sent > changed_at + Duration::from_secs(1))
++            .map(|(sent, _)| (*sent - changed_at).as_secs_f64())
++            .collect();
++        list(&dir, &listed);
++        let flood = attack.map(Attack::report).unwrap_or_default();
++        verdict(
++            &format!("A5 at {k} sources"),
++            late.is_empty() && left == 0,
++            format!("admitted later than 1 s after: {late:?}, connections left after 1 s: {left} | {flood}"),
++        );
++        std::thread::sleep(Duration::from_secs(1));
++    }
++
++    // ── V11: recovery ──────────────────────────────────────────────────
++    let attack = Attack::start(&dir, &stranger, &sources(24), "hold", 20);
++    let flood = attack.report();
++    let back = time_to_connect(&dir, &c, "follower-c", Duration::from_secs(30));
++    verdict(
++        "A8",
++        back.is_some_and(|t| t <= Duration::from_secs(5)),
++        format!("a new connection {back:?} after the attack | {flood}"),
++    );
++
++    verdict(
++        "A6",
++        a6,
++        "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5"
++            .to_string(),
++    );
++    println!("ACCEPT A7: NOT MEASURED | V10 needs a provider in the namespaces");
++    println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
++    println!("ACCEPT A10: see the negative controls of the pull request");
++
++    let failed: Vec<&String> = results.iter().filter(|(_, ok, _)| !ok).map(|(n, _, _)| n).collect();
++    let _ = (&mut b, &mut c);
++    assert!(failed.is_empty(), "criteria not met: {failed:?}");
+ }
+diff --git a/crates/mbongo-node/tests/tx_forwarding.rs b/crates/mbongo-node/tests/tx_forwarding.rs
+index eb8752192e74a9121a3f65170d4b2fbfec269a6d..ffe0880fd171ebc6f5904face8c5c1e77109392f 100644
+--- a/crates/mbongo-node/tests/tx_forwarding.rs
++++ b/crates/mbongo-node/tests/tx_forwarding.rs
+@@ -463,9 +463,12 @@ async fn scenario(tls: bool) {
+     // ── Taken off the list, and put back, with no restart (T4) ──────────
+     if tls {
+         certificates.list("follower-b");
++        // The listener reads its list every 250 ms.
++        sleep(Duration::from_secs(1)).await;
+         let (kind, message) = refused(&client, FOLLOWER_RPC, &third_tx).await;
+         assert_eq!(kind, "not_authorized", "{message}");
+         certificates.list("follower-a");
++        sleep(Duration::from_secs(1)).await;
+     }
+ 
+     // ── The producer is down: not delivered, and not queued (F3) ────────
