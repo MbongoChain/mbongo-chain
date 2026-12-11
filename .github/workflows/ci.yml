@@ -284,7 +284,7 @@ jobs:
   forward-isolated:
     name: Mbongo Forwarding, isolated networks (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
 
     steps:
       - name: Checkout repository
@@ -311,6 +311,16 @@ jobs:
         run: |
           sudo -E env "PATH=$PATH" cargo test -p mbongo-node --test forward_netns --locked -- \
             --ignored --exact isolated_networks --nocapture
+
+      # The SEC-01 acceptance criteria, measured as the design fixed them: a
+      # release build, 60 s windows. It fails if a criterion is not met.
+      - name: Build for the acceptance measurements
+        run: cargo test -p mbongo-node --test forward_netns --locked --release --no-run
+
+      - name: SEC-01 acceptance
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p mbongo-node --test forward_netns --locked --release -- \
+            --ignored --exact sec01_acceptance --nocapture
 
   # The provider service must keep working on Windows. No isolation is claimed
   # there: `required` refuses to start, and a test proves it.
