@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **PROPOSED. Nothing is implemented.** It needs the maintainer's decision |
+| **Status** | **SUPERSEDED** on 2026-12-11 by `docs/architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`, after research on how other systems do it. Kept as it was |
 | **Answers** | SEC-01 of the review of PR #309 |
 | **Changes** | How the listener shares its limits. Not their totals, not TLS, not authorization, no file format |
 
