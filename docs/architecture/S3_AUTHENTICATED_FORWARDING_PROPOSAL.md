@@ -282,22 +282,95 @@ one machine".
 receipts, the producer's admission and its order, the one-hop rule, and the rule that a follower
 holds nothing. No cryptographic primitive is written here.
 
-**Post-quantum.** This choice settles nothing about the chain's future cryptography (#248).
-
-- The transport keys are separate from every chain key, so either can change without the other.
-- TLS negotiates its algorithms. `rustls` 0.23.46 already has a hybrid key agreement,
-  `X25519MLKEM768`, in its `aws-lc-rs` provider **[code]**, and not in the `ring` provider used here.
-  Switching would add a dependency built from C, which is a later decision.
-- What it would protect is confidentiality, which matters little for public transactions. Certificates
-  would still be signed with classical algorithms. **So B gives no post-quantum protection, and only
-  keeps the path open.**
-- Option C would tie the route to libp2p's identity and its X25519 handshake.
+**Post-quantum.** Nothing here is quantum-resistant, and nothing here settles the chain's future
+cryptography. Section 10.1 states what this design uses and how each part could be replaced.
 
 **Migration.** Nothing to migrate: new flags, no stored data. A node started without them behaves as
 it does after #307.
 
 **Rollback.** Remove the flags, and the route is loopback or none. Reverting the pull request
 restores #307.
+
+### 10.1 Cryptographic agility
+
+Required by the maintainer's direction of 2026-12-11 for every remaining MVP architecture proposal.
+It authorizes no post-quantum implementation.
+
+**Two different things are protected.** Confusing them is the main risk.
+
+| | Transport (this proposal) | Transactions, blocks, receipts (unchanged) |
+|---|---|---|
+| Protects | Which node may forward, and that the producer is the real one | Who authorized a transfer, a block or a receipt |
+| For how long | One connection | As long as the chain is kept |
+| If its algorithm breaks | An attacker could pose as a node until certificates are replaced. **It still cannot forge a transaction** | Transactions and history can be forged |
+| Who can change it | The operators of both nodes | An accepted RFC, and every node |
+| Where it is tracked | Here | #248 |
+
+**What the design uses.** With the `ring` provider of `rustls` 0.23.46, as locked **[code]**:
+
+| Use | Algorithms | New or reused | Broken by a large quantum computer? |
+|---|---|---|---|
+| Key agreement | X25519, P-256, P-384 | Reused, as in P3-C | Yes. Recorded traffic could be read later. It holds public transactions |
+| Certificates and handshake signatures | ECDSA P-256 or P-384, Ed25519, RSA | **New use:** client certificates | Yes, but only by an attack made at that time |
+| Record protection | AES-GCM or ChaCha20-Poly1305 | Reused | No known practical break |
+| Certificate list | SHA-256 | New | No known practical break |
+| Transaction and receipt checks on the follower | Ed25519, BLAKE3 | Reused from the chain, unchanged | Ed25519 yes: a chain matter |
+
+No primitive is written here, and none is chosen that the chain would then depend on.
+
+**Independence.** The TLS keys are files of their own. No account, authority, receipt or node key is
+accepted in their place, and no chain record names them. This differs on purpose from the provider
+interface, whose requests are signed with the client's chain key (`provider/auth.rs`) **[code]**: that
+coupling exists today, is not changed here, and belongs in the inventory of the future workstream.
+
+**Replacing an algorithm.**
+
+| To replace | What it takes | What stays |
+|---|---|---|
+| A certificate's algorithm | New certificates on both nodes, in an overlap: add, switch, remove. No protocol change | Files, list, listener, code |
+| Key agreement, to a hybrid one | The `aws-lc-rs` provider of the same `rustls`, which lists `X25519MLKEM768` **[code]** | The same |
+| Certificates, to ML-DSA | The same provider lists ML-DSA-44, -65 and -87, with the code points of an **IETF draft** **[code]**. Tools that make such certificates, on both sides | The same |
+| TLS itself | A new transport in the forwarder | Checks, classes, limits, admission |
+
+So a move would change a library setting, a dependency and the operators' certificates. It would not
+change a format of this project. **None of it has been tried.**
+
+**What could get in the way.**
+
+1. **A new dependency.** `aws-lc-rs` is not in `Cargo.lock`, and it builds C and assembly. Rust 1.85,
+   Windows and the advisory check would each need evidence.
+2. **An unfinished standard.** ML-DSA in TLS follows a draft, so its code points can change.
+3. **Handshake size.** With ML-DSA-65 on both sides and the hybrid key agreement, about 19 KB for each
+   connection, from the published sizes. The design opens one connection per transaction. Fine for a
+   test network, and to be measured before anything larger.
+4. **The 64 KiB request limit.** A transaction signed with the largest SLH-DSA parameter set carries
+   49,856 bytes of signature, about 100 KB as hexadecimal. The limit must stay a named constant with
+   a test, and not become part of a format.
+5. **The digest is named in the file** (`certificate_sha256`). Another digest is a new field and a new
+   schema version.
+
+**Compared with the other options.** A and D use the same TLS, so they share this path. C would tie
+the route to libp2p's identity keys and to an X25519-only handshake, both changeable only with libp2p
+and an RFC. This supports B, and did not decide it.
+
+**The chain's own blockers** are outside this proposal, and are listed so that nobody assumes B
+addresses them: an address is the raw 32-byte public key, a signature is a fixed 64-byte field,
+the transaction hash covers the signature, the genesis names its authority by its Ed25519 key, and
+the protocol has no activation height. See #248.
+
+**References,** read on 2026-12-11:
+
+- NIST: ML-KEM (FIPS 203), ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) are final since August 2024.
+  Falcon and HQC are still being standardized. NIST intends to remove quantum-vulnerable algorithms
+  from its standards by 2035, and earlier for high-risk systems
+  ([project page](https://csrc.nist.gov/projects/post-quantum-cryptography), updated 2026-12-10;
+  [IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), final since October 2026).
+- Industry: a letter of 2026-12-09 announced with 83 organizations
+  ([Blockchain Association](https://theblockchainassociation.org/posts/digital-asset-organizations-commit-to-post-quantum-security-in-joint-industry-letter)),
+  and a statement of 2026-12-11 listing 21
+  ([Trust Wallet](https://trustwallet.com/blog/company/joint-post-quantum-readiness-statement)). Both
+  express intent. **Neither page names an algorithm or a date,** so they are context here, and not a
+  requirement. They create no commitment for MbongoChain. The letter's full list was not read.
 
 ## 11. Decisions for the maintainer
 
