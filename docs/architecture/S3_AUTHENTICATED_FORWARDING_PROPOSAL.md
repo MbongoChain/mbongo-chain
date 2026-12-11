@@ -2,13 +2,13 @@
 
 | | |
 |---|---|
-| **Status** | **PROPOSED, NON-NORMATIVE.** An architecture for the maintainer to accept, change or refuse. It authorizes no implementation |
+| **Status** | **ACCEPTED for the private MVP network** by the maintainer on 2026-12-11: decisions 1 to 6 of section 11, with the conditions there. Decision 7 is open. It is node architecture, and changes no protocol document |
 | **Date** | 2026-12-11, against `dev` `a20193f1` |
 | **Tracked in** | #207, under #209 |
-| **Decides** | Nothing. Decision D-2 of [`S1_IMPLEMENTATION_PLAN.md`](S1_IMPLEMENTATION_PLAN.md) §3a stays binding as written |
+| **Decides** | How a follower reaches a producer on another host, and the revision of decision D-2 of [`S1_IMPLEMENTATION_PLAN.md`](S1_IMPLEMENTATION_PLAN.md) §3a (section 8). Sections 1 to 7 are kept as they were proposed |
 | **Evidence labels** | **[code]** read in this repository, **[ext]** read in another project's source or specification at the version named, **[probe]** measured in section 6, **[judgement]** an opinion |
 
-**Recommendation:** Option B, mutual TLS 1.3 on a separate listener of the producer, which serves
+**Recommendation, accepted:** Option B, mutual TLS 1.3 on a separate listener of the producer, which serves
 two methods to an explicit list of nodes. It meets D-2 rather than replacing it, needs no RFC, and
 adds no crate version to `Cargo.lock`.
 
@@ -236,9 +236,10 @@ What remains: a certificate that **expires** between the check and a later trans
 | Downgrade by configuration | Exclusive flags, TLS 1.3 only, loopback only for plain HTTP, no fallback | An operator can still choose the loopback route, with a tunnel, deliberately | T14 |
 | Ordinary RPC exposed by accident | Loopback by default. The proposal of section 5 | Open until it is decided | T14 |
 
-## 8. Proposed revision of D-2
+## 8. Revision of D-2
 
-**Not in force.** D-2 stays as it is until the maintainer accepts this, and its history is kept.
+**Accepted by the maintainer on 2026-12-11,** on the condition that unauthenticated remote forwarding
+stays prohibited. The former text is kept in the S1 plan.
 
 > **D-2, revised.** Transaction relay crosses machines only through the producer's forward
 > listener: TLS 1.3 with a certificate on each side, an explicit list of authorized nodes held by
@@ -374,17 +375,26 @@ the protocol has no activation height. See #248.
 
 ## 11. Decisions for the maintainer
 
-| # | Decision | Recommended |
-|---|---|---|
-| 1 | The option | **B** |
-| 2 | Accept the revised D-2 of section 8 | Yes, with 1 |
-| 3 | Trust model for the MVP | Pinned certificates, with a private authority possible |
-| 4 | Add the failure class `not_authorized` | Yes |
-| 5 | Outside `--dev`, a producer refuses a non-loopback `--rpc-host` | Yes, in the same pull request |
-| 6 | New direct dependencies of `mbongo-node`: `rustls`, `tokio-rustls`, `hyper`, `hyper-util`, at the locked versions | Yes |
-| 7 | Evidence for several hosts: approve two machines, or release with the limit stated | Decide before S4. It does not block the implementation |
+Decided by the maintainer on 2026-12-11.
 
-## 12. Implementation, if approved
+| # | Decision | Recommended | Outcome |
+|---|---|---|---|
+| 1 | The option | **B** | **Approved** |
+| 2 | Accept the revised D-2 of section 8 | Yes, with 1 | **Approved,** provided unauthenticated remote forwarding stays prohibited |
+| 3 | Trust model for the MVP | Pinned certificates, with a private authority possible | **Approved for the private MVP network.** Exchanging certificates directly is an operational mechanism of the MVP, and not the trust architecture of a future public network |
+| 4 | Add the failure class `not_authorized` | Yes | **Approved** |
+| 5 | Outside `--dev`, a producer refuses a non-loopback `--rpc-host` | Yes, in the same pull request | **Approved** |
+| 6 | New direct dependencies of `mbongo-node`: `rustls`, `tokio-rustls`, `hyper`, `hyper-util`, at the locked versions | Yes | **Approved** |
+| 7 | Evidence for several hosts: approve two machines, or release with the limit stated | Decide before S4. It does not block the implementation | **Open.** Physical multi-host validation stays a requirement of S4 |
+
+**Conditions on the implementation:**
+
+- Its own pull request. Approval to implement is not approval to merge.
+- **An independent, security-focused review before it merges.** Self-review and CI do not count as one.
+- No post-quantum implementation, and no claim of quantum resistance from library support alone.
+- If a step of revocation needs a restart, the guide says so.
+
+## 12. Implementation
 
 | File | Change |
 |---|---|
