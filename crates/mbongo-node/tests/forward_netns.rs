@@ -924,6 +924,11 @@ async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
     );
+    let (errors, shaken, most_shaken) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let connector = (mode == "auth").then(|| {
         let pem = |name: &str| CertificateDer::from_pem_file(files.join(name)).unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -949,10 +954,22 @@ async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
             let (mode, connector, host) = (mode.clone(), connector.clone(), host.clone());
             let (opened, longest) = (Arc::clone(&opened), Arc::clone(&longest));
             let (open, most) = (Arc::clone(&open), Arc::clone(&most));
+            let (errors, shaken, most_shaken) = (
+                Arc::clone(&errors),
+                Arc::clone(&shaken),
+                Arc::clone(&most_shaken),
+            );
             tasks.push(tokio::spawn(async move {
                 while tokio::time::Instant::now() < end {
-                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                    let Ok(()) = socket.bind(source) else { break };
+                    let Ok(socket) = tokio::net::TcpSocket::new_v4() else {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let Ok(()) = socket.bind(source) else {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    };
                     let Ok(mut stream) = socket.connect(target).await else {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         continue;
@@ -980,11 +997,25 @@ async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
                         }
                         ("auth", Some(connector)) => {
                             let name = ServerName::try_from(host.clone()).unwrap();
+                            // In TLS 1.3 the client's handshake ends before the
+                            // producer has checked the certificate or its
+                            // places: a connection refused for want of one waits
+                            // on a pending place, at most 3 s. Only one still
+                            // open after that holds an established place.
                             if let Ok(mut tls) = connector.connect(name, stream).await {
-                                let now = open.fetch_add(1, Ordering::Relaxed) + 1;
-                                most.fetch_max(now, Ordering::Relaxed);
-                                let _ = tokio::time::timeout_at(end, tls.read_u8()).await;
-                                open.fetch_sub(1, Ordering::Relaxed);
+                                let now = shaken.fetch_add(1, Ordering::Relaxed) + 1;
+                                most_shaken.fetch_max(now, Ordering::Relaxed);
+                                let deadline =
+                                    tokio::time::Instant::now() + Duration::from_millis(3_500);
+                                let early =
+                                    tokio::time::timeout_at(deadline.min(end), tls.read_u8()).await;
+                                if early.is_err() && tokio::time::Instant::now() < end {
+                                    let now = open.fetch_add(1, Ordering::Relaxed) + 1;
+                                    most.fetch_max(now, Ordering::Relaxed);
+                                    let _ = tokio::time::timeout_at(end, tls.read_u8()).await;
+                                    open.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                shaken.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
                         _ => {
@@ -1004,11 +1035,13 @@ async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
         task.await.unwrap();
     }
     println!(
-        "FLOOD mode={mode} sources={} connections={} longest_ms={} most_established={}",
+        "FLOOD mode={mode} sources={} connections={} longest_ms={} most_established={} most_tls_done={} errors={}",
         from.split(',').count(),
         opened.load(Ordering::Relaxed),
         longest.load(Ordering::Relaxed),
-        most.load(Ordering::Relaxed)
+        most.load(Ordering::Relaxed),
+        most_shaken.load(Ordering::Relaxed),
+        errors.load(Ordering::Relaxed)
     );
 }
 
@@ -1024,6 +1057,8 @@ async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
 struct Sample {
     latencies: Vec<f64>,
     failures: std::collections::BTreeMap<String, usize>,
+    /// The first message of each kind of failure.
+    examples: std::collections::BTreeMap<String, String>,
     started: Vec<(Instant, bool)>,
 }
 
@@ -1049,21 +1084,22 @@ impl Sample {
     }
     fn line(&self) -> String {
         format!(
-            "n={} admitted={} ({:.2} %) p50={:.3}s p95={:.3}s p99={:.3}s failures={:?}",
+            "n={} admitted={} ({:.2} %) p50={:.3}s p95={:.3}s p99={:.3}s failures={:?} first={:?}",
             self.n(),
             self.admitted(),
             self.ratio() * 100.0,
             self.percentile(50.0),
             self.percentile(95.0),
             self.percentile(99.0),
-            self.failures
+            self.failures,
+            self.examples
         )
     }
 }
 
 impl Machine {
     /// Submits through this node's RPC: the answer, and the time it took.
-    fn timed_submit(&self, tx: &Transaction) -> (Result<(), String>, f64) {
+    fn timed_submit(&self, tx: &Transaction) -> (Result<(), (String, String)>, f64) {
         let body = json!({"jsonrpc": "2.0", "method": "submit_transaction", "params": tx, "id": 1});
         let args = [
             "curl",
@@ -1098,7 +1134,8 @@ impl Machine {
             return (Ok(()), time);
         }
         let kind = answer["error"]["data"]["kind"].as_str().unwrap_or("no answer");
-        (Err(kind.to_string()), time)
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        (Err((kind.to_string(), message.to_string())), time)
     }
 
     /// Peak resident memory of the node, in KiB.
@@ -1133,7 +1170,10 @@ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sampl
             sample.started.push((sent, answer.is_ok()));
             match answer {
                 Ok(()) => sample.latencies.push(time),
-                Err(kind) => *sample.failures.entry(kind).or_default() += 1,
+                Err((kind, message)) => {
+                    sample.examples.entry(kind.clone()).or_insert(message);
+                    *sample.failures.entry(kind).or_default() += 1;
+                }
             }
         }
     }
@@ -1191,7 +1231,17 @@ impl Attack {
         let out = self.0.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("FLOOD")).collect();
-        lines.join(" ")
+        let errors: u64 = lines
+            .iter()
+            .flat_map(|l| l.split_whitespace())
+            .filter_map(|w| w.strip_prefix("errors="))
+            .filter_map(|v| v.parse::<u64>().ok())
+            .sum();
+        match (lines.is_empty(), errors) {
+            (true, _) => "ATTACK INVALID: the attack tool reported nothing".to_string(),
+            (false, 0) => lines.join(" "),
+            (false, n) => format!("ATTACK INVALID: {n} sockets failed | {}", lines.join(" ")),
+        }
     }
 }
 
@@ -1363,6 +1413,19 @@ fn sec01_acceptance() {
         time_to_forward(&b, &mut for_b, WAIT).is_some(),
         "b never forwarded"
     );
+    // The producer admits before its start gate opens, and produces after: the
+    // measurements begin once blocks come, or a sender's pending transactions
+    // fill up and are refused for a reason that is not under test.
+    let gate = Instant::now();
+    let from = producer.height();
+    while producer.height() < from + 5 {
+        assert!(gate.elapsed() < WAIT, "the producer never produced");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!(
+        "blocks came {:.1} s after forwarding began",
+        gate.elapsed().as_secs_f64()
+    );
 
     for n in 0..64 {
         ip(&format!(
@@ -1373,12 +1436,16 @@ fn sec01_acceptance() {
     }
     let sources = |k: usize| (0..k).map(|n| format!("10.91.0.{}", 100 + n)).collect::<Vec<_>>();
     let mut results: Vec<(String, bool, String)> = Vec::new();
+    // An attack that did not run as described proves nothing either way.
     let mut verdict = |name: &str, ok: bool, detail: String| {
-        println!(
-            "ACCEPT {name}: {} | {detail}",
-            if ok { "PASS" } else { "FAIL" }
-        );
-        results.push((name.to_string(), ok, detail));
+        let invalid = detail.contains("ATTACK INVALID");
+        let word = match (invalid, ok) {
+            (true, _) => "INVALID",
+            (false, true) => "PASS",
+            (false, false) => "FAIL",
+        };
+        println!("ACCEPT {name}: {word} | {detail}");
+        results.push((name.to_string(), ok && !invalid, detail));
     };
 
     // ── V1: normal traffic, two followers ──────────────────────────────
@@ -1432,7 +1499,11 @@ fn sec01_acceptance() {
             load.cores
         );
         let ok = sample.n() >= 500 && sample.ratio() >= 0.99 && sample.percentile(99.0) < 1.0;
-        verdict(&format!("A2 at {k} sources"), ok, sample.line());
+        verdict(
+            &format!("A2 at {k} sources"),
+            ok,
+            format!("{} | {flood}", sample.line()),
+        );
         a6 &= judge_load(&load, peak);
     }
 
