@@ -98,8 +98,9 @@ assumed. **[judgement]**
 - Every request is checked against the list, which one task reads every 250 ms (section 5.1). A request from a
   node no longer listed is refused, and its connection is closed.
 - **When the list file changes, every connection whose certificate is no longer on it is closed** within 1 s.
-- A connection lives **at most 10 minutes,** and is idle **at most 60 s.** A new connection verifies the certificate
-  again, so expiry and anchor changes take effect within 10 minutes without a restart for open connections.
+- A connection is idle **at most 60 s,** and is told to end at **10 minutes,** in its next answer; an idle one then ends
+  at the idle limit. A new connection verifies the certificate again, so an expiry takes effect within 10 minutes
+  and the idle limit. A changed anchor needs a restart.
 - Classification as in section 4, proved again.
 
 **D. A pending budget of its own.**
