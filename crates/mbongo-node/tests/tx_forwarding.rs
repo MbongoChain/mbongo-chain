@@ -17,7 +17,7 @@
 //!   works again with no other action.
 //! - Over TLS, a node taken off the producer's list is refused at once, and
 //!   accepted again when it is put back, with no restart. No log of any node
-//!   holds a private key or a transaction's signature.
+//!   holds a private key, and forwarding writes no transaction to one.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -485,8 +485,15 @@ async fn scenario(tls: bool) {
     for n in all {
         let log = std::fs::read_to_string(n.log_path()).unwrap();
         assert!(log.contains("DEBUG"), "the log was not written");
-        for secret in keys.iter().chain(signatures.iter().flatten()) {
-            assert!(!log.contains(secret.as_str()), "{} shows {secret}", n.rpc);
+        for key in &keys {
+            assert!(!log.contains(key.as_str()), "{} shows a key", n.rpc);
+        }
+        // At the debug level, the P2P layer writes the blocks that a peer
+        // serves, which are public. Forwarding writes no transaction.
+        for line in log.lines().filter(|l| !l.contains("Sync response from ")) {
+            for signature in signatures.iter().flatten() {
+                assert!(!line.contains(signature.as_str()), "{}: {line}", n.rpc);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
