@@ -463,9 +463,12 @@ async fn scenario(tls: bool) {
     // ── Taken off the list, and put back, with no restart (T4) ──────────
     if tls {
         certificates.list("follower-b");
+        // The listener reads its list every 250 ms.
+        sleep(Duration::from_secs(1)).await;
         let (kind, message) = refused(&client, FOLLOWER_RPC, &third_tx).await;
         assert_eq!(kind, "not_authorized", "{message}");
         certificates.list("follower-a");
+        sleep(Duration::from_secs(1)).await;
     }
 
     // ── The producer is down: not delivered, and not queued (F3) ────────

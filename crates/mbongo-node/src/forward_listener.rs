@@ -6,11 +6,35 @@
 //!
 //! 1. limits, by source address, before any cryptography;
 //! 2. TLS 1.3, where the client proves a certificate this producer trusts;
-//! 3. the list: that certificate's SHA-256 has to be on it. The list is read
-//!    again for each connection, and one that cannot be read accepts no one;
+//! 3. the list: that certificate's SHA-256 has to be on it. The list file is
+//!    read every [`Limits::list_poll`], and one that cannot be read accepts no
+//!    one;
 //! 4. [`forward_router`]: two methods, with the producer's ordinary admission.
-//!    The list is read once more when the request is complete, so a node that
-//!    was withdrawn while its connection was open is refused.
+//!    The list is checked once more when each request is complete, so a node
+//!    that was withdrawn while its connection was open is refused.
+//!
+//! **Two budgets, never shared** (SEC-01,
+//! `docs/architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`). A connection
+//! is *pending* from its acceptance until its certificate is on the list, and
+//! *established* after that. Pending connections have [`Limits::pending`]
+//! places, [`Limits::pending_per_source`] for one source address. Established
+//! ones have [`Limits::established`], [`Limits::per_follower`] for one
+//! certificate. A connection that moves takes its established place first, and
+//! only then gives its pending one back, so the connections open are never more
+//! than the two budgets together. One that is refused keeps its pending place
+//! until it ends.
+//!
+//! An established connection carries one request after another, so a follower
+//! that is connected does not need a handshake to forward. It ends:
+//!
+//! - when it has been idle for [`Limits::idle`];
+//! - at [`Limits::max_age`]: the next answer says `Connection: close`, so the
+//!   follower never sends on a connection that is closing. An idle one is left
+//!   to the follower's own idle limit, which is shorter;
+//! - when its certificate leaves the list, within [`Limits::list_poll`]: at
+//!   once, finishing a request in progress within [`Limits::request`]. A
+//!   request that crosses that closing is reported as of unknown outcome, never
+//!   as refused.
 //!
 //! It opens no other way in. The ordinary RPC keeps its own address.
 
@@ -26,40 +50,55 @@ use hyper_util::service::TowerToHyperService;
 use mbongo_network::rate_limit::{source_key, InboundRateConfig, RateLimiter, SourceKey};
 use mbongo_network::{forward_router, ForwardAccess, RpcBackend};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 use crate::backend::forwarder::Notes;
 use crate::forward_config::{Fingerprint, Followers, ListenerConfig};
 
-/// What the listener allows at once.
+/// What the listener allows, and for how long.
 ///
-/// A follower sends at most 32 transactions at once
-/// (`forwarder::MAX_IN_FLIGHT`), each on its own connection. The limits leave
-/// it some room for connections that are closing. There is no limit on
-/// handshakes as such: a few idle sources could hold it against every follower.
+/// A follower sends at most [`crate::backend::forwarder::MAX_SECURE_CONNECTIONS`]
+/// requests at once, over as many reused connections. Its own budget leaves
+/// room for connections that are closing.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// Connections in all.
-    pub connections: usize,
-    /// Connections from one source address, authenticated or not.
-    pub per_source: usize,
-    /// Connections of one authorized follower.
+    /// Connections that have not yet shown a listed certificate, in all.
+    pub pending: usize,
+    /// Of those, from one source address.
+    pub pending_per_source: usize,
+    /// Connections of listed followers, in all.
+    pub established: usize,
+    /// Of those, with one certificate.
     pub per_follower: usize,
     /// New connections, before any cryptography.
     pub rate: InboundRateConfig,
-    /// Longest handshake, and longest wait for the request's headers.
+    /// Longest wait for the first byte of the handshake.
+    pub hello: Duration,
+    /// Longest time from acceptance to the end of the handshake, and to read
+    /// the list.
     pub handshake: Duration,
-    /// Longest time for the request and its answer.
-    pub exchange: Duration,
+    /// Longest time for one request's body and its answer.
+    pub request: Duration,
+    /// Longest wait for the next request on an established connection.
+    pub idle: Duration,
+    /// Age at which an established connection is told to end, at its next
+    /// answer. A new one shows its certificate again, so an expiry takes effect
+    /// within this time, and the idle limit after it.
+    pub max_age: Duration,
+    /// How often the list file is read. A withdrawal takes effect within this
+    /// time.
+    pub list_poll: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            connections: 128,
-            per_source: 48,
-            per_follower: 40,
+            pending: 48,
+            pending_per_source: 4,
+            established: 80,
+            per_follower: 8,
             rate: InboundRateConfig {
                 global_per_second: 256,
                 global_burst: 512,
@@ -67,9 +106,20 @@ impl Default for Limits {
                 source_burst: 128,
                 ..InboundRateConfig::default()
             },
-            handshake: Duration::from_secs(5),
-            exchange: Duration::from_secs(15),
+            hello: Duration::from_secs(1),
+            handshake: Duration::from_secs(3),
+            request: Duration::from_secs(15),
+            idle: Duration::from_secs(60),
+            max_age: Duration::from_secs(600),
+            list_poll: Duration::from_millis(250),
         }
+    }
+}
+
+impl Limits {
+    /// The most connections open at once.
+    pub fn connections(&self) -> usize {
+        self.pending + self.established
     }
 }
 
@@ -121,12 +171,14 @@ impl<K: Eq + Hash> Drop for Slot<K> {
 }
 
 struct Shared<B> {
-    config: ListenerConfig,
     limits: Limits,
     backend: B,
-    total: Slots<()>,
-    sources: Slots<SourceKey>,
+    pending: Slots<()>,
+    pending_sources: Slots<SourceKey>,
+    established: Slots<()>,
     followers: Slots<Fingerprint>,
+    /// The list, as the file last held it, or why it could not be read.
+    list: watch::Receiver<Arc<Result<Followers, String>>>,
     notes: Notes,
 }
 
@@ -138,14 +190,19 @@ pub async fn run<B: RpcBackend>(
     backend: B,
 ) {
     let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
+    let path = config.path.clone();
     let mut rate = RateLimiter::new(limits.rate, Instant::now());
+    let first = read_list(path.clone()).await;
+    let (changes, list) = watch::channel(Arc::new(first));
+    tokio::spawn(watch_list(path, limits.list_poll, changes));
     let shared = Arc::new(Shared {
-        config,
         limits,
         backend,
-        total: Slots::new(limits.connections),
-        sources: Slots::new(limits.per_source),
+        pending: Slots::new(limits.pending),
+        pending_sources: Slots::new(limits.pending_per_source),
+        established: Slots::new(limits.established),
         followers: Slots::new(limits.per_follower),
+        list,
         notes: Notes::default(),
     });
     loop {
@@ -169,30 +226,72 @@ pub async fn run<B: RpcBackend>(
             continue;
         }
         let source = source_key(from, limits.rate.ipv6_prefix);
-        let (Some(total), Some(one)) = (shared.total.take(()), shared.sources.take(source)) else {
+        let accepted = Instant::now();
+        let pending = (shared.pending.take(()), shared.pending_sources.take(source));
+        let (Some(all), Some(one)) = pending else {
             shared.notes.warn(
-                "forwarding: too many open connections",
+                "forwarding: too many connections waiting for a handshake",
                 &format!("from {from}"),
             );
             continue;
         };
         let (shared, acceptor) = (Arc::clone(&shared), acceptor.clone());
         tokio::spawn(async move {
-            let _held = (total, one);
-            serve(&shared, &acceptor, stream, from).await;
+            serve(&shared, &acceptor, stream, from, accepted, (all, one)).await;
         });
     }
 }
 
-/// One connection, from its handshake to the answer.
+/// The list in the file at `path`, or why there is none.
+async fn read_list(path: std::path::PathBuf) -> Result<Followers, String> {
+    let read = tokio::task::spawn_blocking(move || Followers::read(&path)).await;
+    read.unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// Reads the list at `path` every `poll`, and publishes it when it changes.
+/// Nothing waits on the file but this task, so a slow disk delays a
+/// withdrawal, and never makes a listed follower look unlisted.
+async fn watch_list(
+    path: std::path::PathBuf,
+    poll: Duration,
+    changes: watch::Sender<Arc<Result<Followers, String>>>,
+) {
+    while !changes.is_closed() {
+        sleep(poll).await;
+        let now = read_list(path.clone()).await;
+        changes.send_if_modified(|list| {
+            let changed = **list != now;
+            if changed {
+                *list = Arc::new(now);
+            }
+            changed
+        });
+    }
+}
+
+type Pending = (Slot<()>, Slot<SourceKey>);
+
+/// One connection, from its handshake to its end.
 async fn serve<B: RpcBackend>(
     shared: &Arc<Shared<B>>,
     acceptor: &TlsAcceptor,
     stream: TcpStream,
     from: IpAddr,
+    accepted: Instant,
+    pending: Pending,
 ) {
     let notes = &shared.notes;
-    let tls = match timeout(shared.limits.handshake, acceptor.accept(stream)).await {
+    let limits = &shared.limits;
+    // Nothing is held for a client that says nothing.
+    let mut first = [0u8; 1];
+    if !matches!(
+        timeout(limits.hello, stream.peek(&mut first)).await,
+        Ok(Ok(1..))
+    ) {
+        return notes.warn("forwarding: no handshake began", &from.to_string());
+    }
+    let deadline = tokio::time::Instant::from_std(accepted + limits.handshake);
+    let tls = match timeout_at(deadline, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => return notes.warn("forwarding: handshake refused", &format!("{from}: {e}")),
         Err(_) => return notes.warn("forwarding: handshake timed out", &from.to_string()),
@@ -202,71 +301,116 @@ async fn serve<B: RpcBackend>(
         return notes.warn("forwarding: no certificate", &from.to_string());
     };
     let fingerprint = Fingerprint::of(certificate);
-    let (access, _slot) = authorize(shared, fingerprint, from).await;
-    let time = match access {
-        ForwardAccess::Granted(_) => shared.limits.exchange,
-        // Only an answer is left to give.
-        _ => shared.limits.exchange.min(shared.limits.handshake),
-    };
     let again = Arc::clone(shared);
     let still_listed = move || {
         let shared = Arc::clone(&again);
-        async move { listed(&shared, fingerprint).await.is_some() }
+        async move { listed(&shared, fingerprint).is_some() }
     };
-    let connection = http1::Builder::new()
-        .keep_alive(false)
-        .timer(TokioTimer::new())
-        .header_read_timeout(shared.limits.handshake)
-        .max_buf_size(16 * 1024)
-        .serve_connection(
-            TokioIo::new(tls),
-            TowerToHyperService::new(forward_router(access, still_listed)),
-        );
-    if timeout(time, connection).await.is_err() {
-        notes.warn("forwarding: a request took too long", &from.to_string());
+    let (access, established) = authorize(shared, fingerprint, from);
+    let mut builder = http1::Builder::new();
+    builder.timer(TokioTimer::new()).max_buf_size(16 * 1024);
+    let Some(established) = established else {
+        // Refused: one answer, on the pending budget, and the connection ends.
+        builder.keep_alive(false).header_read_timeout(limits.handshake);
+        let last = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let router = forward_router(access, still_listed, limits.handshake, Arc::default(), last);
+        let connection =
+            builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+        let _ = timeout(limits.handshake, connection).await;
+        drop(pending);
+        return;
+    };
+    // Established: its own budget is held, so the pending place goes back.
+    drop(pending);
+    let _established = established;
+    builder.keep_alive(true).header_read_timeout(limits.idle);
+    let abort = Arc::new(tokio::sync::Notify::new());
+    let last = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = forward_router(
+        access,
+        still_listed,
+        limits.request,
+        Arc::clone(&abort),
+        Arc::clone(&last),
+    );
+    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+    tokio::pin!(connection);
+    let age = sleep(limits.max_age);
+    tokio::pin!(age);
+    let mut list_changed = shared.list.clone();
+    list_changed.borrow_and_update();
+    let mut closing: Option<tokio::time::Instant> = None;
+    loop {
+        let grace = closing.unwrap_or_else(|| tokio::time::Instant::now() + limits.max_age);
+        tokio::select! {
+            _ = &mut connection => return,
+            // A request took too long: the follower cannot be told what
+            // happened, so it is told nothing.
+            () = abort.notified() => {
+                return notes.warn("forwarding: a request took too long", &from.to_string());
+            }
+            () = &mut age, if !last.load(std::sync::atomic::Ordering::SeqCst) => {
+                // Said in the next answer. Until then the connection serves as
+                // before, and the idle limit ends one that stays unused.
+                last.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            changed = list_changed.changed(), if closing.is_none() => {
+                if changed.is_err() || listed(shared, fingerprint).is_none() {
+                    connection.as_mut().graceful_shutdown();
+                    closing = Some(tokio::time::Instant::now() + limits.request);
+                }
+            }
+            () = tokio::time::sleep_until(grace), if closing.is_some() => {
+                return notes.warn("forwarding: a request took too long", &from.to_string());
+            }
+        }
     }
 }
 
-/// The name of the node that holds this certificate, by the list as it is now.
-/// An unreadable list names no one.
-async fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
-    let path = shared.config.path.clone();
-    let read = tokio::task::spawn_blocking(move || Followers::read(&path));
-    let list = match timeout(shared.limits.handshake, read).await {
-        Ok(Ok(list)) => list,
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("reading it took too long".to_string()),
-    };
-    match list {
+/// The name of the node that holds this certificate, by the list as it was
+/// last read. An unreadable list names no one.
+fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
+    let list = Arc::clone(&shared.list.borrow());
+    match &*list {
         Ok(list) => list.name_of(certificate).map(str::to_owned),
         Err(e) => {
             let kind = "forwarding: NO NODE IS ACCEPTED, the list cannot be read";
-            shared.notes.warn(kind, &e);
+            shared.notes.warn(kind, e);
             None
         }
     }
 }
 
-/// What the holder of this certificate may do.
-async fn authorize<B: RpcBackend>(
+/// The places that an established connection holds.
+type Established = (Slot<()>, Slot<Fingerprint>);
+
+/// What the holder of this certificate may do, and, if it is listed, the
+/// places of an established connection.
+fn authorize<B: RpcBackend>(
     shared: &Shared<B>,
     certificate: Fingerprint,
     from: IpAddr,
-) -> (ForwardAccess<B>, Option<Slot<Fingerprint>>) {
-    let Some(name) = listed(shared, certificate).await else {
+) -> (ForwardAccess<B>, Option<Established>) {
+    let Some(name) = listed(shared, certificate) else {
         shared.notes.warn(
             "forwarding: a trusted certificate is not accepted",
             &format!("{from}, {certificate}"),
         );
         return (ForwardAccess::NotAuthorized, None);
     };
-    let Some(slot) = shared.followers.take(certificate) else {
+    let (Some(one), Some(all)) = (
+        shared.followers.take(certificate),
+        shared.established.take(()),
+    ) else {
         let kind = "forwarding: a follower has too many open connections";
         shared.notes.warn(kind, &name);
         return (ForwardAccess::Busy, None);
     };
     log::debug!("forward listener: {name} connected from {from}");
-    (ForwardAccess::Granted(shared.backend.clone()), Some(slot))
+    (
+        ForwardAccess::Granted(shared.backend.clone()),
+        Some((all, one)),
+    )
 }
 
 #[cfg(test)]

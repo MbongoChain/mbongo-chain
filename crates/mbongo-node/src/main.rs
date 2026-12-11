@@ -416,6 +416,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.followers, config.listen
         );
         println!("            with certificate {}", config.fingerprint);
+        let limits = forward_listener::Limits::default();
+        println!(
+            "            at most {} connections: {} before authorization, {} after",
+            limits.connections(),
+            limits.pending,
+            limits.established
+        );
         if let Some(notice) = &config.notice {
             println!("            {notice}");
         }

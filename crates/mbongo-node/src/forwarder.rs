@@ -31,6 +31,12 @@ use tokio::time::Instant;
 
 /// Forwards in flight at once. One more is refused, not queued.
 pub const MAX_IN_FLIGHT: usize = 32;
+/// Connections to the producer's forward listener at once, each reused for one
+/// request after another. A forward waits for one, within its deadline.
+pub const MAX_SECURE_CONNECTIONS: usize = 4;
+/// How long an idle connection is kept. Shorter than the listener's own limit,
+/// so the follower closes first.
+const SECURE_IDLE: Duration = Duration::from_secs(30);
 /// Longest answer read from the producer, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Longest message passed on from the producer, in characters.
@@ -79,6 +85,8 @@ pub struct Forwarder {
     /// it failed to answer properly.
     same_chain: AtomicBool,
     permits: Semaphore,
+    /// On the secure route, the connections a forward may use at once.
+    connections: Option<Semaphore>,
     notes: Notes,
 }
 
@@ -128,8 +136,18 @@ impl Forwarder {
         timeout: Duration,
         chain_id: ChainId,
     ) -> Result<Self, String> {
-        let builder = reqwest::Client::builder().use_preconfigured_tls(tls).https_only(true);
-        Self::build(builder, url, timeout, chain_id)
+        // Connections are kept and reused: a connected follower needs no
+        // handshake to forward. A request is sent only on a connection that
+        // works; if one closed before the request left, the client opens
+        // another, and nothing was sent twice.
+        let builder = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .https_only(true)
+            .pool_max_idle_per_host(MAX_SECURE_CONNECTIONS)
+            .pool_idle_timeout(SECURE_IDLE);
+        let mut route = Self::build(builder, url, timeout, chain_id)?;
+        route.connections = Some(Semaphore::new(MAX_SECURE_CONNECTIONS));
+        Ok(route)
     }
 
     fn build(
@@ -138,14 +156,18 @@ impl Forwarder {
         timeout: Duration,
         chain_id: ChainId,
     ) -> Result<Self, String> {
+        // The loopback route opens a connection for each request. Its pool is
+        // set below; a later setting of the secure route's is kept.
+        let builder = if builder_has_pool(&url) {
+            builder
+        } else {
+            builder.pool_max_idle_per_host(0)
+        };
         let http = builder
             .connect_timeout(CONNECT_TIMEOUT.min(timeout / 2))
             .redirect(Policy::none())
             .no_proxy()
             .http1_only()
-            // A new connection for each request. A pooled one that the
-            // producer closed meanwhile would blur "not sent" and "unknown".
-            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
         Ok(Self {
@@ -155,6 +177,7 @@ impl Forwarder {
             chain_id,
             same_chain: AtomicBool::new(false),
             permits: Semaphore::new(MAX_IN_FLIGHT),
+            connections: None,
             notes: Notes::default(),
         })
     }
@@ -244,6 +267,18 @@ impl Forwarder {
         params: Option<Value>,
         deadline: Instant,
     ) -> Result<Answer, NoAnswer> {
+        // On the secure route, one of the few connections. Nothing is sent
+        // while waiting for it.
+        let _connection = match &self.connections {
+            Some(connections) => {
+                let wait = tokio::time::timeout_at(deadline, connections.acquire()).await;
+                match wait {
+                    Ok(Ok(permit)) => Some(permit),
+                    _ => return Err(NoAnswer::NotSent("no connection free in time".to_string())),
+                }
+            }
+            None => None,
+        };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(NoAnswer::NotSent("deadline passed".to_string()));
@@ -293,6 +328,14 @@ impl Forwarder {
         }
         read_envelope(&bytes).ok_or_else(|| NoAnswer::Bad("it is not JSON-RPC".to_string()))
     }
+}
+
+/// Whether the route to `url` keeps connections: the secure one does. The
+/// loopback route opens one for each request, because a pooled connection that
+/// the producer's ordinary RPC closed meanwhile would blur "not sent" and
+/// "unknown", and that RPC has no limit on connections to protect.
+fn builder_has_pool(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
 }
 
 /// `http://<loopback address>[:port]/rpc`, or why not.

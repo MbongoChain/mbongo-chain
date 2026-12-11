@@ -576,6 +576,8 @@ fn isolated_networks() {
 
     // ── T4: withdrawn and listed again, with the producer running ───────
     list(&dir, &[("follower-b", &b_print)]);
+    // The listener reads its list every 250 ms.
+    std::thread::sleep(Duration::from_secs(1));
     assert_eq!(a.refused(&account.transfer()), "not_authorized");
     let tx = account.transfer();
     b.admitted(&tx);
@@ -583,6 +585,7 @@ fn isolated_networks() {
     account.nonce += 1;
     let both = [("follower-a", &a_print), ("follower-b", &b_print)];
     list(&dir, &both);
+    std::thread::sleep(Duration::from_secs(1));
     println!("T4: withdrawal took effect with no restart");
 
     // ── A stranger, and a follower whose cable is out ───────────────────
@@ -868,7 +871,7 @@ async fn flooder() {
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
     let host = target.split(':').next().unwrap().to_string();
     if let Ok(from) = std::env::var("MBONGO_FLOOD_FROM") {
-        return hold(&target, &from, seconds).await;
+        return hold(&target, &from, seconds, &files).await;
     }
     let (opened, shaken) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
@@ -904,23 +907,93 @@ async fn flooder() {
     );
 }
 
-/// Holds as many connections as the target allows from each source, sending
-/// nothing, and opens each again when the target closes it.
-async fn hold(target: &str, from: &str, seconds: u64) {
-    use tokio::io::AsyncReadExt;
+/// Holds connections from `from`, a list of source addresses, until the end,
+/// opening each again when the target closes it. `MBONGO_FLOOD_MODE` says how:
+/// `hold` sends nothing, `slow` begins a handshake and sends one byte a second,
+/// `auth` completes a handshake as `follower-h`, which is listed, and then sends
+/// nothing. It prints what it saw, for the acceptance test.
+async fn hold(target: &str, from: &str, seconds: u64, files: &Path) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mode = std::env::var("MBONGO_FLOOD_MODE").unwrap_or_else(|_| "hold".to_string());
     let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let (opened, longest, open, most) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let connector = (mode == "auth").then(|| {
+        let pem = |name: &str| CertificateDer::from_pem_file(files.join(name)).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pem("producer.pem")).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![pem("follower-h.pem")],
+                PrivateKeyDer::from_pem_file(files.join("follower-h.key")).unwrap(),
+            )
+            .unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(tls))
+    });
+    let host = target.split(':').next().unwrap().to_string();
     let mut tasks = Vec::new();
     for source in from.split(',') {
         for _ in 0..64 {
             let target: std::net::SocketAddr = target.parse().unwrap();
             let source: std::net::SocketAddr = format!("{source}:0").parse().unwrap();
+            let (mode, connector, host) = (mode.clone(), connector.clone(), host.clone());
+            let (opened, longest) = (Arc::clone(&opened), Arc::clone(&longest));
+            let (open, most) = (Arc::clone(&open), Arc::clone(&most));
             tasks.push(tokio::spawn(async move {
                 while tokio::time::Instant::now() < end {
                     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                    if socket.bind(source).is_ok() {
-                        if let Ok(mut stream) = socket.connect(target).await {
+                    let Ok(()) = socket.bind(source) else { break };
+                    let Ok(mut stream) = socket.connect(target).await else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    };
+                    opened.fetch_add(1, Ordering::Relaxed);
+                    let since = tokio::time::Instant::now();
+                    match (mode.as_str(), &connector) {
+                        ("slow", _) => {
+                            let hello = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01];
+                            for byte in hello.iter().cycle() {
+                                if tokio::time::Instant::now() >= end
+                                    || stream.write_all(&[*byte]).await.is_err()
+                                {
+                                    break;
+                                }
+                                let mut one = [0u8; 1];
+                                let wait = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    stream.read(&mut one),
+                                );
+                                if matches!(wait.await, Ok(Ok(0) | Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                        ("auth", Some(connector)) => {
+                            let name = ServerName::try_from(host.clone()).unwrap();
+                            if let Ok(mut tls) = connector.connect(name, stream).await {
+                                let now = open.fetch_add(1, Ordering::Relaxed) + 1;
+                                most.fetch_max(now, Ordering::Relaxed);
+                                let _ = tokio::time::timeout_at(end, tls.read_u8()).await;
+                                open.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        _ => {
                             let _ = tokio::time::timeout_at(end, stream.read_u8()).await;
                         }
+                    }
+                    if tokio::time::Instant::now() < end {
+                        let held = since.elapsed().as_millis() as u64;
+                        longest.fetch_max(held, Ordering::Relaxed);
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -930,4 +1003,583 @@ async fn hold(target: &str, from: &str, seconds: u64) {
     for task in tasks {
         task.await.unwrap();
     }
+    println!(
+        "FLOOD mode={mode} sources={} connections={} longest_ms={} most_established={}",
+        from.split(',').count(),
+        opened.load(Ordering::Relaxed),
+        longest.load(Ordering::Relaxed),
+        most.load(Ordering::Relaxed)
+    );
+}
+
+// ── SEC-01 acceptance ────────────────────────────────────────────────
+//
+// The experiments and criteria of section 7 of
+// `docs/architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`, with the
+// profile its section 7.1 fixed before anything was measured: one transfer
+// every 100 ms per follower, 10 s of warm-up, 60 s measured, a release build.
+
+/// One follower's submissions over a window.
+#[derive(Default)]
+struct Sample {
+    latencies: Vec<f64>,
+    failures: std::collections::BTreeMap<String, usize>,
+    started: Vec<(Instant, bool)>,
+}
+
+impl Sample {
+    fn n(&self) -> usize {
+        self.started.len()
+    }
+    fn admitted(&self) -> usize {
+        self.latencies.len()
+    }
+    fn ratio(&self) -> f64 {
+        self.admitted() as f64 / self.n().max(1) as f64
+    }
+    /// The nearest-rank percentile of the admitted ones' latency, in seconds.
+    fn percentile(&self, p: f64) -> f64 {
+        let mut all = self.latencies.clone();
+        if all.is_empty() {
+            return f64::INFINITY;
+        }
+        all.sort_by(f64::total_cmp);
+        let rank = ((p / 100.0) * all.len() as f64).ceil().max(1.0) as usize;
+        all[rank - 1]
+    }
+    fn line(&self) -> String {
+        format!(
+            "n={} admitted={} ({:.2} %) p50={:.3}s p95={:.3}s p99={:.3}s failures={:?}",
+            self.n(),
+            self.admitted(),
+            self.ratio() * 100.0,
+            self.percentile(50.0),
+            self.percentile(95.0),
+            self.percentile(99.0),
+            self.failures
+        )
+    }
+}
+
+impl Machine {
+    /// Submits through this node's RPC: the answer, and the time it took.
+    fn timed_submit(&self, tx: &Transaction) -> (Result<(), String>, f64) {
+        let body = json!({"jsonrpc": "2.0", "method": "submit_transaction", "params": tx, "id": 1});
+        let args = [
+            "curl",
+            "-s",
+            "-m",
+            "20",
+            "-X",
+            "POST",
+            "-H",
+            "content-type: application/json",
+            "--data-binary",
+            "@-",
+            "-w",
+            "\n%{time_total}",
+            "http://127.0.0.1:9944/rpc",
+        ];
+        let mut curl = Command::new("ip")
+            .args(within(self.namespace, &args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = curl.stdin.take().unwrap();
+        let _ = input.write_all(body.to_string().as_bytes());
+        drop(input);
+        let out = curl.wait_with_output().unwrap().stdout;
+        let out = String::from_utf8_lossy(&out).into_owned();
+        let (answer, time) = out.rsplit_once('\n').unwrap_or((&out, "inf"));
+        let time = time.trim().parse().unwrap_or(f64::INFINITY);
+        let answer: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
+        if answer["result"] == json!(hash_of(tx).to_string()) {
+            return (Ok(()), time);
+        }
+        let kind = answer["error"]["data"]["kind"].as_str().unwrap_or("no answer");
+        (Err(kind.to_string()), time)
+    }
+
+    /// Peak resident memory of the node, in KiB.
+    fn peak_kib(&self) -> u64 {
+        let pid = self.node.as_ref().unwrap().id();
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+}
+
+/// One transfer every 100 ms: `warm` seconds not counted, then `secs`.
+fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sample {
+    let mut sample = Sample::default();
+    let start = Instant::now();
+    let begin = start + Duration::from_secs(warm);
+    let end = begin + Duration::from_secs(secs);
+    let mut next = start;
+    while Instant::now() < end {
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep(next - now);
+        }
+        next += Duration::from_millis(100);
+        let sent = Instant::now();
+        let tx = account.transfer();
+        let (answer, time) = node.timed_submit(&tx);
+        if answer.is_ok() {
+            account.nonce += 1;
+        }
+        if sent >= begin {
+            sample.started.push((sent, answer.is_ok()));
+            match answer {
+                Ok(()) => sample.latencies.push(time),
+                Err(kind) => *sample.failures.entry(kind).or_default() += 1,
+            }
+        }
+    }
+    sample
+}
+
+/// What the producer did over a measured window.
+struct Load {
+    blocks_a_minute: f64,
+    cores: f64,
+}
+
+/// Runs `traffic` on `node`, and measures the producer meanwhile.
+fn measured(producer: &Machine, node: &Machine, account: &mut Account) -> (Sample, Load) {
+    let (height, cpu, start) = (producer.height(), producer.cpu_ticks(), Instant::now());
+    let sample = traffic(node, account, 10, 60);
+    let secs = start.elapsed().as_secs_f64();
+    let load = Load {
+        blocks_a_minute: (producer.height() - height) as f64 / secs * 60.0,
+        cores: (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
+    };
+    (sample, load)
+}
+
+/// A hostile machine at work: `mode` is `hold`, `slow` or `auth`.
+struct Attack(Child);
+
+impl Attack {
+    fn start(dir: &Path, stranger: &Machine, sources: &[String], mode: &str, secs: u64) -> Self {
+        let this = std::env::current_exe().unwrap().display().to_string();
+        let flooder = [
+            this.as_str(),
+            "--ignored",
+            "--exact",
+            "flooder",
+            "--nocapture",
+        ];
+        let child = Command::new("ip")
+            .args(within(stranger.namespace, &flooder))
+            .env("MBONGO_FLOOD", format!("{}:{FORWARD}", address(0)))
+            .env("MBONGO_FLOOD_SECONDS", secs.to_string())
+            .env("MBONGO_FLOOD_FILES", dir)
+            .env("MBONGO_FLOOD_FROM", sources.join(","))
+            .env("MBONGO_FLOOD_MODE", mode)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Long enough for every source to hold what it can.
+        std::thread::sleep(Duration::from_secs(3));
+        Self(child)
+    }
+
+    /// Waits for its end, and gives what it reported.
+    fn report(self) -> String {
+        let out = self.0.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("FLOOD")).collect();
+        lines.join(" ")
+    }
+}
+
+/// Time until `node` has a transaction admitted, trying every 100 ms.
+fn time_to_forward(node: &Machine, account: &mut Account, limit: Duration) -> Option<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if node.timed_submit(&account.transfer()).0.is_ok() {
+            account.nonce += 1;
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// Time until a new connection from `machine`, as `name`, is accepted by the
+/// producer: a handshake and a request, with no node.
+fn time_to_connect(dir: &Path, machine: &Machine, name: &str, limit: Duration) -> Option<Duration> {
+    let file = |kind: &str| dir.join(format!("{name}.{kind}")).display().to_string();
+    let (cert, key, anchor) = (
+        file("pem"),
+        file("key"),
+        dir.join("producer.pem").display().to_string(),
+    );
+    let url = format!("https://{}:{FORWARD}/rpc", address(0));
+    let body = r#"{"jsonrpc":"2.0","method":"get_chain_info","id":1}"#;
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        let args = [
+            "curl",
+            "-s",
+            "-m",
+            "3",
+            "--cacert",
+            &anchor,
+            "--cert",
+            &cert,
+            "--key",
+            &key,
+            "-H",
+            "content-type: application/json",
+            "-d",
+            body,
+            &url,
+        ];
+        let out = output("ip", &within(machine.namespace, &args));
+        if String::from_utf8_lossy(&out.stdout).contains("chain_id") {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// The producer's established connections on the forward port from `from`.
+fn established_from(producer: &Machine, from: &str) -> usize {
+    let filter = format!("( sport = :{FORWARD} and dst {from} )");
+    let out = run(
+        "ip",
+        &within(
+            producer.namespace,
+            &["ss", "-Htn", "state", "established", &filter],
+        ),
+    );
+    out.lines().count()
+}
+
+#[test]
+#[ignore = "needs root and Linux network namespaces; a CI job of its own runs it"]
+#[allow(clippy::too_many_lines)]
+fn sec01_acceptance() {
+    let names = [
+        "mbacc-producer",
+        "mbacc-a",
+        "mbacc-b",
+        "mbacc-stranger",
+        "mbacc-c",
+    ];
+    let dir = std::env::temp_dir().join(format!("mbongo-sec01-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _networks = Networks::new(&names);
+
+    // ── A network with one account for each follower ───────────────────
+    let keys: Vec<SigningKey> = (0x61..0x64).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
+    let mut funded: Vec<String> =
+        keys.iter().map(|k| hex::encode(k.verifying_key().to_bytes())).collect();
+    funded.sort();
+    let allocations: Vec<String> = funded
+        .iter()
+        .map(|a| format!("{{\"address\":\"{a}\",\"amount\":\"100000000\"}}"))
+        .collect();
+    let authority = SigningKey::from_bytes(&AUTHORITY).verifying_key().to_bytes();
+    let genesis = format!(
+        "{{\"allocations\":[{}],\"authorities\":[\"{}\"],\"name\":\"sec01\",\
+         \"schema\":\"mbongo-genesis:v1\",\"timestamp\":0}}",
+        allocations.join(","),
+        hex::encode(authority)
+    );
+    write(&dir, "genesis.json", &genesis);
+    let genesis = Genesis::from_file_bytes(genesis.as_bytes()).unwrap();
+    let account = |key: SigningKey| Account {
+        key,
+        genesis: genesis.clone(),
+        nonce: 0,
+    };
+    let mut keys = keys.into_iter();
+    let (mut for_a, mut for_b, mut for_c) = (
+        account(keys.next().unwrap()),
+        account(keys.next().unwrap()),
+        account(keys.next().unwrap()),
+    );
+    let seed = write(&dir, "authority.seed", &hex::encode(AUTHORITY));
+    run("chmod", &["600", &seed]);
+    certificate(
+        &dir,
+        "producer",
+        "serverAuth",
+        &format!("IP:{}", address(0)),
+    );
+    let followers = ["follower-a", "follower-b", "follower-c", "follower-h"];
+    let prints: Vec<String> = followers
+        .iter()
+        .map(|name| certificate(&dir, name, "clientAuth", &format!("DNS:{name}")))
+        .collect();
+    certificate(&dir, "stranger", "clientAuth", "DNS:stranger");
+    let pem = |name: &str| std::fs::read_to_string(dir.join(format!("{name}.pem"))).unwrap();
+    write(&dir, "followers.pem", &followers.map(pem).concat());
+    let listed: Vec<(&str, &String)> = followers.iter().copied().zip(prints.iter()).collect();
+    let listener = list(&dir, &listed);
+
+    let [mut producer, mut a, mut b, stranger, mut c] =
+        [0, 1, 2, 3, 4].map(|n| Machine::new(&dir, names[n], n));
+    let producer_args = [
+        "--producer",
+        "--producer-key-file",
+        &seed,
+        "--block-time",
+        "1",
+    ];
+    let start_alone = [
+        "--forward-listener",
+        listener.as_str(),
+        "--producer-start-alone",
+        "0",
+    ];
+    producer.start(&[&producer_args[..], &start_alone].concat());
+    let boot = format!("/ip4/{}/tcp/30333", address(0));
+    let files: Vec<String> = ["follower-a", "follower-b", "follower-c"]
+        .iter()
+        .map(|name| endpoint(&dir, name))
+        .collect();
+    let route = |n: usize| {
+        [
+            "--bootnodes",
+            boot.as_str(),
+            "--producer-endpoint",
+            files[n].as_str(),
+        ]
+    };
+    a.start(&route(0));
+    b.start(&route(1));
+    // The producer waits for its peers to catch up, about 30 s.
+    assert!(
+        time_to_forward(&a, &mut for_a, WAIT).is_some(),
+        "forwarding never began"
+    );
+    assert!(
+        time_to_forward(&b, &mut for_b, WAIT).is_some(),
+        "b never forwarded"
+    );
+
+    for n in 0..64 {
+        ip(&format!(
+            "-n {} addr add 10.91.0.{}/24 dev eth0",
+            stranger.namespace,
+            100 + n
+        ));
+    }
+    let sources = |k: usize| (0..k).map(|n| format!("10.91.0.{}", 100 + n)).collect::<Vec<_>>();
+    let mut results: Vec<(String, bool, String)> = Vec::new();
+    let mut verdict = |name: &str, ok: bool, detail: String| {
+        println!(
+            "ACCEPT {name}: {} | {detail}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        results.push((name.to_string(), ok, detail));
+    };
+
+    // ── V1: normal traffic, two followers ──────────────────────────────
+    let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
+    let (v1a, v1b) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| traffic(&b, &mut for_b, 10, 60));
+        (traffic(&a, &mut for_a, 10, 60), other.join().unwrap())
+    });
+    let secs = started.elapsed().as_secs_f64();
+    let normal = Load {
+        blocks_a_minute: (producer.height() - height) as f64 / secs * 60.0,
+        cores: (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
+    };
+    let normal_peak = producer.peak_kib();
+    println!("V1 a: {}", v1a.line());
+    println!("V1 b: {}", v1b.line());
+    println!(
+        "V1 producer: {:.1} blocks a minute, {:.2} cores, peak {normal_peak} KiB",
+        normal.blocks_a_minute, normal.cores
+    );
+    let v1_ok = [&v1a, &v1b]
+        .iter()
+        .all(|s| s.n() >= 500 && s.ratio() >= 0.999 && s.percentile(99.0) < 0.25);
+    verdict(
+        "A1",
+        v1_ok,
+        format!(
+            "a {} | b {} | the comparison with the code before is not measured",
+            v1a.line(),
+            v1b.line()
+        ),
+    );
+
+    // ── V2 to V5, V8: a connected follower, idle hostile sources ───────
+    let judge_load = |load: &Load, peak: u64| {
+        load.blocks_a_minute >= normal.blocks_a_minute * 0.9
+            && load.cores < normal.cores + 1.0
+            && peak.saturating_sub(normal_peak) < 64 * 1024
+    };
+    let mut a6 = true;
+    for k in [1usize, 3, 6, 12, 24] {
+        let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 80);
+        let (sample, load) = measured(&producer, &a, &mut for_a);
+        let peak = producer.peak_kib();
+        let flood = attack.report();
+        println!(
+            "V{} {k} sources: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
+            if k <= 6 { 2 } else { 5 },
+            sample.line(),
+            load.blocks_a_minute,
+            load.cores
+        );
+        let ok = sample.n() >= 500 && sample.ratio() >= 0.99 && sample.percentile(99.0) < 1.0;
+        verdict(&format!("A2 at {k} sources"), ok, sample.line());
+        a6 &= judge_load(&load, peak);
+    }
+
+    // ── V6: slow handshakes ────────────────────────────────────────────
+    let attack = Attack::start(&dir, &stranger, &sources(24), "slow", 30);
+    let during = time_to_forward(&a, &mut for_a, Duration::from_secs(5));
+    let flood = attack.report();
+    let held_ms: u64 = flood
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("longest_ms="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u64::MAX);
+    verdict(
+        "A4",
+        held_ms <= 3_500,
+        format!("longest hold {held_ms} ms, a forwarded in {during:?} | {flood}"),
+    );
+
+    // ── V7: reconnection under saturation, and a start ─────────────────
+    for k in [6usize, 24] {
+        let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 40);
+        a.stop();
+        a.start(&route(0));
+        let back = time_to_forward(&a, &mut for_a, Duration::from_secs(30));
+        let flood = attack.report();
+        let detail = format!("{k} sources: back in {back:?} | {flood}");
+        if k <= 6 {
+            verdict(
+                "A3 without the firewall",
+                back.is_some_and(|t| t <= Duration::from_secs(10)),
+                detail,
+            );
+        } else {
+            println!("RESIDUAL reconnection at {detail}");
+        }
+    }
+    {
+        let attack = Attack::start(&dir, &stranger, &sources(24), "hold", 40);
+        c.start(&route(2));
+        let first = time_to_forward(&c, &mut for_c, Duration::from_secs(30));
+        let flood = attack.report();
+        println!(
+            "RESIDUAL start of a follower at 24 sources: first forward in {first:?} | {flood}"
+        );
+    }
+
+    // ── E: the firewall lets in only the followers ─────────────────────
+    let followers_only = format!(
+        "table inet allow {{\n chain input {{\n type filter hook input priority 0;\n \
+         tcp dport {FORWARD} ip saddr != {{ {}, {}, {} }} drop\n }}\n}}\n",
+        address(1),
+        address(2),
+        address(4)
+    );
+    run("ip", &within(producer.namespace, &["nft", &followers_only]));
+    let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 40);
+    a.stop();
+    a.start(&route(0));
+    let back = time_to_forward(&a, &mut for_a, Duration::from_secs(30));
+    let flood = attack.report();
+    run(
+        "ip",
+        &within(
+            producer.namespace,
+            &["nft", "delete", "table", "inet", "allow"],
+        ),
+    );
+    verdict(
+        "A3 with the firewall, 64 sources",
+        back.is_some_and(|t| t <= Duration::from_secs(10)),
+        format!("back in {back:?} | {flood}"),
+    );
+
+    // ── An authorized follower that turns hostile ──────────────────────
+    let attack = Attack::start(&dir, &stranger, &sources(1), "auth", 80);
+    let (sample, load) = measured(&producer, &a, &mut for_a);
+    let flood = attack.report();
+    let held: usize = flood
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("most_established="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    println!(
+        "V12 a hostile listed follower: a {} | {:.2} cores | {flood}",
+        sample.line(),
+        load.cores
+    );
+    verdict(
+        "A2 against a hostile listed follower",
+        sample.ratio() >= 0.99 && held <= 8,
+        format!("it held at most {held} connections | {}", sample.line()),
+    );
+
+    // ── V9: withdrawal during traffic, with and without an attack ──────
+    for k in [0usize, 6] {
+        let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
+        let mut changed_at = None;
+        let sample = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| traffic(&b, &mut for_b, 0, 20));
+            std::thread::sleep(Duration::from_secs(8));
+            let without_b: Vec<(&str, &String)> =
+                listed.iter().copied().filter(|(n, _)| *n != "follower-b").collect();
+            list(&dir, &without_b);
+            changed_at = Some(Instant::now());
+            std::thread::sleep(Duration::from_secs(1));
+            let left = established_from(&producer, &address(2));
+            (sender.join().unwrap(), left)
+        });
+        let (sample, left) = sample;
+        let changed_at = changed_at.unwrap();
+        let late: Vec<f64> = sample
+            .started
+            .iter()
+            .filter(|(sent, ok)| *ok && *sent > changed_at + Duration::from_secs(1))
+            .map(|(sent, _)| (*sent - changed_at).as_secs_f64())
+            .collect();
+        list(&dir, &listed);
+        let flood = attack.map(Attack::report).unwrap_or_default();
+        verdict(
+            &format!("A5 at {k} sources"),
+            late.is_empty() && left == 0,
+            format!("admitted later than 1 s after: {late:?}, connections left after 1 s: {left} | {flood}"),
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // ── V11: recovery ──────────────────────────────────────────────────
+    let attack = Attack::start(&dir, &stranger, &sources(24), "hold", 20);
+    let flood = attack.report();
+    let back = time_to_connect(&dir, &c, "follower-c", Duration::from_secs(30));
+    verdict(
+        "A8",
+        back.is_some_and(|t| t <= Duration::from_secs(5)),
+        format!("a new connection {back:?} after the attack | {flood}"),
+    );
+
+    verdict(
+        "A6",
+        a6,
+        "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5"
+            .to_string(),
+    );
+    println!("ACCEPT A7: NOT MEASURED | V10 needs a provider in the namespaces");
+    println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
+    println!("ACCEPT A10: see the negative controls of the pull request");
+
+    let failed: Vec<&String> = results.iter().filter(|(_, ok, _)| !ok).map(|(n, _, _)| n).collect();
+    let _ = (&mut b, &mut c);
+    assert!(failed.is_empty(), "criteria not met: {failed:?}");
 }

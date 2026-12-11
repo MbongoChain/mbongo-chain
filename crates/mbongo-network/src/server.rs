@@ -1,8 +1,8 @@
 use std::future::Future;
 
 use axum::{
-    body::Bytes,
-    extract::{rejection::BytesRejection, DefaultBodyLimit, State},
+    body::{to_bytes, Body},
+    extract::State,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -80,8 +80,24 @@ pub enum ForwardAccess<B> {
 ///
 /// `still_listed` is asked once the whole request has arrived, just before the
 /// backend is. The connection may have been open for a while by then, and the
-/// node withdrawn meanwhile.
-pub fn forward_router<B, F, L>(access: ForwardAccess<B>, still_listed: F) -> Router
+/// node withdrawn meanwhile. A refusal of that kind also ends the connection.
+///
+/// A connection can carry several requests. Each has `request_time`, from its
+/// headers to its answer. A request past that has no answer: `abort` is
+/// notified, and the caller ends the connection. An answer of failure would be
+/// wrong, because the transaction may have been admitted meanwhile.
+///
+/// Once `last` is set, each answer says `Connection: close`, so the client
+/// opens a new connection for its next request. Closing a connection without
+/// that word could cross a request already on its way, whose outcome would be
+/// unknown.
+pub fn forward_router<B, F, L>(
+    access: ForwardAccess<B>,
+    still_listed: F,
+    request_time: std::time::Duration,
+    abort: std::sync::Arc<tokio::sync::Notify>,
+    last: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Router
 where
     B: RpcBackend,
     F: Fn() -> L + Clone + Send + Sync + 'static,
@@ -89,14 +105,46 @@ where
 {
     Router::new()
         .route("/rpc", post(handle_forward::<B, F, L>))
-        .layer(DefaultBodyLimit::max(MAX_FORWARD_REQUEST_BYTES))
-        .with_state((access, still_listed))
+        .with_state(ForwardState {
+            access,
+            still_listed,
+            request_time,
+            abort,
+            last,
+        })
 }
 
-async fn handle_forward<B, F, L>(
-    State((access, still_listed)): State<(ForwardAccess<B>, F)>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response
+/// What [`forward_router`] gives each request.
+#[derive(Clone)]
+struct ForwardState<B, F> {
+    access: ForwardAccess<B>,
+    still_listed: F,
+    request_time: std::time::Duration,
+    abort: std::sync::Arc<tokio::sync::Notify>,
+    last: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn handle_forward<B, F, L>(State(state): State<ForwardState<B, F>>, body: Body) -> Response
+where
+    B: RpcBackend,
+    F: Fn() -> L + Clone + Send + Sync + 'static,
+    L: Future<Output = bool> + Send + 'static,
+{
+    let abort = std::sync::Arc::clone(&state.abort);
+    let last = std::sync::Arc::clone(&state.last);
+    let answer = tokio::time::timeout(state.request_time, answer_forward(state, body)).await;
+    if let Ok(mut answer) = answer {
+        if last.load(std::sync::atomic::Ordering::SeqCst) {
+            let close = axum::http::HeaderValue::from_static("close");
+            answer.headers_mut().insert(axum::http::header::CONNECTION, close);
+        }
+        return answer;
+    }
+    abort.notify_one();
+    std::future::pending().await
+}
+
+async fn answer_forward<B, F, L>(state: ForwardState<B, F>, body: Body) -> Response
 where
     B: RpcBackend,
     F: Fn() -> L + Clone + Send + Sync + 'static,
@@ -104,6 +152,12 @@ where
 {
     // The body is read before anything is answered, and bounded. An answer
     // sent over an unread body can be lost when the connection closes.
+    let ForwardState {
+        access,
+        still_listed,
+        ..
+    } = state;
+    let body = to_bytes(body, MAX_FORWARD_REQUEST_BYTES).await;
     let request = body.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let id = request.as_ref().and_then(|r| r.get("id")).cloned();
     let refuse = |status, code, message: &str, failure: Option<SubmitFailure>| {
@@ -115,12 +169,18 @@ where
             .into_response()
     };
     let not_authorized = || {
-        refuse(
+        let mut answer = refuse(
             StatusCode::FORBIDDEN,
             RpcErrorCode::InternalError,
             "this node is not authorized to forward transactions",
             Some(SubmitFailure::NotAuthorized),
-        )
+        );
+        // Nothing more on this connection.
+        answer.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            "close".parse().expect("a header value"),
+        );
+        answer
     };
     let backend = match access {
         ForwardAccess::Granted(backend) => backend,

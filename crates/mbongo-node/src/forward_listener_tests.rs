@@ -222,9 +222,18 @@ impl Setup {
     }
 
     /// Makes the list accept `followers`, as an operator would.
-    fn relist(&self, followers: &[&str]) {
+    /// Makes the list accept `followers`, as an operator would, and waits
+    /// until the listener has read it.
+    async fn relist(&self, followers: &[&str]) {
         let text = self.files.listener(followers).to_string();
         self.files.write("listener.json", &text);
+        self.list_read().await;
+    }
+
+    /// Waits until the listener has read the list file again.
+    async fn list_read(&self) {
+        let poll = Limits::default().list_poll;
+        tokio::time::sleep(poll * 2 + Duration::from_millis(100)).await;
     }
 }
 
@@ -378,28 +387,30 @@ async fn the_list_is_read_for_each_connection() {
     let route = s.follower("follower-a");
     admitted(&route, &transfer(1, 0)).await;
 
-    s.relist(&["follower-b"]);
+    s.relist(&["follower-b"]).await;
     let (kind, message) = failure(&route, &transfer(1, 1)).await;
     assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
     admitted(&s.follower("follower-b"), &transfer(1, 1)).await;
 
-    s.relist(&["follower-a"]);
+    s.relist(&["follower-a"]).await;
     admitted(&route, &transfer(1, 2)).await;
     assert_eq!(s.producer.submissions(), 3);
 
     // Unreadable in three ways: no one is accepted, the listed included.
     s.files.write("listener.json", "{");
+    s.list_read().await;
     let (kind, _) = failure(&route, &transfer(1, 3)).await;
     assert_eq!(kind, SubmitFailure::NotAuthorized);
-    s.relist(&[]);
+    s.relist(&[]).await;
     let (kind, _) = failure(&route, &transfer(1, 3)).await;
     assert_eq!(kind, SubmitFailure::NotAuthorized);
     std::fs::remove_file(s.files.path("listener.json")).unwrap();
+    s.list_read().await;
     let (kind, _) = failure(&route, &transfer(1, 3)).await;
     assert_eq!(kind, SubmitFailure::NotAuthorized);
     assert_eq!(s.producer.submissions(), 3);
 
-    s.relist(&["follower-a"]);
+    s.relist(&["follower-a"]).await;
     admitted(&route, &transfer(1, 3)).await;
 }
 
@@ -417,7 +428,8 @@ impl Setup {
     }
 }
 
-/// Sends one submission on an open connection, and gives the whole answer.
+/// Sends one submission on an open connection, and gives its answer. The
+/// connection may stay open after it.
 async fn send_on(stream: &mut Open, tx: &(Transaction, Hash)) -> String {
     let body = request("submit_transaction", &json!(tx.0)).to_string();
     let head = format!(
@@ -425,8 +437,34 @@ async fn send_on(stream: &mut Open, tx: &(Transaction, Hash)) -> String {
         body.len()
     );
     stream.write_all((head + &body).as_bytes()).await.unwrap();
+    read_answer(stream).await
+}
+
+/// One HTTP answer from `stream`, or what came before the connection ended.
+async fn read_answer(stream: &mut Open) -> String {
     let mut answer = Vec::new();
-    let read = stream.read_to_end(&mut answer);
+    let mut buffer = [0u8; 4096];
+    let complete = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let length = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned)
+            })
+            .and_then(|n| n.trim().parse::<usize>().ok());
+        length.is_some_and(|n| body.len() >= n)
+    };
+    let read = async {
+        while !complete(&answer) {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => answer.extend_from_slice(&buffer[..n]),
+            }
+        }
+    };
     let _ = tokio::time::timeout(Duration::from_secs(20), read).await;
     String::from_utf8_lossy(&answer).into_owned()
 }
@@ -439,7 +477,7 @@ async fn an_open_connection_does_not_outlive_the_withdrawal() {
     let tls = || raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
     for (nonce, what) in ["removed", "unreadable", "missing"].iter().enumerate() {
         let tx = transfer(1, nonce as u64);
-        s.relist(&["follower-a", "follower-b"]);
+        s.relist(&["follower-a", "follower-b"]).await;
         let (mut kept, mut control) = (s.open(tls()).await, s.open(tls()).await);
         // Both are past the first check: the producer waits for a request.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -447,13 +485,20 @@ async fn an_open_connection_does_not_outlive_the_withdrawal() {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         let before = s.producer.submissions();
         match *what {
-            "removed" => s.relist(&["follower-b"]),
-            "unreadable" => drop(s.files.write("listener.json", "{\"schema\": ")),
-            _ => std::fs::remove_file(s.files.path("listener.json")).unwrap(),
+            "removed" => s.relist(&["follower-b"]).await,
+            "unreadable" => {
+                s.files.write("listener.json", "{\"schema\": ");
+                s.list_read().await;
+            }
+            _ => {
+                std::fs::remove_file(s.files.path("listener.json")).unwrap();
+                s.list_read().await;
+            }
         }
+        // The connection is closed, or refuses: it carries nothing either way.
         let answer = send_on(&mut kept, &tx).await;
-        assert!(answer.starts_with("HTTP/1.1 403"), "{what}: {answer}");
-        assert!(answer.contains("not_authorized"), "{what}: {answer}");
+        let refused = answer.starts_with("HTTP/1.1 403") && answer.contains("not_authorized");
+        assert!(refused || answer.is_empty(), "{what}: {answer}");
         assert_eq!(s.producer.submissions(), before, "{what}");
     }
 }
@@ -476,7 +521,13 @@ async fn nothing_is_admitted_after_a_withdrawal_under_load() {
                         Ok(_) => admitted += 1,
                         Err(e) => {
                             let kind = e.submit_failure();
-                            let known = [SubmitFailure::NotAuthorized, SubmitFailure::NotDelivered];
+                            // A request that crosses the closing of its
+                            // connection is in doubt, which is allowed.
+                            let known = [
+                                SubmitFailure::NotAuthorized,
+                                SubmitFailure::NotDelivered,
+                                SubmitFailure::OutcomeUnknown,
+                            ];
                             assert!(known.contains(&kind), "{kind:?}: {e}");
                             refused += usize::from(kind == SubmitFailure::NotAuthorized);
                         }
@@ -493,8 +544,9 @@ async fn nothing_is_admitted_after_a_withdrawal_under_load() {
     let text = s.files.listener(&["follower-b"]).to_string();
     let new = s.files.write("listener.json.new", &text);
     std::fs::rename(new, s.files.path("listener.json")).unwrap();
-    // What had already passed its last check may still be on its way.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Read by the listener within its poll. What had already passed its last
+    // check may still be on its way.
+    s.list_read().await;
     let after = s.producer.submissions();
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!(
@@ -686,7 +738,7 @@ async fn an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless() {
     // Cut by the producer after its own limit, or given up by the follower.
     for (exchange_ms, timeout_ms) in [(400, 10_000), (10_000, 1_500)] {
         let limits = Limits {
-            exchange: Duration::from_millis(exchange_ms),
+            request: Duration::from_millis(exchange_ms),
             ..Limits::default()
         };
         let s = setup(&["follower-a"], limits).await;
@@ -720,7 +772,7 @@ async fn a_node_removed_after_the_check_is_told_so_and_nothing_is_admitted() {
     let route = s.follower("follower-a");
     admitted(&route, &transfer(1, 0)).await;
     // The network was checked, so the next request is the transaction itself.
-    s.relist(&["follower-b"]);
+    s.relist(&["follower-b"]).await;
     let (kind, message) = failure(&route, &transfer(1, 1)).await;
     assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
     assert_eq!(s.producer.submissions(), 1);
@@ -731,6 +783,10 @@ struct Link {
     address: SocketAddr,
     up: Arc<AtomicUsize>,
     down: Arc<AtomicUsize>,
+    /// Connections opened through it.
+    opened: Arc<AtomicUsize>,
+    /// Ends every connection open now, with no word to either side.
+    cut: Arc<tokio::sync::Notify>,
 }
 
 async fn link(to: SocketAddr) -> Link {
@@ -739,10 +795,17 @@ async fn link(to: SocketAddr) -> Link {
     let up = Arc::new(AtomicUsize::new(usize::MAX));
     let down = Arc::new(AtomicUsize::new(usize::MAX));
     let limits = (Arc::clone(&up), Arc::clone(&down));
+    let (opened, cut) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (count, cutter) = (Arc::clone(&opened), Arc::clone(&cut));
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
             let limits = [&limits.0, &limits.1].map(|l| l.load(Ordering::SeqCst));
+            let cutter = Arc::clone(&cutter);
             tokio::spawn(async move {
                 let server = TcpStream::connect(to).await.unwrap();
                 let (client_read, client_write) = client.into_split();
@@ -751,11 +814,18 @@ async fn link(to: SocketAddr) -> Link {
                 tokio::select! {
                     () = pass(client_read, server_write, limits[0]) => {}
                     () = pass(server_read, client_write, limits[1]) => {}
+                    () = cutter.notified() => {}
                 }
             });
         }
     });
-    Link { address, up, down }
+    Link {
+        address,
+        up,
+        down,
+        opened,
+        cut,
+    }
 }
 
 async fn pass(
@@ -800,16 +870,18 @@ async fn wherever_the_connection_breaks_no_admission_is_denied() {
     // By address: Windows tries "localhost" on IPv6 first, and waits.
     file["url"] = json!(format!("https://{}", link.address));
     let path = s.files.write("endpoint.json", &file.to_string());
-    let route = Setup::route(ProducerEndpoint::load(&path, &[]).unwrap(), 5_000);
+    // Connections are reused, so each step has a route of its own, and so a
+    // new connection that carries the network check and then the
+    // transaction.
+    let route = || Setup::route(ProducerEndpoint::load(&path, &[]).unwrap(), 5_000);
     let tx = transfer(1, 0);
     let (mut unknown, mut unknown_but_admitted, mut not_delivered, mut accepted) = (0, 0, 0, 0);
     // Going up, past the whole request. Coming down, past the whole answer.
-    let points = (0..28).map(|n| (true, n * 100)).chain((0..44).map(|n| (false, 400 + n * 40)));
+    let points = (0..34).map(|n| (true, n * 100)).chain((0..60).map(|n| (false, 400 + n * 40)));
     for (step, (going_up, bytes)) in points.enumerate() {
-        // The network check passes, so the next connection is the submission.
         link.up.store(usize::MAX, Ordering::SeqCst);
         link.down.store(usize::MAX, Ordering::SeqCst);
-        admitted(&route, &tx).await;
+        let route = route();
         let broken = if going_up { &link.up } else { &link.down };
         broken.store(bytes, Ordering::SeqCst);
 
@@ -904,7 +976,14 @@ async fn a_producer_that_dies_after_admission_leaves_an_unknown_outcome() {
 /// all are told the same, and it is in one block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_transaction_sent_many_times_at_once_is_included_once() {
-    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
+    // Both followers come from 127.0.0.1, and may open eight connections at
+    // the same moment: more than the pending places of one source, which is
+    // not what this test is about.
+    let limits = Limits {
+        pending_per_source: 8,
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a", "follower-b"], limits).await;
     let tx = transfer(1, 0);
     let routes = ["follower-a", "follower-b"].map(|name| Arc::new(s.follower(name)));
     let sends: Vec<_> = (0..20)
@@ -951,7 +1030,12 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
     let producer = producer();
     let listener = TcpListener::bind(trusting.listen).await.unwrap();
     let address = listener.local_addr().unwrap();
-    let first = tokio::spawn(run(listener, trusting, Limits::default(), producer.clone()));
+    // Its connections end soon, as a stopped producer's would.
+    let brief = Limits {
+        idle: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let first = tokio::spawn(run(listener, trusting, brief, producer.clone()));
     let s = Setup {
         files: one,
         producer: producer.clone(),
@@ -962,6 +1046,7 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
 
     first.abort();
     let _ = first.await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let listener = rebind(address).await;
     tokio::spawn(run(listener, not, Limits::default(), producer));
     let (kind, message) = failure(&route, &transfer(1, 1)).await;
@@ -971,30 +1056,19 @@ async fn a_certificate_refused_after_the_check_is_unknown_once_and_then_not_deli
     assert_eq!(s.producer.submissions(), 1);
 }
 
-/// One request per connection: a second one sent with it is not read.
+/// Requests sent one after another on one connection are each answered, in
+/// order, and each is admitted once.
 #[tokio::test]
-async fn a_second_request_on_a_connection_is_not_served() {
+async fn requests_on_one_connection_are_answered_in_order() {
     let s = setup(&["follower-a"], Limits::default()).await;
-    let tls = raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
-    let stream = TcpStream::connect(s.address).await.unwrap();
-    let name = "localhost".try_into().unwrap();
-    let mut stream = connector.connect(name, stream).await.unwrap();
-    let two: String = (0..2)
-        .map(|nonce| {
-            let body = request("submit_transaction", &json!(transfer(1, nonce).0)).to_string();
-            format!(
-                "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        })
-        .collect();
-    stream.write_all(two.as_bytes()).await.unwrap();
-    let mut answer = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
-    let answer = String::from_utf8_lossy(&answer);
-    assert_eq!(answer.matches("HTTP/1.1 200").count(), 1, "{answer}");
-    assert_eq!(s.producer.submissions(), 1);
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    for nonce in 0..5 {
+        let tx = transfer(1, nonce);
+        let answer = send_on(&mut stream, &tx).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains(&tx.1.to_string()), "{answer}");
+    }
+    assert_eq!(s.producer.submissions(), 5);
 }
 
 // ── no other way ─────────────────────────────────────────────────────
@@ -1054,14 +1128,14 @@ async fn idle(from: &str, to: SocketAddr, count: usize) -> Vec<TcpStream> {
 }
 
 /// T12. One source that opens all the connections it can, and says nothing,
-/// does not stop a follower that comes from another address.
+/// gets its four places, and does not stop a follower from another address.
 #[cfg(not(target_os = "macos"))] // 127.0.0.2 is not configured there
 #[tokio::test]
 async fn an_idle_source_does_not_stop_a_follower() {
-    let s = setup(&["follower-a"], Limits::default()).await;
     let limits = Limits::default();
-    let held = idle("127.0.0.2", s.address, limits.connections).await;
-    assert!(held.len() > limits.per_source);
+    let s = setup(&["follower-a"], limits).await;
+    let held = idle("127.0.0.2", s.address, limits.connections()).await;
+    assert!(held.len() > limits.pending_per_source);
     let route = s.follower("follower-a");
     for nonce in 0..20 {
         admitted(&route, &transfer(1, nonce)).await;
@@ -1069,68 +1143,70 @@ async fn an_idle_source_does_not_stop_a_follower() {
     assert_eq!(s.producer.submissions(), 20);
 }
 
-/// SEC-01, a known limit: with three hostile sources the listener is full, and
-/// with two it is not. While it is full the follower is refused before its
-/// handshake, so it knows that nothing was sent. Blocks go on, and forwarding
-/// resumes when the hostile connections go.
+/// SEC-01. Hostile sources that fill the pending budget, twelve of them, do not
+/// touch a follower that is connected. A follower that has to connect then is
+/// refused before its handshake, so it knows that nothing was sent: that is the
+/// limit that is left. Forwarding comes back when the connections go.
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
-async fn three_hostile_sources_fill_the_listener_and_nothing_worse() {
-    let limits = Limits::default();
-    let s = setup(&["follower-a"], limits).await;
-    let route = s.follower("follower-a");
+async fn a_full_pending_budget_spares_connected_followers() {
+    let limits = Limits {
+        hello: Duration::from_secs(30),
+        handshake: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a", "follower-b"], limits).await;
+    let connected = s.follower("follower-a");
+    admitted(&connected, &transfer(1, 0)).await;
+    let sources = limits.pending / limits.pending_per_source;
+    assert_eq!(sources, 12);
     let mut held = Vec::new();
-    for from in ["127.0.0.2", "127.0.0.3"] {
-        held.extend(idle(from, s.address, limits.per_source).await);
+    for n in 0..sources {
+        held.extend(idle(&format!("127.0.0.{}", 10 + n), s.address, 8).await);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    for nonce in 0..5 {
-        admitted(&route, &transfer(1, nonce)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for nonce in 1..21 {
+        admitted(&connected, &transfer(1, nonce)).await;
     }
-    held.extend(idle("127.0.0.4", s.address, limits.per_source).await);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    for _ in 0..5 {
-        let (kind, message) = failure(&route, &transfer(1, 5)).await;
-        assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
-    }
-    assert_eq!(s.producer.submissions(), 5);
-    assert_eq!(s.producer.next_block().await.len(), 5);
+    let (kind, message) = failure(&s.follower("follower-b"), &transfer(1, 21)).await;
+    assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+    assert_eq!(s.producer.submissions(), 21);
     drop(held);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    admitted(&route, &transfer(1, 5)).await;
+    admitted(&s.follower("follower-b"), &transfer(1, 21)).await;
 }
 
-/// SEC-01, the other half of that limit: new connections have one rate for
-/// everyone, which enough sources can spend without holding any connection.
-/// One source alone cannot, because it is held to its own rate first.
+/// SEC-01. The common rate of new connections can be spent by enough
+/// sources. A connected follower does not need a new connection, so it goes
+/// on; one that has to connect is refused, and knows that nothing was sent.
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
-async fn enough_sources_can_spend_the_rate_of_new_connections() {
+async fn a_spent_rate_spares_connected_followers() {
     let mut limits = Limits::default();
     (limits.rate.global_burst, limits.rate.global_per_second) = (24, 0);
     (limits.rate.source_burst, limits.rate.source_per_second) = (10, 0);
     let s = setup(&["follower-a"], limits).await;
-    let route = s.follower("follower-a");
-    drop(idle("127.0.0.2", s.address, 40).await);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    admitted(&route, &transfer(1, 0)).await;
-    for from in ["127.0.0.3", "127.0.0.4"] {
+    let connected = s.follower("follower-a");
+    admitted(&connected, &transfer(1, 0)).await;
+    for from in ["127.0.0.2", "127.0.0.3", "127.0.0.4"] {
         drop(idle(from, s.address, 40).await);
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    admitted(&connected, &transfer(1, 1)).await;
+    let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 2)).await;
     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
-    assert_eq!(s.producer.submissions(), 1);
+    assert_eq!(s.producer.submissions(), 2);
 }
 
-/// The same, from the follower's own address: it is refused while the
-/// connections are held, knows that nothing was sent, and recovers when the
-/// handshakes run out of time.
+/// The same, from the follower's own address: a new connection is refused
+/// while its source's places are held, the follower knows that nothing was
+/// sent, and it gets through once the silent connections are let go, after
+/// [`Limits::hello`].
 #[tokio::test]
 async fn a_full_source_is_refused_before_anything_is_sent_and_then_recovers() {
     let limits = Limits {
-        per_source: 3,
-        handshake: Duration::from_millis(1_500),
+        pending_per_source: 3,
+        hello: Duration::from_millis(800),
         ..Limits::default()
     };
     let s = setup(&["follower-a"], limits).await;
@@ -1138,26 +1214,28 @@ async fn a_full_source_is_refused_before_anything_is_sent_and_then_recovers() {
     let route = s.follower("follower-a");
     let (kind, message) = failure(&route, &transfer(1, 0)).await;
     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     // The client still holds its ends: the listener let go of them.
     admitted(&route, &transfer(1, 0)).await;
     drop(held);
 }
 
+/// New connections are limited by rate. A follower needs one, and then sends
+/// on it.
 #[tokio::test]
 async fn new_connections_are_limited_by_rate() {
     let mut limits = Limits::default();
-    limits.rate.source_burst = 4;
+    limits.rate.source_burst = 2;
     limits.rate.source_per_second = 0;
     let s = setup(&["follower-a"], limits).await;
-    let route = s.follower("follower-a");
-    // The network check, and three transactions.
-    for nonce in 0..3 {
-        admitted(&route, &transfer(1, nonce)).await;
+    for (nonce, route) in (0..2).map(|n| (n * 10, s.follower("follower-a"))) {
+        for n in nonce..nonce + 10 {
+            admitted(&route, &transfer(1, n)).await;
+        }
     }
-    let (kind, message) = failure(&route, &transfer(1, 3)).await;
+    let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 20)).await;
     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
-    assert_eq!(s.producer.submissions(), 3);
+    assert_eq!(s.producer.submissions(), 20);
 }
 
 /// One certificate used from many places shares one limit, and is told that
@@ -1190,7 +1268,7 @@ async fn one_follower_is_limited_after_its_handshake() {
 async fn an_unfinished_request_is_dropped() {
     let limits = Limits {
         per_follower: 1,
-        exchange: Duration::from_millis(1_000),
+        request: Duration::from_millis(1_000),
         ..Limits::default()
     };
     let s = setup(&["follower-a"], limits).await;
@@ -1209,4 +1287,343 @@ async fn an_unfinished_request_is_dropped() {
     let closed = tokio::time::timeout(Duration::from_secs(10), closed).await;
     assert!(closed.is_ok(), "the connection was kept");
     admitted(&s.follower("follower-a"), &transfer(1, 0)).await;
+}
+
+// ── SEC-01: budgets and persistent connections ───────────────────────
+
+impl Setup {
+    /// A route that goes through `link`, to count and cut its connections.
+    fn route_through(&self, link: &Link, timeout_ms: u64) -> Forwarder {
+        let mut file = self.files.endpoint("follower-a", link.address.port());
+        // By address: Windows tries "localhost" on IPv6 first, and waits.
+        file["url"] = json!(format!("https://{}", link.address));
+        let path = self.files.write("endpoint-link.json", &file.to_string());
+        Self::route(ProducerEndpoint::load(&path, &[]).unwrap(), timeout_ms)
+    }
+}
+
+/// A connected follower forwards on the connections it has: 60 transactions,
+/// one after another and then 20 at once, take at most four connections, and
+/// so at most four handshakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_reuses_a_few_connections() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let link = link(s.address).await;
+    let route = Arc::new(s.route_through(&link, 5_000));
+    for nonce in 0..40 {
+        admitted(&route, &transfer(1, nonce)).await;
+    }
+    assert_eq!(
+        link.opened.load(Ordering::SeqCst),
+        1,
+        "one connection, reused"
+    );
+    let sends: Vec<_> = (40..60)
+        .map(|nonce| {
+            let route = Arc::clone(&route);
+            tokio::spawn(
+                async move { route.submit(&transfer(1, nonce).0, &transfer(1, nonce).1).await },
+            )
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for send in sends {
+        answers.push(send.await.unwrap());
+    }
+    // Admission takes nonces in order, so some may be refused as too early:
+    // what matters here is the connections.
+    assert!(answers.iter().any(Result::is_ok));
+    let opened = link.opened.load(Ordering::SeqCst);
+    assert!(
+        opened <= crate::backend::forwarder::MAX_SECURE_CONNECTIONS,
+        "{opened} connections"
+    );
+}
+
+/// The pending budget: four places for one source, and no more.
+#[tokio::test]
+async fn one_source_has_four_pending_places() {
+    let limits = Limits {
+        hello: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let mut held = idle("127.0.0.1", s.address, limits.pending_per_source).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The fifth is closed at once, unread.
+    let mut fifth = TcpStream::connect(s.address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), fifth.read(&mut byte)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "the fifth was kept: {read:?}"
+    );
+    // One of the four goes, and a new one takes its place.
+    held.pop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut again = TcpStream::connect(s.address).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_millis(500), again.read(&mut byte)).await;
+    assert!(read.is_err(), "a free place was refused: {read:?}");
+}
+
+/// A client that says nothing is let go after `hello`; one that begins and
+/// does not finish its handshake, after `handshake`.
+#[tokio::test]
+async fn a_silent_or_slow_handshake_is_let_go() {
+    let limits = Limits {
+        hello: Duration::from_millis(300),
+        handshake: Duration::from_millis(900),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let started = std::time::Instant::now();
+    let mut silent = TcpStream::connect(s.address).await.unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), silent.read_to_end(&mut rest)).await;
+    let silent_for = started.elapsed();
+    assert!(silent_for < Duration::from_millis(900), "{silent_for:?}");
+
+    let started = std::time::Instant::now();
+    let mut slow = TcpStream::connect(s.address).await.unwrap();
+    // The first bytes of a TLS record, and nothing more.
+    slow.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), slow.read_to_end(&mut rest)).await;
+    let slow_for = started.elapsed();
+    assert!(
+        slow_for >= Duration::from_millis(800) && slow_for < Duration::from_millis(2_000),
+        "{slow_for:?}"
+    );
+}
+
+/// The established budget: one certificate holds at most `per_follower`
+/// connections, and all followers together at most `established`. Past that a
+/// node is told that nothing was admitted, and others keep their places.
+#[tokio::test]
+async fn established_places_are_bounded_per_follower_and_in_all() {
+    let limits = Limits {
+        established: 3,
+        per_follower: 2,
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a", "follower-b"], limits).await;
+    let tls = |name| raw_tls(&s.files, Some(name), "producer", TLS13);
+    let mut held = Vec::new();
+    for (name, nonce) in [("follower-a", 0), ("follower-a", 1)] {
+        let mut stream = s.open(tls(name)).await;
+        let answer = send_on(&mut stream, &transfer(1, nonce)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        held.push(stream);
+    }
+    let mut third = s.open(tls("follower-a")).await;
+    let answer = send_on(&mut third, &transfer(1, 2)).await;
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("producer_error"), "{answer}");
+    let mut other = s.open(tls("follower-b")).await;
+    let answer = send_on(&mut other, &transfer(1, 2)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut fourth = s.open(tls("follower-b")).await;
+    let answer = send_on(&mut fourth, &transfer(1, 3)).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 503"),
+        "all three places are held: {answer}"
+    );
+    // A place given back is taken again.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut next = s.open(tls("follower-a")).await;
+    let answer = send_on(&mut next, &transfer(1, 3)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(s.producer.submissions(), 4);
+}
+
+/// A connection that carries nothing for `idle` ends; the follower opens a new
+/// one by itself, and nothing is lost or sent twice.
+#[tokio::test]
+async fn an_idle_connection_ends_and_the_follower_reconnects() {
+    let limits = Limits {
+        idle: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let link = link(s.address).await;
+    let route = s.route_through(&link, 5_000);
+    admitted(&route, &transfer(1, 0)).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    admitted(&route, &transfer(1, 1)).await;
+    assert_eq!(link.opened.load(Ordering::SeqCst), 2);
+    assert_eq!(s.producer.submissions(), 2);
+}
+
+/// A connection reaches `max_age` while a follower sends all the time: its next
+/// answer says that it ends, and the next request uses a new connection. No
+/// request crosses the closing, so none is reported in doubt.
+#[tokio::test]
+async fn a_connection_that_reaches_its_age_ends_between_requests() {
+    let limits = Limits {
+        max_age: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let link = link(s.address).await;
+    let route = s.route_through(&link, 5_000);
+    let started = std::time::Instant::now();
+    let mut nonce = 0;
+    while started.elapsed() < Duration::from_millis(2_200) {
+        admitted(&route, &transfer(1, nonce)).await;
+        nonce += 1;
+        if nonce % 32 == 0 {
+            s.producer.next_block().await;
+        }
+    }
+    let opened = link.opened.load(Ordering::SeqCst);
+    // Renewed, at least once, and not for every request.
+    assert!(
+        (2..=8).contains(&opened),
+        "{opened} connections for {nonce} requests"
+    );
+    assert_eq!(s.producer.submissions(), nonce as usize);
+}
+
+/// A5. A follower taken off the list loses its open connections within a
+/// second, idle ones included, and the next request, if any, is refused.
+#[tokio::test]
+async fn a_withdrawal_closes_open_connections() {
+    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
+    let tls = |name| raw_tls(&s.files, Some(name), "producer", TLS13);
+    let mut withdrawn = s.open(tls("follower-a")).await;
+    let mut kept = s.open(tls("follower-b")).await;
+    for (stream, nonce) in [(&mut withdrawn, 0), (&mut kept, 1)] {
+        let answer = send_on(stream, &transfer(1, nonce)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+    let changed = std::time::Instant::now();
+    s.relist(&["follower-b"]).await;
+    let mut rest = Vec::new();
+    let closed =
+        tokio::time::timeout(Duration::from_secs(5), withdrawn.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the connection was kept");
+    let after = changed.elapsed();
+    assert!(after < Duration::from_secs(1), "closed after {after:?}");
+    // The other follower's connection is untouched.
+    let answer = send_on(&mut kept, &transfer(1, 2)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(s.producer.submissions(), 3);
+}
+
+/// A request that hangs in admission has no answer past `request`: the
+/// connection ends, and the follower reports an unknown outcome, never a
+/// refusal. A request that is merely slow is still answered.
+#[tokio::test]
+async fn a_request_that_hangs_is_cut_and_its_outcome_is_unknown() {
+    let limits = Limits {
+        request: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let route = s.follower("follower-a");
+    admitted(&route, &transfer(1, 0)).await;
+    s.producer.silent.store(true, Ordering::SeqCst);
+    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    assert_eq!(kind, SubmitFailure::OutcomeUnknown, "{message}");
+    assert_eq!(s.producer.submissions(), 2, "it reached admission");
+    s.producer.silent.store(false, Ordering::SeqCst);
+    // Sent again: the same answer as for a pending transaction.
+    admitted(&route, &transfer(1, 1)).await;
+    assert_eq!(s.producer.next_block().await.len(), 2);
+}
+
+/// The producer restarts: the follower's kept connection is gone. The next
+/// submission never says that something was admitted when it was not, and once
+/// the producer is back, forwarding works with no action.
+#[tokio::test]
+async fn a_kept_connection_survives_nothing_but_a_restart_is_recovered() {
+    let files = Files::new();
+    let path = files.write(
+        "listener.json",
+        &files.listener(&["follower-a"]).to_string(),
+    );
+    let load = || ListenerConfig::load(&path, &[]).unwrap();
+    let producer = producer();
+    let machine = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (config, node) = (load(), producer.clone());
+    let address = machine
+        .spawn(async move {
+            let listener = TcpListener::bind(config.listen).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(run(listener, config, Limits::default(), node));
+            address
+        })
+        .await
+        .unwrap();
+    let s = Setup {
+        files,
+        producer: producer.clone(),
+        address,
+    };
+    let route = s.follower("follower-a");
+    admitted(&route, &transfer(1, 0)).await;
+    machine.shutdown_background();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    assert!(
+        [SubmitFailure::NotDelivered, SubmitFailure::OutcomeUnknown].contains(&kind),
+        "{kind:?}: {message}"
+    );
+    assert_eq!(producer.submissions(), 1);
+    let listener = rebind(address).await;
+    tokio::spawn(run(listener, load(), Limits::default(), producer.clone()));
+    admitted(&route, &transfer(1, 1)).await;
+    assert_eq!(producer.next_block().await.len(), 2);
+}
+
+/// A connection is cut while it is idle, with no word to the follower: the next
+/// submission either goes through on a new connection, or is reported as not
+/// delivered or unknown. Nothing is admitted twice.
+#[tokio::test]
+async fn an_idle_connection_cut_by_the_network_is_replaced() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let link = link(s.address).await;
+    let route = s.route_through(&link, 5_000);
+    admitted(&route, &transfer(1, 0)).await;
+    link.cut.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let tx = transfer(1, 1);
+    match route.submit(&tx.0, &tx.1).await {
+        Ok(_) => {}
+        Err(e) => {
+            let kind = e.submit_failure();
+            assert!(
+                [SubmitFailure::NotDelivered, SubmitFailure::OutcomeUnknown].contains(&kind),
+                "{kind:?}: {e}"
+            );
+            admitted(&route, &tx).await;
+        }
+    }
+    assert_eq!(s.producer.next_block().await.len(), 2);
+}
+
+/// The list is read by one task. A list that cannot be read accepts no one
+/// within `list_poll`; once it can be read again, the follower is back, with no
+/// restart.
+#[tokio::test]
+async fn the_list_is_followed_as_the_file_changes() {
+    let limits = Limits {
+        list_poll: Duration::from_millis(100),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let route = s.follower("follower-a");
+    admitted(&route, &transfer(1, 0)).await;
+    s.files.write("listener.json", "{");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (kind, message) = failure(&route, &transfer(1, 1)).await;
+    assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
+    s.relist(&["follower-a"]).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    admitted(&route, &transfer(1, 1)).await;
+    assert_eq!(s.producer.submissions(), 2);
 }

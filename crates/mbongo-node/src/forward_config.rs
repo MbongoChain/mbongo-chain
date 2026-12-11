@@ -94,7 +94,7 @@ struct EndpointFile {
 }
 
 /// The nodes a producer accepts, by certificate.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Followers(Vec<(Fingerprint, String)>);
 
 impl Followers {
