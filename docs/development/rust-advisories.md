@@ -160,6 +160,50 @@ and that is unchanged:
 Still open, and still `lock-only`: `quinn-udp` 0.5.14 (RUSTSEC-2026-0538) and `libp2p-quic` 0.10.3
 (RUSTSEC-2026-0525). This change does not enable QUIC, and it accepts no risk.
 
+## Resolved 2026-12-10
+
+Three versions in `Cargo.lock` (SEC-DEP-3). These findings were never in the register: they were
+published to RustSec after its last update, and the run of 2026-12-09 on pull request #303 reported
+them as new. They were on `dev` `706fff4d` as well. No `Cargo.toml` changes.
+
+| Package | Change | Findings cleared |
+|---|---|---|
+| `serde_json` | 1.0.145 → 1.0.157 | RUSTSEC-2026-0649, 0650, 0659 |
+| `snow` | 0.9.6 → 0.9.7 | RUSTSEC-2026-0626 |
+| `pin-project-lite` | 0.2.16 → 0.2.19 | 0.2.16 was yanked; not a vulnerability |
+
+| Advisory | Reachability here, before the update |
+|---|---|
+| RUSTSEC-2026-0650 | On the path used. `axum` 0.7.9 turns on the `raw_value` feature, and the node's JSON-RPC handler parses each request body as a `serde_json::Value`. The advisory's example payload fits under the 2 MiB body limit |
+| RUSTSEC-2026-0649 | Needs a `RawValue` read from a `Map`. No workspace crate names `RawValue` |
+| RUSTSEC-2026-0659 | Needs a map with `bool` keys read from JSON text. None found in the workspace |
+| RUSTSEC-2026-0626 | On the path used: the Noise handshake of `libp2p-noise`. The advisory needs a failed handshake message to be retried. `libp2p-noise` 0.44.0 returns the failure as an error, and no retry was found in its source |
+
+- One package joins `Cargo.lock`: `zmij` 1.0.23, which `serde_json` uses in place of `ryu` to print
+  floats. `ryu` stays, for `serde_urlencoded`. 549 → 550 packages.
+- `serde_json` 1.0.157 and `zmij` 1.0.23 declare Rust 1.71, `pin-project-lite` 0.2.19 declares 1.37,
+  and `snow` 0.9.7 declares none. The check on 1.85 is the evidence for all four.
+- Hashes, signatures and the wire use SCALE, not JSON. `Cargo.lock` keeps format version 3.
+
+## Recorded 2026-12-10
+
+RUSTSEC-2026-0620, `curve25519-dalek` 4.1.3: wrong results from scalar multiplication in the AVX-512
+backend. It stays `open`, and it is **not accepted**.
+
+- **When it applies:** in 4.1.3 the backend is compiled only by a nightly compiler (its `build.rs`
+  sets `cfg(nightly)` from the compiler's channel), and then chosen at run time on an x86-64 CPU with
+  `avx512ifma` and `avx512vl`.
+- **Here:** CI, the `Dockerfile` and the development binaries pin stable 1.94.0, and the minimum
+  version check pins 1.85.0. No file sets a `curve25519_dalek_backend` override. Those builds do
+  not contain the backend.
+- **What remains:** nothing stops someone from building a node with nightly. On such a CPU it could
+  refuse a valid signature made under a chosen key, and so disagree with other nodes about a block.
+  Until this is fixed, build nodes with a stable compiler only.
+- **Fix:** 5.1.0, which declares Rust 1.85.0. It is a major version that `ed25519-dalek` 2,
+  `x25519-dalek` 2, `snow` 0.9 and `libp2p` 0.53 do not accept. It belongs with the planned `libp2p`
+  upgrade and the move to `ed25519-dalek` 3, as its own reviewed change: it touches signature
+  verification, so it needs the strict-signature vectors as evidence.
+
 ## Baseline
 
 Recorded on 2026-11-06, from `dev` `4502d0c2`, with `cargo-audit` 0.22.2: 617 packages, 59
