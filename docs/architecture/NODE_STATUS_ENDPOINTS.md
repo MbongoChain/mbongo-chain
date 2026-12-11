@@ -63,11 +63,11 @@ for everyone is not in it.
 | `pending` | It is in this node's mempool. Producer only | That it will be included |
 | `forwarded` | The producer admitted it, or had it in a block already, at `forwarded_at` | That it still holds it. It may have dropped it or restarted since |
 | `outcome_unknown` | It was sent, and the answer was lost, proved nothing, or has not come yet | **Whether it was admitted.** It may still be included |
-| `forward_failed` | No attempt through this node was admitted. `reason` is the class of the last one | Anything about attempts through other nodes |
+| `forward_failed` | No attempt **that this node remembers** was admitted. `reason` is the class of the last one | Anything about attempts through other nodes, or before this one restarted or forgot. A client that once read `outcome_unknown` keeps that doubt, whatever it reads here later |
 | `evicted` | It left this node's mempool and was not in a block. `reason` says why | That it can never be included. It can be submitted again, here or elsewhere |
 | `unknown` | Nothing | That it does not exist. See below |
 
-**A doubt is never erased.** If one attempt ended with no way to know, the status stays `outcome_unknown`,
+**A later failure never erases a doubt.** While this node remembers it: if one attempt ended with no way to know, the status stays `outcome_unknown`,
 whatever later attempts did, until the producer has it or the block arrives. A later `not_delivered` is
 about the later attempt only.
 

@@ -167,7 +167,7 @@ pub struct TransactionStatus {
     /// mempool, which is no promise of inclusion. `forwarded`: the producer
     /// had it at `forwarded_at`, and may have dropped it since.
     /// `outcome_unknown`: it was sent, and the producer may or may not have it.
-    /// `forward_failed`: no attempt through this node was admitted.
+    /// `forward_failed`: no attempt that this node remembers was admitted.
     /// `evicted`: it left this node's mempool and was not in a block.
     /// `unknown`: this node knows nothing of it, which is not proof that it
     /// does not exist.
