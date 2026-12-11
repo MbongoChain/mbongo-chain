@@ -31,7 +31,7 @@ cargo build --release -p mbongo-node      # Rust 1.85 or later
 ./target/release/mbongo-node --version
 ```
 
-Windows and Linux are both tested. The node needs no other service: storage is RocksDB, in its data directory.
+CI tests the node on Linux. It builds and runs on Windows, where CI tests only the compute crate. The node needs no other service: storage is RocksDB, in its data directory.
 
 ## 3. Configure
 
@@ -56,23 +56,30 @@ mbongo-node --genesis network.json --producer --producer-key-file authority.key 
 ```
 
 - `authority.key` holds the authority's 32-byte Ed25519 seed as 64 hex characters. On Unix the node refuses
-  it if anyone but its owner can read it. **On Windows nothing checks: restrict it yourself.**
+  it if its group or others have any permission on it, write included: use `chmod 600`. **On Windows nothing checks: restrict it yourself.**
 - The node refuses to start if that key is not the genesis authority.
-- **At start it waits** until peers have answered and it has caught up (RFC 0006 §3). If it is the first node of
-  a new network, with no peer, start it once with `--producer-start-alone <height>`, where the height is its
-  local one, 0 for a new directory. Never put that flag in a script that runs again.
+- **At start it waits** until peers have answered and it has caught up (RFC 0006 §3). A producer with no peer, the
+  first node of a new network or one restarted alone, starts with `--producer-start-alone <height>`, where the
+  height is its local one, 0 for a new directory. The flag is for that one start: never put it in a script that
+  runs again.
 
 ### 3.3 Follower
 
 ```bash
-mbongo-node --genesis network.json --bootnodes /ip4/10.0.0.1/tcp/30333 \
+mbongo-node --genesis network.json --bootnodes /ip4/127.0.0.1/tcp/30333 \
+  --rpc-port 9945 --rest-port 8081 --p2p-port 30334 \
   --producer-rpc-url http://127.0.0.1:9944/rpc --data-dir follower-data
 ```
+
+On `dev` a forwarding follower shares the producer's machine, so it needs ports of its own: `--rpc-port`,
+`--rest-port` and `--p2p-port`. The addresses they bind are `--rpc-host`, `--rest-host` and `--p2p-host`. The
+start banner prints `P2P: 0.0.0.0:<port>` whatever `--p2p-host` says.
 
 - `--bootnodes`: the producer's P2P address, or any other node's. They are dialled again whenever not connected.
 - `--node-key-file`: a stable P2P identity, needed if others pin it with `/p2p/<id>` in their bootnodes.
 - `--producer-rpc-url`: where submitted transactions go. **Loopback only on `dev`:** the follower must be on the
-  producer's machine. Without the flag, a follower refuses every submission, as `no_route`. Forwarding across
+  producer's machine. Without the flag, a follower refuses every well-formed submission, as `no_route`. A malformed or badly signed one
+  is `invalid`, and one already in a block returns its hash. Forwarding across
   machines is section 11, and is not merged.
 
 ### 3.4 Ports
@@ -84,7 +91,9 @@ mbongo-node --genesis network.json --bootnodes /ip4/10.0.0.1/tcp/30333 \
 | REST, 8080 | `127.0.0.1` | Reads and status | This machine, or a monitoring host you trust |
 
 **Keep a producer's RPC on loopback.** It has no authentication, and anyone who reaches it can make the node
-produce a block or submit transactions. `dev` does not stop you from binding it elsewhere: a check that
+produce a block or submit transactions. **Loopback is not enough on a machine with a browser:** the RPC accepts
+requests from any web origin, so a page open in a browser on that machine can call it. Run a producer on a machine
+where nobody browses. `dev` does not stop you from binding it elsewhere: a check that
 refuses that outside `--dev` comes with #309, which is not merged.
 
 - mDNS discovery is on by default and advertises the node on every interface. On a network you do not fully
@@ -93,12 +102,16 @@ refuses that outside `--dev` comes with #309, which is not merged.
 
 ## 4. Start and stop
 
-- **Start:** the node prints its protocol, genesis, `chain_id`, ports and `PeerId`, then `Node started.` Any error
-  in its flags, its genesis or its data directory stops it **before** it opens the network.
+- **Start:** the node prints its protocol, genesis, `chain_id`, ports and `PeerId`, then `Node started.` An error in
+  its genesis, its data directory or most flags stops it **before** it opens the network. Two do not: **an invalid
+  `--bootnodes` address is printed and skipped,** and **an RPC or REST port that cannot be bound** is reported
+  after `Node started.`, and the process then exits with status 0. Check the log, not only the exit status.
 - **Stop:** `Ctrl+C`, or `SIGTERM`. A block is written in one atomic batch: a crash leaves the old height or the
   new one. On a producer each block is synced to disk before it is announced. **A follower's last blocks are
   not:** after a power cut it may be a few blocks behind, and catches up from its peers.
-- **Restart:** with the same flags, minus `--producer-start-alone`. Peers reconnect by themselves.
+- **Restart:** with the same flags, minus `--producer-start-alone`. Peers reconnect by themselves. **A producer that
+  restarts with no peer answering waits with no time limit.** If it is alone, it needs `--producer-start-alone`
+  with its current local height again, for that start only.
 - **Reset:** stop the node and start it on a new, empty data directory. Pending transactions are never kept
   across a restart.
 
@@ -110,7 +123,7 @@ On the REST port. All four are read-only, and describe **this node only**. The c
 | Endpoint | Use it for | Note |
 |---|---|---|
 | `GET /health` | Restart the process if it does not answer | Checks nothing else |
-| `GET /ready` | Send traffic to the node, or not | `503` with a reason: `catching_up`, `production_stopped`, `operator_needed`, `no_peers`, `storage` |
+| `GET /ready` | On a producer, send traffic or not. **On a follower it only says a peer is connected,** of any network, and nothing about forwarding: watch `accepts_transactions` and `forwards` in `/status` | `503` with a reason: `catching_up`, `production_stopped`, `operator_needed`, `no_peers`, `storage` |
 | `GET /status` | Dashboards | Height, head, peers, mempool, counters |
 | `GET /transactions/{hash}/status` | Follow a submission | Section 6 |
 
@@ -126,7 +139,8 @@ included.
 
 | `error.data.kind` | Nothing was admitted | What to do |
 |---|---|---|
-| `invalid`, `rejected` | Yes | Fix the transaction. `rejected` names the expected nonce |
+| `invalid` | Yes | Fix the transaction |
+| `rejected` | Yes | Depends: a wrong nonce or balance means fix it; a full mempool, or 64 pending from one sender, means send it again later. On the producer a bad signature is `rejected` too. The nonce expected is given for nonce errors only. The message is text, not a contract |
 | `no_route`, `misrouted` | Yes | Fix the node's configuration |
 | `not_delivered`, `producer_error` | Yes | Send it again later |
 | `already_included` | It is in a block | Nothing: it succeeded |
@@ -142,12 +156,13 @@ node remembers of transactions it does not hold is lost when it restarts.
 
 ## 7. Resource protection
 
-These are constants. Changing them means building the node.
+The mempool and forwarding limits are flags, named below. The others are constants: changing them means building the
+node.
 
 | Where | Limit |
 |---|---|
 | Mempool | `--mempool-max-pending`, 8192 by default, and 64 per sender. Pending transactions expire after `--mempool-ttl-secs`, 3600 by default |
-| P2P connections | 64 inbound and 16 outbound established, 32 pending, 8 per IP address, 2 per peer |
+| P2P connections | 64 inbound and 16 outbound established; 32 inbound and 16 outbound pending; 8 inbound per IP address, **loopback included,** so peers on one host share them; 2 per peer |
 | P2P traffic | Rates of new connections and of requests per peer and in all. Frames of at most 16 MiB |
 | Forwarding | 32 transactions in flight per follower, a time limit per transaction (`--forward-timeout-ms`, 5000 by default), no retry |
 | RPC and REST | **No limit on requests, and no authentication.** Keep them on loopback, or behind something that has both |
@@ -156,7 +171,8 @@ These are constants. Changing them means building the node.
 
 - `RUST_LOG` chooses what is written, as `env_logger` reads it: `RUST_LOG=info` for operations,
   `RUST_LOG=info,mbongo_network=debug` to look at P2P. With nothing set, only errors are written.
-- Once a minute, a P2P summary line gives connections and refusals.
+- At `info`, a P2P summary line gives connections and refusals once a minute, when they changed. With nothing set it
+  never appears.
 - **Debug levels write a lot.** Do not leave them on.
 - Logs hold addresses, peer ids, hashes and heights. They must not hold a key. If you find one, report it privately
   (section 12).
@@ -169,14 +185,15 @@ These are constants. Changing them means building the node.
 |---|---|
 | A node does not start | Read its last lines: it names the flag, the file or the directory |
 | "belongs to chain …" | The data directory is of another network. Use a new one |
-| Producer: `catching_up` that lasts | No peer answers. Check the network. A first node alone needs `--producer-start-alone` once |
+| Producer: `catching_up` that lasts | No peer answers. Check the network. A producer alone needs `--producer-start-alone` with its current height, for that start |
 | Producer: `operator_needed` | A block signed by the authority cannot be applied. Find its source, stop it, and restart the producer (RFC 0006 §3, Recovery) |
 | Follower: `no_peers` | Check `--bootnodes` and the firewall |
 | Follower behind | It catches up by itself, with backoff. Compare `height` with the producer |
 | A submission `outcome_unknown` | Section 6 |
 | Disk full | Stop the node, free space, restart. A producer that cannot write stops producing |
 
-The restarts that are tested are in the restart matrix of `DEVNET_V0.4_OPERATIONS.md`.
+The restart matrix of `DEVNET_V0.4_OPERATIONS.md` predates the producer's start gate: it does not test the
+restarts described here.
 
 ## 10. Known limits of the MVP
 
@@ -203,8 +220,8 @@ certificates.** A follower uses `--producer-endpoint <file>` instead of `--produ
 **Certificates.** Each node makes its own key and certificate with `openssl`, and the key never leaves the
 machine. Operators exchange the certificates, and check each SHA-256 by another channel, such as a call.
 
-**Rotation.** Adding or replacing a certificate needs a restart of the producer, except behind a private
-authority. A producer's certificate is replaced in steps: followers trust the new one beside the old, then the
+**Rotation.** Adding or replacing a follower's certificate needs a restart of the producer, except behind a
+private authority, and of that follower. Replacing the producer's certificate needs a restart of every follower. A producer's certificate is replaced in steps: followers trust the new one beside the old, then the
 producer switches, then followers drop the old one.
 
 **Revocation.** Remove the follower from the list and replace the file in one step. A connection that is open is
@@ -225,7 +242,7 @@ What it would change for an operator:
 | Connections of a follower | One for each transaction | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
 | Before authentication | 128 places, 48 for one source address | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it |
 | After authentication | Shared with the above | **80 places of their own, 8 for one follower** |
-| A follower withdrawn | Refused at its next request | Its connections are **closed within 250 ms** |
+| A follower withdrawn | Refused at its next request | The list is read every 250 ms; its idle connections then close, and a request already running may finish, within 15 s |
 | A connection's life | One request | Idle at most 60 s, and renewed after 10 minutes, so an expired certificate is noticed |
 
 **Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
