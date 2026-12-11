@@ -6,6 +6,8 @@
 **Authority it does not hold:** every normative document keeps its authority. Protocol
 facts stay in the protocol lock and the RFCs. See [`INDEX.md`](../INDEX.md).
 **Progress and decisions:** the master EPIC, #209.
+**Scope change:** on 2026-12-11 the wallet, the keystore and the faucet were deferred. AC2 and
+AC3 are deferred and **not met**, and AC4 was revised (section 6.0).
 **History:** [`DEVELOPMENT_HISTORY.md`](../DEVELOPMENT_HISTORY.md).
 
 "MVP v0.2" is a **product** version. It is not protocol v0.2, nor the
@@ -13,8 +15,13 @@ facts stay in the protocol lock and the RFCs. See [`INDEX.md`](../INDEX.md).
 
 ## 1. Objective
 
-One private network on which someone other than its authors can hold test MBO, send
-it, run a generic compute job, and verify the result independently.
+One private network on which a test transaction sent to any node reaches the producer and
+is included everywhere, and on which someone other than its authors can run a generic
+compute job and verify the result independently.
+
+Until 2026-12-11 the objective also had that person hold and send test MBO from their own
+wallet. That part is deferred (section 6.0). Test transactions use the existing development
+identities, whose keys are public.
 
 The compute layer is ahead of the chain beneath it. MVP v0.2 closes that gap and
 nothing else.
@@ -22,7 +29,8 @@ nothing else.
 | User | Can do |
 |---|---|
 | Network operator | Define a genesis, start authenticated nodes, reset and recover |
-| Wallet user | Create a key, get test MBO, send it, verify a balance |
+| Test operator | Send a test transaction from a development identity through any node, verify it and the balances |
+| Wallet user | **Deferred** (2026-12-11): create a key, get test MBO, send it, verify a balance |
 | Compute client | Pay nothing, submit a generic job, verify a T1 receipt |
 | Provider | Run the existing contained service against this network |
 
@@ -32,13 +40,15 @@ nothing else.
 |---|---|---|
 | **S0** (#204) | Native balance conservation, with invariant tests. Details stay in private security tracking | Prepared now. Merges under RFC 0006, once accepted |
 | **S1** (#205) | RFC 0006 and its implementation: `chain_id`, configurable genesis, signed blocks, state commitment | RFC accepted, S0 merged |
-| **S2** (#206) | Test MBO through genesis, a wallet CLI, SDK transfers, a faucet | RFC 0006 accepted. Key handling can start earlier |
+| **S2** (#206) | Test MBO through genesis: delivered by S1. **Wallet CLI, keystore and faucet: deferred** (2026-12-11). SDK transfers: not started, and needed by no criterion in force | The deferred part waits for an approved post-quantum architecture (section 8.1) |
 | **S3** (#207) | Transaction forwarding to the producer, mempool and peer limits, sync recovery, release binaries, operator guide | S0 merged. Preparation can start earlier. Blocks signed by S1 for its final tests |
-| **S4** (#208) | End-to-end acceptance and release | S1, S2, S3 |
+| **S4** (#208) | End-to-end acceptance and release, against the criteria in force | S1, S3 |
 
 ```text
-RFC 0006 accepted ──> S0 merged ──> S1 implemented ──┬──> S2 ──┐
-                         └─────────────> S3 ─────────┴─────────┴──> S4
+RFC 0006 accepted ──> S0 merged ──> S1 implemented ──┐
+                         └─────────────> S3 ─────────┴──> S4
+
+S2, wallet, keystore and faucet: deferred, after an approved post-quantum architecture
 ```
 
 ## 3. Reusable components
@@ -67,7 +77,11 @@ RFC 0006 accepted ──> S0 merged ──> S1 implemented ──┬──> S2 �
 
 - **Private network:** known operators. No public endpoint and no value at risk.
 - **One authority** in this MVP. If it stops, the chain stops.
-- **Test keys and test MBO only.** Wallet keys are protected for a test network.
+- **Test keys and test MBO only.** The development identities are public keys: anyone can sign
+  for them. This MVP delivers no wallet and no key storage, and claims no custody of MBO.
+- **Signature checks are unchanged and mandatory.** Every transaction, receipt and block is
+  verified as RFC 0006 requires. Ed25519 serves this controlled test network. It is not
+  presented as the final cryptographic architecture (#248).
 - **A client trusts its node** about inclusion.
 - **Evidence stops at T1.** Provider honesty is not verified.
 - **Unchanged limits:** no isolation on Windows, no complete network or IPC isolation,
@@ -80,9 +94,9 @@ All from a clean setup, on a multi-node private devnet, with synthetic fixtures.
 | # | Criterion |
 |---|---|
 | AC1 | A network starts from a genesis file, with its own `chain_id` |
-| AC2 | Two wallets are created, with keys encrypted at rest |
-| AC3 | A wallet gets test MBO from the faucet, within its limit |
-| AC4 | It transfers test MBO to the other wallet, through a follower |
+| AC2 | **DEFERRED, NOT MET** (2026-12-11). Two wallets are created, with keys encrypted at rest |
+| AC3 | **DEFERRED, NOT MET** (2026-12-11). A wallet gets test MBO from the faucet, within its limit |
+| AC4 | **Revised** (2026-12-11). A transfer signed with an existing development identity and submitted to a follower reaches the producer and is included. On a follower with no route to the producer, the same submission fails explicitly and is not retained |
 | AC5 | Inclusion is in a block signed by the authority, and is verified on every node |
 | AC6 | Balances and the transaction are verified independently, and total supply is unchanged |
 | AC7 | A forged block, and a transaction signed for another network, are refused |
@@ -90,6 +104,23 @@ All from a clean setup, on a multi-node private devnet, with synthetic fixtures.
 | AC9 | Node, provider and follower restarts recover, with state agreeing on all nodes |
 | AC10 | A clean devnet comes up from published artifacts, following the guide alone |
 | AC11 | All existing conformance, containment, transport and replay checks pass |
+
+### 6.0 Criteria changed on 2026-12-11
+
+**In force for the release:** AC1 and AC4 to AC11, nine criteria. **Deferred:** AC2 and AC3.
+
+| # | Text until 2026-12-11 | Now |
+|---|---|---|
+| AC2 | Two wallets are created, with keys encrypted at rest | Deferred. Not met, not waived, and not to be reported as passed |
+| AC3 | A wallet gets test MBO from the faucet, within its limit | Deferred, on the same terms |
+| AC4 | It transfers test MBO to the other wallet, through a follower | Revised: an existing development identity signs, and no wallet is needed. The submission still goes through a follower |
+
+- **What AC4 no longer shows:** that a person can create, protect and use their own key. Nothing
+  in this MVP shows that.
+- **What is not relaxed:** AC5 to AC7 still require authenticated blocks, independent
+  verification, an unchanged total supply, and the refusal of forged blocks and of
+  transactions signed for another network.
+- A release statement names AC2 and AC3 as deferred, and says that the network has no wallet.
 
 ### 6.1 Monetary conventions
 
@@ -162,8 +193,9 @@ built in S4 (#208). It needs no protocol change and no new RPC method.
 
 Per [`ENGINEERING_EVIDENCE.md`](../ENGINEERING_EVIDENCE.md): CI bound to the exact SHA, PR
 and push CI reported separately, skipped jobs named, committed identity proven from Git
-objects, cardinality stated before comparing. Plus a transcript of AC1 to AC10 from a
-clean machine, artifact hashes, the protocol lock for v0.5, and stated limits.
+objects, cardinality stated before comparing. Plus a transcript of AC1 and AC4 to AC10 from
+a clean machine, artifact hashes, the protocol lock for v0.5, and stated limits. The stated
+limits list AC2 and AC3 as deferred.
 
 ## 8. Exclusions
 
@@ -173,6 +205,16 @@ VM, transaction gossip unless S3 proves it necessary, and paid P3-D deployment.
 Also excluded, by decision of 2026-11-07: monetary issuance, burn, treasury, rewards and
 fees.
 
+### 8.1 Deferred on 2026-12-11
+
+The wallet, the `mbongo-keystore:v1` format
+([design](../architecture/WALLET_KEYSTORE_V1.md), still proposed) and the faucet are deferred,
+not cancelled. Implementing any of them needs, first, a post-quantum cryptographic
+architecture approved by the maintainer. The research is #248, and it approves nothing yet.
+
+This MVP therefore claims no production-ready custody of MBO, no public monetary network and
+no post-quantum protection.
+
 ## 9. Approval gates
 
 | Gate | Decision | Who |
@@ -181,8 +223,8 @@ fees.
 | G1 | RFC 0006: `READY_FOR_REVIEW`, then acceptance after cooling and adversarial review | Maintainer, under the process |
 | G2 | S0: the prepared correction, reviewed privately, merged under the accepted RFC | Maintainer |
 | G3 | S1 implementation merged | Maintainer |
-| G4 | S2 and S3, each with its own approval, protocol lock v0.5 and `rpc_v0.4` cut once S3 reconnection and the `submit_transaction` failure rule are in | Maintainer |
-| G5 | S4 evidence accepted, MVP v0.2 released | Maintainer |
+| G4 | S3 with its own approval (S2 left this gate on 2026-12-11, section 8.1), protocol lock v0.5 and `rpc_v0.4` cut once S3 reconnection and the `submit_transaction` failure rule are in | Maintainer |
+| G5 | S4 evidence accepted for every criterion in force, with AC2 and AC3 stated as deferred, MVP v0.2 released | Maintainer |
 
 ## 10. Implementation PR requirements
 
@@ -212,3 +254,6 @@ Append only. Never rewrite an entry: a change of mind is a new entry.
 | 2026-11-07 | S2 amounts are exact integer test units, with no decimal conversion: a temporary test-network convention, not a mainnet denomination (§6.1) | Maintainer |
 | 2026-11-07 | AC6 is proven by the total-supply conservation test of §6.2, over the complete chain state | Maintainer |
 | 2026-11-07 | No monetary issuance, burn, treasury, staking, rewards or fees in MVP v0.2. RFC 0003 and RFC 0004 stay research | Maintainer |
+| 2026-12-11 | The wallet, `mbongo-keystore:v1` and the faucet are deferred until a post-quantum cryptographic architecture is formally approved. This replaces the S2 wallet implementation proposed earlier the same day, of which nothing was built | Maintainer |
+| 2026-12-11 | AC2 and AC3 are deferred and not met. AC4 is revised to use existing development identities, through a follower. S4 no longer depends on S2, and G4 no longer includes it | Maintainer |
+| 2026-12-11 | The Ed25519 protocol stays in use for controlled test networks, with signature verification unchanged. It is not the final cryptographic architecture. No MBO custody and no public monetary network is claimed | Maintainer |
