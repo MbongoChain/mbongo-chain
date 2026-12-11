@@ -6,6 +6,8 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -25,6 +27,11 @@ pub trait ApiBackend: Clone + Send + Sync + 'static {
     async fn get_account(&self, address: String) -> Result<Account, ApiError>;
     /// Returns the current validator set.
     async fn list_validators(&self) -> Result<Vec<Validator>, ApiError>;
+    /// Returns what this node says of itself now.
+    async fn node_status(&self) -> Result<NodeStatus, ApiError>;
+    /// Returns what this node knows of the transaction `hash`. An unknown one
+    /// is an answer, not an error.
+    async fn transaction_status(&self, hash: String) -> Result<TransactionStatus, ApiError>;
 }
 
 /// Errors produced by REST API operations.
@@ -104,6 +111,71 @@ pub struct Validator {
     pub voting_power: u64,
     /// Current status label (e.g. `"active"`, `"jailed"`).
     pub status: String,
+}
+
+/// What a node says of itself. It speaks for this node only, and nothing in it
+/// is a statement about the network.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct NodeStatus {
+    /// `"producer"` or `"follower"`.
+    pub role: String,
+    /// Whether the node can do its work now. A producer: it may produce. A
+    /// follower: it has a peer. It does not say that a follower is at the tip,
+    /// which a node cannot know.
+    pub ready: bool,
+    /// Why it is not ready: `catching_up`, `production_stopped` or `no_peers`.
+    pub not_ready: Vec<String>,
+    /// Whether it takes transactions: a producer, or a follower with a route
+    /// to one. It does not say that the route works.
+    pub accepts_transactions: bool,
+    /// Height of the last block this node committed.
+    pub height: u64,
+    /// Hex-encoded hash of that block.
+    pub head_hash: String,
+    /// Connected peers.
+    pub peers: u64,
+    /// The highest height a connected peer reported, if one did. Unverified:
+    /// any peer can report any height.
+    pub unverified_peer_height: Option<u64>,
+    /// This node's mempool. A follower's stays empty.
+    pub mempool: MempoolStatus,
+    /// Transactions that left the mempool and were not in a block, by reason,
+    /// since the node started.
+    pub evictions: BTreeMap<String, u64>,
+    /// Transactions sent to the producer, by outcome, since the node started.
+    pub forwards: BTreeMap<String, u64>,
+    /// Unix time of the last one the producer accepted.
+    pub last_forwarded_at: Option<u64>,
+}
+
+/// How full the mempool is.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MempoolStatus {
+    /// Transactions pending.
+    pub pending: u64,
+    /// The most it takes.
+    pub max_pending: u64,
+}
+
+/// What this node knows of one transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct TransactionStatus {
+    /// Hex-encoded transaction hash.
+    pub hash: String,
+    /// `included`: in a block this node committed. `pending`: in this node's
+    /// mempool, which is no promise of inclusion. `forwarded`: the producer
+    /// accepted it at `forwarded_at`, and may have dropped it since.
+    /// `forward_failed`: no attempt through this node was accepted.
+    /// `evicted`: it left this node's mempool and was not in a block.
+    /// `unknown`: this node knows nothing of it, which is not proof that it
+    /// does not exist.
+    pub status: String,
+    /// Why, for `evicted` and `forward_failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix time, for `forwarded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_at: Option<u64>,
 }
 
 /// Query parameters for the block-list endpoint.
@@ -278,10 +350,90 @@ async fn get_validators<B: ApiBackend>(State(state): State<AppState<B>>) -> impl
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses((status = 200, description = "The process answers. Nothing else is checked"))
+)]
+async fn get_health() -> impl IntoResponse {
+    Json(json!({"status": "ok"}))
+}
+
+#[utoipa::path(
+    get,
+    path = "/ready",
+    responses(
+        (status = 200, description = "The node can do its work now"),
+        (status = 503, description = "It cannot, for the reasons given")
+    )
+)]
+async fn get_ready<B: ApiBackend>(State(state): State<AppState<B>>) -> impl IntoResponse {
+    let (ready, reasons) = match state.backend.node_status().await {
+        Ok(status) => (status.ready, status.not_ready),
+        Err(_) => (false, vec!["storage".to_string()]),
+    };
+    let code = if ready {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(json!({"ready": ready, "not_ready": reasons})))
+}
+
+#[utoipa::path(
+    get,
+    path = "/status",
+    responses(
+        (status = 200, description = "What this node says of itself", body = NodeStatus)
+    )
+)]
+async fn get_status<B: ApiBackend>(State(state): State<AppState<B>>) -> impl IntoResponse {
+    match state.backend.node_status().await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => failure(&e),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/transactions/{hash}/status",
+    params(("hash" = String, Path, description = "Transaction hash")),
+    responses(
+        (status = 200, description = "What this node knows of it, `unknown` included",
+         body = TransactionStatus),
+        (status = 400, description = "Not a transaction hash")
+    )
+)]
+async fn get_transaction_status<B: ApiBackend>(
+    State(state): State<AppState<B>>,
+    Path(hash): Path<String>,
+) -> impl IntoResponse {
+    match state.backend.transaction_status(hash).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => failure(&e),
+    }
+}
+
+/// The error answer the other endpoints give, in one place.
+fn failure(error: &ApiError) -> axum::response::Response {
+    let (code, message) = match error {
+        ApiError::NotFound => (axum::http::StatusCode::NOT_FOUND, "not found"),
+        ApiError::Invalid(why) => (axum::http::StatusCode::BAD_REQUEST, why.as_str()),
+        ApiError::Internal(why) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, why.as_str()),
+    };
+    (code, Json(json!({"error": message}))).into_response()
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(get_blocks, get_block, get_transaction, get_account, get_validators),
-    components(schemas(BlockSummary, BlockDetail, Transaction, Account, Validator)),
+    paths(
+        get_blocks, get_block, get_transaction, get_account, get_validators, get_health, get_ready,
+        get_status, get_transaction_status
+    ),
+    components(schemas(
+        BlockSummary, BlockDetail, Transaction, Account, Validator, NodeStatus, MempoolStatus,
+        TransactionStatus
+    )),
     tags((name = "mbongo-api", description = "Mbongo REST API"))
 )]
 struct ApiDoc;
@@ -304,6 +456,13 @@ pub fn router<B: ApiBackend>(backend: B) -> Router {
         .route("/transactions/:hash", get(get_transaction::<B>))
         .route("/accounts/:address", get(get_account::<B>))
         .route("/validators", get(get_validators::<B>))
+        .route("/health", get(get_health))
+        .route("/ready", get(get_ready::<B>))
+        .route("/status", get(get_status::<B>))
+        .route(
+            "/transactions/:hash/status",
+            get(get_transaction_status::<B>),
+        )
         .merge(swagger)
         .with_state(state)
         .layer(cors)

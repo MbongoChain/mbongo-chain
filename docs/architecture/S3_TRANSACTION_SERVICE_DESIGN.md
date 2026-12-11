@@ -228,6 +228,9 @@ current `dev` before reuse.
 
 ## 6. Operator-visible status
 
+**Implemented as [`NODE_STATUS_ENDPOINTS.md`](NODE_STATUS_ENDPOINTS.md) describes,** which is the contract. Its
+section 4 lists what differs from this section and why.
+
 **`GET /transactions/:hash`** keeps its fields and adds `status`. Lookup order: storage,
 mempool, recent table.
 

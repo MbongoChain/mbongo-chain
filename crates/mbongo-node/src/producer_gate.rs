@@ -189,6 +189,20 @@ impl ProducerGate {
         });
     }
 
+    /// The same as [`Self::check`], as a short name for the status endpoint,
+    /// which does not show the details: `catching_up`, `production_stopped`,
+    /// or nothing when the authority may produce.
+    pub(crate) fn blocked_by(&self, now: Instant) -> Option<&'static str> {
+        self.with(now, |state| match state {
+            State::Enforced { stop: Some(_), .. } => Some("production_stopped"),
+            State::Enforced {
+                catch_up: CatchUp::Waiting { .. },
+                ..
+            } => Some("catching_up"),
+            State::Open | State::Enforced { .. } => None,
+        })
+    }
+
     /// `Ok` when the authority may produce now; otherwise why not.
     pub(crate) fn check(&self, now: Instant) -> Result<(), String> {
         self.with(now, |state| match state {
@@ -236,6 +250,28 @@ mod tests {
         gate.signed_block_above_tip(t, 10);
         gate.cannot_apply(t, 10, "test");
         assert_eq!(gate.check(t), Ok(()));
+        assert_eq!(gate.blocked_by(t), None);
+    }
+
+    /// The short name and the full check always agree on whether.
+    #[test]
+    fn the_status_name_follows_the_check() {
+        let gate = ProducerGate::waiting(None);
+        let t = Instant::now();
+        let agree = |secs, name: Option<&str>| {
+            assert_eq!(gate.blocked_by(at(t, secs)), name);
+            assert_eq!(gate.check(at(t, secs)).is_err(), name.is_some());
+        };
+        agree(0, Some("catching_up"));
+        gate.peer_answered(t, 0, 0);
+        agree(29, Some("catching_up"));
+        agree(30, None);
+        gate.signed_block_above_tip(at(t, 31), 5);
+        agree(31, Some("production_stopped"));
+        gate.block_applied(at(t, 32), 5);
+        agree(32, None);
+        gate.cannot_apply(at(t, 33), 6, "a reason that is not shown");
+        agree(33, Some("production_stopped"));
     }
 
     #[test]

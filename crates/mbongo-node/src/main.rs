@@ -581,6 +581,8 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
         tracker.release_expired(now);
         tracker.poll_heights(now);
         send_due_requests(&backend, &mut tracker, &cmd_tx, now);
+        let (connected, highest) = tracker.summary();
+        backend.report_peers(connected, highest);
         let wake = tracker.next_wake(now);
         tokio::select! {
             // ── Inbound block announcements (push) ──────────
