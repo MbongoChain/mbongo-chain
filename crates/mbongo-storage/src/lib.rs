@@ -490,6 +490,20 @@ mod tests {
         "tasks",
     ];
 
+    /// The column families of the current schema (5, RFC 0007): those of
+    /// schema 4 and `tx_locations`, `default` excluded.
+    const CURRENT_CFS: [&str; 9] = [
+        "accounts",
+        "blocks",
+        "transactions",
+        "meta",
+        "height_index",
+        "tx_seq_index",
+        "receipts",
+        "tasks",
+        "tx_locations",
+    ];
+
     /// The identity of test chain `n`, whose genesis block hashes to
     /// `[0xC0 + n; 32]` (the storage layer stores hashes, it does not
     /// compute them).
@@ -638,19 +652,19 @@ mod tests {
     }
 
     #[test]
-    fn rocksdb_fresh_database_is_schema_4() {
+    fn rocksdb_fresh_database_is_schema_5() {
         let dir = tempfile::tempdir().unwrap();
         let store = RocksDbStorage::open(dir.path()).unwrap();
-        assert_eq!(SCHEMA_VERSION_CURRENT, 4);
-        assert_eq!(store.schema_version().unwrap(), Some(4));
+        assert_eq!(SCHEMA_VERSION_CURRENT, 5);
+        assert_eq!(store.schema_version().unwrap(), Some(5));
         assert_eq!(store.chain_identity().unwrap(), None);
         assert!(!store.has_receipt(&[0u8; 32]).unwrap());
         assert!(!store.has_task(&[0u8; 32]).unwrap());
         drop(store);
-        // The layout is exactly the eight column families and the default.
+        // The layout is exactly the nine column families and the default.
         let mut names = DB::list_cf(&Options::default(), dir.path()).unwrap();
         names.sort();
-        let mut expected: Vec<String> = SCHEMA_4_CFS.iter().map(ToString::to_string).collect();
+        let mut expected: Vec<String> = CURRENT_CFS.iter().map(ToString::to_string).collect();
         expected.push("default".to_string());
         expected.sort();
         assert_eq!(names, expected);
@@ -705,8 +719,14 @@ mod tests {
                 "task",
                 Box::new(|s| s.write_batch(vec![BatchOp::PutTask([4u8; 32], vec![1])]).unwrap()),
             ),
+            (
+                "transaction location",
+                Box::new(|s| {
+                    s.write_batch(vec![BatchOp::PutTxLocation(Hash([5u8; 32]), 1, 0)]).unwrap();
+                }),
+            ),
         ];
-        assert_eq!(cases.len(), 8);
+        assert_eq!(cases.len(), 9);
         for (name, write) in &cases {
             let dir = tempfile::tempdir().unwrap();
             write(&RocksDbStorage::open(dir.path()).unwrap());
@@ -765,7 +785,11 @@ mod tests {
             let stamp = after["meta"].iter().find(|(k, _)| k == b"schema_version");
             match *needle {
                 "schema 1" => assert!(stamp.is_none(), "{name}"),
-                _ => assert_ne!(stamp.unwrap().1, 4u32.to_be_bytes().to_vec(), "{name}"),
+                _ => assert_ne!(
+                    stamp.unwrap().1,
+                    SCHEMA_VERSION_CURRENT.to_be_bytes().to_vec(),
+                    "{name}"
+                ),
             }
             if *needle != "schema 3" {
                 assert!(
@@ -811,25 +835,26 @@ mod tests {
     #[test]
     fn rocksdb_newer_or_malformed_stamps_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&5u32.to_be_bytes()));
-        assert_refused(dir.path(), "schema 5 is newer than supported version 4");
+        create_layout(dir.path(), &CURRENT_CFS, Some(&6u32.to_be_bytes()));
+        assert_refused(dir.path(), "schema 6 is newer than supported version 5");
 
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&[0, 0, 4]));
+        create_layout(dir.path(), &CURRENT_CFS, Some(&[0, 0, 5]));
         assert_refused(dir.path(), "malformed schema_version");
     }
 
     #[test]
     fn rocksdb_unknown_or_missing_column_families_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut names = SCHEMA_4_CFS.to_vec();
+        let mut names = CURRENT_CFS.to_vec();
         names.push("future_cf");
-        create_layout(dir.path(), &names, Some(&4u32.to_be_bytes()));
+        create_layout(dir.path(), &names, Some(&5u32.to_be_bytes()));
         assert_refused(dir.path(), "unknown column family 'future_cf'");
 
-        // Stamp 4 without `tasks`.
+        // Stamp 5 without `tasks`.
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS[..7], Some(&4u32.to_be_bytes()));
+        let names: Vec<&str> = CURRENT_CFS.iter().copied().filter(|n| *n != "tasks").collect();
+        create_layout(dir.path(), &names, Some(&5u32.to_be_bytes()));
         assert_refused(dir.path(), "missing column family 'tasks'");
 
         // No meta at all.
@@ -858,7 +883,7 @@ mod tests {
         // Crash point 1: interrupted before the database existed. RocksDB
         // writes CURRENT last; without it the files are no database yet.
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, None);
+        create_layout(dir.path(), &CURRENT_CFS, None);
         std::fs::remove_file(dir.path().join("CURRENT")).unwrap();
         let before = files(dir.path());
         assert!(matches!(
@@ -1000,10 +1025,10 @@ mod tests {
     fn rocksdb_interrupted_creation_resumes_only_when_empty() {
         // Crash points 2 and 3: every column family, no stamp, nothing else.
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, None);
+        create_layout(dir.path(), &CURRENT_CFS, None);
         let (store, opened) = RocksDbStorage::open_chain(dir.path(), &identity(1)).unwrap();
         assert_eq!(opened, Opened::Resumed);
-        assert_eq!(store.schema_version().unwrap(), Some(4));
+        assert_eq!(store.schema_version().unwrap(), Some(5));
         write_genesis(&store, 1);
         drop(store);
         assert_eq!(
@@ -1011,9 +1036,9 @@ mod tests {
             Opened::Reopened
         );
 
-        // Crash point 4: stamp 4, nothing else.
+        // Crash point 4: stamp 5, nothing else.
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&4u32.to_be_bytes()));
+        create_layout(dir.path(), &CURRENT_CFS, Some(&5u32.to_be_bytes()));
         let (_, opened) = RocksDbStorage::open_chain(dir.path(), &identity(1)).unwrap();
         assert_eq!(opened, Opened::Resumed);
 
@@ -1025,7 +1050,7 @@ mod tests {
 
         // No stamp with any data is not an interrupted creation.
         let dir = tempfile::tempdir().unwrap();
-        create_layout(dir.path(), &SCHEMA_4_CFS, None);
+        create_layout(dir.path(), &CURRENT_CFS, None);
         let db = raw(dir.path());
         db.put_cf(&db.cf_handle("accounts").unwrap(), b"a", b"b").unwrap();
         drop(db);
@@ -1147,6 +1172,520 @@ mod tests {
             assert!(store.get_block(&identity(2).genesis_hash).unwrap().is_none());
             store.write_batch(vec![BatchOp::PutChainIdentity(identity(1))]).unwrap();
             assert_eq!(store.chain_identity().unwrap(), Some(identity(1)));
+        }
+    }
+
+    // ── Schema 5 and existing directories (RFC 0007 §6, M1) ─────────────
+
+    /// A schema-4 directory as the schema-4 binary left it: its nine column
+    /// families, stamp 4, the identity, block 0 and its height index; with
+    /// `history`, also block 1 holding one transaction, with its sequence.
+    fn create_v4_database(path: &Path, history: bool) {
+        use parity_scale_codec::Encode;
+        create_layout(path, &SCHEMA_4_CFS, Some(&4u32.to_be_bytes()));
+        let db = raw(path);
+        let id = identity(1);
+        let (_, mut block0) = sample_block();
+        block0.header.height = 0;
+        let cf = |name: &str| db.cf_handle(name).unwrap();
+        db.put_cf(&cf("meta"), b"chain_id", id.chain_id.0).unwrap();
+        db.put_cf(&cf("meta"), b"genesis_hash", id.genesis_hash.0).unwrap();
+        db.put_cf(&cf("blocks"), id.genesis_hash.0, block0.encode()).unwrap();
+        db.put_cf(&cf("height_index"), 0u64.to_be_bytes(), id.genesis_hash.0).unwrap();
+        if history {
+            let (hash, block) = sample_block();
+            let (tx_hash, tx) = sample_transaction();
+            db.put_cf(&cf("blocks"), hash.0, block.encode()).unwrap();
+            db.put_cf(&cf("height_index"), 1u64.to_be_bytes(), hash.0).unwrap();
+            db.put_cf(&cf("meta"), b"latest_height", 1u64.to_be_bytes()).unwrap();
+            db.put_cf(&cf("transactions"), tx_hash.0, tx.encode()).unwrap();
+            db.put_cf(&cf("tx_seq_index"), 1u64.to_be_bytes(), tx_hash.0).unwrap();
+            db.put_cf(&cf("meta"), b"tx_seq", 1u64.to_be_bytes()).unwrap();
+            db.put_cf(&cf("meta"), b"last_included_tx_seq", 1u64.to_be_bytes()).unwrap();
+        }
+    }
+
+    /// The directory still has the schema-4 layout: no `tx_locations` column
+    /// family was added, and its stamp is what it was.
+    fn assert_still_schema_4(path: &Path, stamp: Option<u32>, case: &str) {
+        let after = snapshot(path);
+        assert!(
+            !after.contains_key("tx_locations"),
+            "{case}: a column family was added"
+        );
+        assert_eq!(after.len(), SCHEMA_4_CFS.len() + 1, "{case}");
+        let stored = after["meta"]
+            .iter()
+            .find(|(k, _)| k == b"schema_version")
+            .map(|(_, v)| v.clone());
+        assert_eq!(stored, stamp.map(|s| s.to_be_bytes().to_vec()), "{case}");
+    }
+
+    #[test]
+    fn schema_4_directories_are_refused_unchanged() {
+        // T-M1: stamp 4, with and without history. Refused by open and by
+        // open_chain, with a message naming schema 5 and RFC 0007; keys,
+        // column families and files unchanged.
+        let cases = [
+            ("stamp 4, genesis only", false),
+            ("stamp 4, with history", true),
+        ];
+        assert_eq!(cases.len(), 2, "cases stated before they run");
+        for (case, history) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            create_v4_database(dir.path(), history);
+            assert_refused(
+                dir.path(),
+                "storage schema 4: written by an earlier version. This binary writes storage \
+                 schema 5 (RFC 0007)",
+            );
+            assert_still_schema_4(dir.path(), Some(4), case);
+        }
+        // Stamp 4 and nothing else: an interrupted schema-4 creation after
+        // its stamp is refused too, never resumed as schema 5.
+        let dir = tempfile::tempdir().unwrap();
+        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&4u32.to_be_bytes()));
+        assert_refused(
+            dir.path(),
+            "storage schema 4: written by an earlier version",
+        );
+        assert_still_schema_4(dir.path(), Some(4), "stamp 4, nothing else");
+    }
+
+    #[test]
+    fn an_interrupted_schema_4_creation_is_refused_unchanged() {
+        // T-M2: the nine schema-4 column families, no stamp. Never taken for
+        // an interrupted schema-5 creation, whether empty or not.
+        type Seed = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Seed)> = vec![
+            ("empty", Box::new(|_| {})),
+            (
+                "with an account",
+                Box::new(|p| {
+                    let db = raw(p);
+                    db.put_cf(&db.cf_handle("accounts").unwrap(), b"a", b"b").unwrap();
+                }),
+            ),
+        ];
+        assert_eq!(cases.len(), 2, "cases stated before they run");
+        for (case, seed) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            create_layout(dir.path(), &SCHEMA_4_CFS, None);
+            seed(dir.path());
+            assert_refused(
+                dir.path(),
+                "the column families of storage schema 4 and no schema_version: a creation by \
+                 an earlier binary, interrupted before its stamp. This binary writes storage \
+                 schema 5 (RFC 0007)",
+            );
+            assert_still_schema_4(dir.path(), None, case);
+        }
+    }
+
+    #[test]
+    fn a_schema_5_stamp_without_tx_locations_is_refused() {
+        // T-M3: the stamp of schema 5 does not make a schema-4 layout one.
+        let dir = tempfile::tempdir().unwrap();
+        create_layout(dir.path(), &SCHEMA_4_CFS, Some(&5u32.to_be_bytes()));
+        assert_refused(
+            dir.path(),
+            "missing column family 'tx_locations' in a schema-5 database",
+        );
+        assert_still_schema_4(dir.path(), Some(5), "stamp 5 without tx_locations");
+    }
+
+    // ── Transaction locations (RFC 0007 §3, storage schema 5) ────────────
+
+    /// The three location values the suites write, with their hashes.
+    const LOCATIONS: [(Hash, u64, u32); 3] = [
+        (Hash([0x31; 32]), 0, 0),
+        (Hash([0x32; 32]), 7, 3),
+        (Hash([0x33; 32]), u64::MAX, u32::MAX),
+    ];
+
+    #[test]
+    fn tx_location_encoding_is_height_then_position_big_endian() {
+        let bytes = crate::storage::encode_tx_location(0x0102_0304_0506_0708, 0x090A_0B0C);
+        assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            crate::storage::decode_tx_location(&bytes).unwrap(),
+            (0x0102_0304_0506_0708, 0x090A_0B0C)
+        );
+        for (_, height, position) in LOCATIONS {
+            let bytes = crate::storage::encode_tx_location(height, position);
+            assert_eq!(
+                crate::storage::decode_tx_location(&bytes).unwrap(),
+                (height, position)
+            );
+        }
+        // Every other length is corrupt, never a panic and never absent.
+        let lengths = [0usize, 1, 8, 11, 13, 32];
+        for len in lengths {
+            assert!(
+                matches!(
+                    crate::storage::decode_tx_location(&vec![0u8; len]),
+                    Err(StorageError::Serialization)
+                ),
+                "a {len}-byte location must be refused"
+            );
+        }
+    }
+
+    /// Writes, reads and leaves alone transaction locations through the
+    /// trait, the same on every store.
+    fn tx_location_suite(store: &dyn Storage) {
+        for (hash, _, _) in LOCATIONS {
+            assert_eq!(store.get_tx_location(&hash).unwrap(), None);
+        }
+        // Written only by a batch, together with other operations.
+        let (addr, account) = sample_account();
+        let mut ops: Vec<BatchOp> = LOCATIONS
+            .iter()
+            .map(|(hash, height, position)| BatchOp::PutTxLocation(*hash, *height, *position))
+            .collect();
+        ops.push(BatchOp::PutAccount(addr, account.clone()));
+        store.write_batch(ops).unwrap();
+        for (hash, height, position) in LOCATIONS {
+            assert_eq!(
+                store.get_tx_location(&hash).unwrap(),
+                Some((height, position))
+            );
+        }
+        assert_eq!(store.get_account(&addr).unwrap(), Some(account));
+        // Another key is still absent; locations share nothing with the
+        // transactions or the sequence index.
+        assert_eq!(store.get_tx_location(&Hash([0x34; 32])).unwrap(), None);
+        assert!(store.get_transaction(&LOCATIONS[1].0).unwrap().is_none());
+        assert_eq!(store.get_last_included_tx_seq().unwrap(), 0);
+    }
+
+    #[test]
+    fn memory_tx_locations() {
+        tx_location_suite(&InMemoryStorage::new());
+    }
+
+    #[test]
+    fn rocksdb_tx_locations_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStorage::open(dir.path()).unwrap();
+        write_genesis(&store, 1);
+        tx_location_suite(&store);
+        drop(store);
+        let reopened = RocksDbStorage::open(dir.path()).unwrap();
+        for (hash, height, position) in LOCATIONS {
+            assert_eq!(
+                reopened.get_tx_location(&hash).unwrap(),
+                Some((height, position))
+            );
+        }
+        drop(reopened);
+        // Stored as exactly 32 key bytes and 12 value bytes.
+        let entries = &snapshot(dir.path())["tx_locations"];
+        assert_eq!(entries.len(), LOCATIONS.len());
+        for (hash, height, position) in LOCATIONS {
+            let value = crate::storage::encode_tx_location(height, position).to_vec();
+            assert!(entries.contains(&(hash.0.to_vec(), value)));
+        }
+    }
+
+    #[test]
+    fn both_stores_hold_byte_identical_locations_for_the_same_batches() {
+        // The test diagnostics (D3) read the whole index raw. The same
+        // batches give the same keys and values on both stores, and the
+        // stored bytes of a block are its encoding (D5).
+        use parity_scale_codec::Encode;
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        let (hash, block) = sample_block();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            store
+                .write_batch(
+                    LOCATIONS
+                        .iter()
+                        .map(|(hash, height, position)| {
+                            BatchOp::PutTxLocation(*hash, *height, *position)
+                        })
+                        .chain([BatchOp::PutBlock(hash, block.clone())])
+                        .collect(),
+                )
+                .unwrap();
+        }
+        let entries = memory.tx_location_entries().unwrap();
+        assert_eq!(entries.len(), LOCATIONS.len());
+        assert_eq!(rocks.tx_location_entries().unwrap(), entries);
+        for (h, height, position) in LOCATIONS {
+            assert_eq!(
+                entries[&h.0.to_vec()],
+                crate::storage::encode_tx_location(height, position).to_vec()
+            );
+        }
+        for store_bytes in [
+            memory.raw_block_bytes(&hash).unwrap(),
+            rocks.raw_block_bytes(&hash).unwrap(),
+        ] {
+            assert_eq!(store_bytes, Some(block.encode()));
+        }
+        assert_eq!(memory.raw_block_bytes(&Hash([0xEE; 32])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_malformed_tx_location_is_an_error_on_both_stores() {
+        let hash = Hash([0x41; 32]);
+        let lengths = [11usize, 13];
+        let memory = InMemoryStorage::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_genesis(&RocksDbStorage::open(dir.path()).unwrap(), 1);
+        for len in lengths {
+            memory.put_raw("tx_locations", &hash.0, &vec![7u8; len]);
+            assert!(
+                matches!(
+                    memory.get_tx_location(&hash),
+                    Err(StorageError::Serialization)
+                ),
+                "memory, {len} bytes"
+            );
+            {
+                let db = raw(dir.path());
+                db.put_cf(
+                    &db.cf_handle("tx_locations").unwrap(),
+                    hash.0,
+                    vec![7u8; len],
+                )
+                .unwrap();
+            }
+            let rocks = RocksDbStorage::open(dir.path()).unwrap();
+            assert!(
+                matches!(
+                    rocks.get_tx_location(&hash),
+                    Err(StorageError::Serialization)
+                ),
+                "rocksdb, {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_batch_writes_no_tx_location() {
+        // The memory store takes every lock before applying anything; a
+        // poisoned lock fails the batch first. A refused chain identity
+        // fails it on both stores before anything is written.
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            let hash = Hash([0x51; 32]);
+            let mut ops = genesis_ops(2);
+            ops.push(BatchOp::PutTxLocation(hash, 1, 0));
+            assert!(matches!(
+                store.write_batch(ops),
+                Err(StorageError::Schema(m)) if m.contains("refusing to record chain")
+            ));
+            assert_eq!(store.get_tx_location(&hash).unwrap(), None);
+        }
+    }
+
+    // ── Corruption-safe readers (RFC 0007 §4.2; EXP-4B1 D4) ──────────────
+
+    /// A memory store and a RocksDB store, each holding test chain 1's
+    /// genesis, then `value` written raw under `key` in `family`.
+    fn corrupted(
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> (InMemoryStorage, RocksDbStorage, tempfile::TempDir) {
+        let memory = InMemoryStorage::new();
+        write_genesis(&memory, 1);
+        memory.put_raw(family, key, value);
+        let dir = tempfile::tempdir().unwrap();
+        write_genesis(&RocksDbStorage::open(dir.path()).unwrap(), 1);
+        {
+            let db = raw(dir.path());
+            db.put_cf(&db.cf_handle(family).unwrap(), key, value).unwrap();
+        }
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        (memory, rocks, dir)
+    }
+
+    type Read = Box<dyn Fn(&dyn Storage) -> Result<(), StorageError>>;
+
+    #[test]
+    fn malformed_stored_values_are_errors_not_panics() {
+        let h = Hash([0x61; 32]);
+        let cases: Vec<(&str, &[u8], Vec<u8>, Read)> = vec![
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 7],
+                Box::new(|s| s.get_latest_height().map(drop)),
+            ),
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 9],
+                Box::new(|s| s.get_latest_height().map(drop)),
+            ),
+            (
+                "meta",
+                b"latest_height",
+                vec![1; 9],
+                Box::new(move |s| s.put_block_height_index(5, h)),
+            ),
+            (
+                "meta",
+                b"tx_seq",
+                vec![1; 7],
+                Box::new(|s| s.next_tx_seq().map(drop)),
+            ),
+            (
+                "meta",
+                b"last_included_tx_seq",
+                vec![1; 9],
+                Box::new(|s| s.get_last_included_tx_seq().map(drop)),
+            ),
+            (
+                "height_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 31],
+                Box::new(|s| s.get_block_by_height(1).map(drop)),
+            ),
+            (
+                "height_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 33],
+                Box::new(|s| s.get_block_by_height(1).map(drop)),
+            ),
+            (
+                "tx_seq_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 31],
+                Box::new(|s| s.get_tx_hash_by_seq(1).map(drop)),
+            ),
+            (
+                "tx_seq_index",
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+                vec![1; 33],
+                Box::new(|s| s.get_tx_hash_by_seq(1).map(drop)),
+            ),
+            (
+                "tx_locations",
+                &[0x61; 32],
+                vec![1; 11],
+                Box::new(move |s| s.get_tx_location(&h).map(drop)),
+            ),
+            (
+                "tx_locations",
+                &[0x61; 32],
+                vec![1; 13],
+                Box::new(move |s| s.get_tx_location(&h).map(drop)),
+            ),
+        ];
+        assert_eq!(cases.len(), 11, "cases stated before they run");
+        for (family, key, value, read) in &cases {
+            let (memory, rocks, _dir) = corrupted(family, key, value);
+            for (store, name) in [(&memory as &dyn Storage, "memory"), (&rocks, "rocksdb")] {
+                assert!(
+                    matches!(read(store), Err(StorageError::Serialization)),
+                    "{name}: {family}/{key:?} of {} bytes",
+                    value.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_over_a_malformed_latest_height_writes_nothing() {
+        // The commit path reads latest_height before writing: a malformed
+        // value fails the whole batch, block and location included.
+        let (memory, rocks, _dir) = corrupted("meta", b"latest_height", &[1; 9]);
+        let (hash, block) = sample_block();
+        let tx = Hash([0x62; 32]);
+        for (store, name) in [(&memory as &dyn Storage, "memory"), (&rocks, "rocksdb")] {
+            let result = store.write_batch(vec![
+                BatchOp::PutBlock(hash, block.clone()),
+                BatchOp::PutBlockHeightIndex(1, hash),
+                BatchOp::PutTxLocation(tx, 1, 0),
+            ]);
+            assert!(matches!(result, Err(StorageError::Serialization)), "{name}");
+            assert!(store.get_block(&hash).unwrap().is_none(), "{name}");
+            assert_eq!(store.get_tx_location(&tx).unwrap(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn absent_counters_are_zero_and_malformed_ones_are_errors() {
+        // R-1: after the genesis, latest_height is absent (block 0 does not
+        // raise it), and absent means height 0. Present with any length but
+        // 8, even empty, is corruption, never 0.
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            assert_eq!(store.get_latest_height().unwrap(), 0);
+            assert_eq!(store.get_last_included_tx_seq().unwrap(), 0);
+            assert_eq!(store.get_tx_hash_by_seq(1).unwrap(), None);
+            assert!(store.get_block_by_height(1).unwrap().is_none());
+            assert!(store.get_block_by_height(0).unwrap().is_some());
+        }
+        drop(rocks);
+        let meta = &snapshot(dir.path())["meta"];
+        let keys: Vec<&[u8]> = meta.iter().map(|(k, _)| k.as_slice()).collect();
+        assert!(!keys.contains(&b"latest_height".as_slice()), "{keys:?}");
+        assert!(
+            !keys.contains(&b"last_included_tx_seq".as_slice()),
+            "{keys:?}"
+        );
+        for len in [0usize, 1, 7, 9] {
+            let (memory, rocks, _dir) = corrupted("meta", b"latest_height", &vec![0; len]);
+            for store in [&memory as &dyn Storage, &rocks] {
+                assert!(
+                    matches!(store.get_latest_height(), Err(StorageError::Serialization)),
+                    "{len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_failure_is_not_a_malformed_value() {
+        // The memory store reports a poisoned lock as a database failure.
+        let store = InMemoryStorage::new();
+        write_genesis(&store, 1);
+        std::thread::scope(|s| {
+            let poison = s.spawn(|| {
+                let _guard = store.meta_for_poisoning().write().unwrap();
+                panic!("poison the meta lock");
+            });
+            assert!(poison.join().is_err());
+        });
+        assert!(matches!(
+            store.get_latest_height(),
+            Err(StorageError::Database)
+        ));
+        assert!(matches!(
+            store.get_last_included_tx_seq(),
+            Err(StorageError::Database)
+        ));
+    }
+
+    #[test]
+    fn latest_height_is_never_lowered() {
+        // R-3: a batch indexing a lower height leaves latest_height where it
+        // was, on both stores.
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        let memory = InMemoryStorage::new();
+        for store in [&rocks as &dyn Storage, &memory] {
+            write_genesis(store, 1);
+            store.write_batch(vec![BatchOp::PutBlockHeightIndex(5, Hash([5; 32]))]).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
+            store.write_batch(vec![BatchOp::PutBlockHeightIndex(3, Hash([3; 32]))]).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
+            store.put_block_height_index(2, Hash([2; 32])).unwrap();
+            assert_eq!(store.get_latest_height().unwrap(), 5);
         }
     }
 
