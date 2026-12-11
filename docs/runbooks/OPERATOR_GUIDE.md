@@ -1,0 +1,221 @@
+# Operator Guide: Mbongo Chain Node (MVP v0.2, in preparation)
+
+| | |
+|---|---|
+| **Status** | **DRAFT.** It describes `dev` at ``24485c6c``. It is not yet the guide of a release: MVP v0.2 has no release, no locked protocol v0.5 and no published binaries |
+| **For** | Someone who runs nodes of a **private test network**: a producer and followers, operated by people who know each other |
+| **Not for** | A public network, real funds, or keys that matter |
+| **Related** | [`DEVNET_V0.4_OPERATIONS.md`](DEVNET_V0.4_OPERATIONS.md), the Compute vertical on protocol v0.4 |
+
+> Every key in the examples is a **TEST KEY**, public and worthless. With `--dev`, the authority and the funded
+> accounts are printed in the source: anyone can sign as them.
+
+## 1. What a node is
+
+| Role | Flags | Does |
+|---|---|---|
+| **Producer** | `--producer` | Admits transactions, builds and signs the blocks. There is **one** per network: the genesis authority |
+| **Follower** | (none) | Imports and verifies every block. Takes transactions from clients and sends them to the producer, or refuses them. Keeps none |
+
+A follower never produces, and never admits a transaction itself. Every node verifies every block it imports:
+the authority's signature, the chain, the state.
+
+## 2. Install
+
+There are no published binaries yet. Build from source:
+
+```bash
+git clone https://github.com/MbongoChain/mbongo-chain && cd mbongo-chain
+git checkout dev
+cargo build --release -p mbongo-node      # Rust 1.85 or later
+./target/release/mbongo-node --version
+```
+
+Windows and Linux are both tested. The node needs no other service: storage is RocksDB, in its data directory.
+
+## 3. Configure
+
+There is no configuration file: everything is a flag. `mbongo-node --help` lists them.
+
+### 3.1 The network
+
+Exactly one of:
+
+- `--dev`: the built-in test network. Public keys, for experiments only.
+- `--genesis <file>`: a network of your own, defined by a `mbongo-genesis:v1` file (RFC 0006 §1). Its
+  `chain_id` is printed at start; every node of the network must print the same one.
+
+A data directory belongs to the network it was created with. A node refuses a directory of another network,
+or one from an older version, **without changing it.** There is no migration: start a new directory.
+
+### 3.2 Producer
+
+```bash
+mbongo-node --genesis network.json --producer --producer-key-file authority.key \
+  --block-time 5 --data-dir producer-data
+```
+
+- `authority.key` holds the authority's 32-byte Ed25519 seed as 64 hex characters. On Unix the node refuses
+  it if anyone but its owner can read it. **On Windows nothing checks: restrict it yourself.**
+- The node refuses to start if that key is not the genesis authority.
+- **At start it waits** until peers have answered and it has caught up (RFC 0006 §3). If it is the first node of
+  a new network, with no peer, start it once with `--producer-start-alone <height>`, where the height is its
+  local one, 0 for a new directory. Never put that flag in a script that runs again.
+
+### 3.3 Follower
+
+```bash
+mbongo-node --genesis network.json --bootnodes /ip4/10.0.0.1/tcp/30333 \
+  --producer-rpc-url http://127.0.0.1:9944/rpc --data-dir follower-data
+```
+
+- `--bootnodes`: the producer's P2P address, or any other node's. They are dialled again whenever not connected.
+- `--node-key-file`: a stable P2P identity, needed if others pin it with `/p2p/<id>` in their bootnodes.
+- `--producer-rpc-url`: where submitted transactions go. **Loopback only on `dev`:** the follower must be on the
+  producer's machine. Without the flag, a follower refuses every submission, as `no_route`. Forwarding across
+  machines is section 11, and is not merged.
+
+### 3.4 Ports
+
+| Port | Default bind | Serves | Who may reach it |
+|---|---|---|---|
+| P2P, 30333 | `0.0.0.0` | Blocks and sync between nodes | Other nodes of the network |
+| JSON-RPC, 9944 | `127.0.0.1` | Submissions and reads. **On a producer, `produce_block` too** | **This machine only** |
+| REST, 8080 | `127.0.0.1` | Reads and status | This machine, or a monitoring host you trust |
+
+**Keep a producer's RPC on loopback.** It has no authentication, and anyone who reaches it can make the node
+produce a block or submit transactions. `dev` does not stop you from binding it elsewhere: a check that
+refuses that outside `--dev` comes with #309, which is not merged.
+
+- mDNS discovery is on by default and advertises the node on every interface. On a network you do not fully
+  control, pass `--no-mdns` and use `--bootnodes`.
+- A firewall should let in, on the P2P port, the other nodes of the network and nothing else.
+
+## 4. Start and stop
+
+- **Start:** the node prints its protocol, genesis, `chain_id`, ports and `PeerId`, then `Node started.` Any error
+  in its flags, its genesis or its data directory stops it **before** it opens the network.
+- **Stop:** `Ctrl+C`, or `SIGTERM`. A block is written in one atomic batch: a crash leaves the old height or the
+  new one. On a producer each block is synced to disk before it is announced. **A follower's last blocks are
+  not:** after a power cut it may be a few blocks behind, and catches up from its peers.
+- **Restart:** with the same flags, minus `--producer-start-alone`. Peers reconnect by themselves.
+- **Reset:** stop the node and start it on a new, empty data directory. Pending transactions are never kept
+  across a restart.
+
+## 5. Health and status
+
+On the REST port. All four are read-only, and describe **this node only**. The contract is
+[`NODE_STATUS_ENDPOINTS.md`](../architecture/NODE_STATUS_ENDPOINTS.md).
+
+| Endpoint | Use it for | Note |
+|---|---|---|
+| `GET /health` | Restart the process if it does not answer | Checks nothing else |
+| `GET /ready` | Send traffic to the node, or not | `503` with a reason: `catching_up`, `production_stopped`, `operator_needed`, `no_peers`, `storage` |
+| `GET /status` | Dashboards | Height, head, peers, mempool, counters |
+| `GET /transactions/{hash}/status` | Follow a submission | Section 6 |
+
+- **Do not restart on `/ready` alone.** A producer catching up, or a follower whose producer is away, gains nothing
+  from a restart. `operator_needed` asks for a person: read the log first.
+- **Readiness does not mean "at the tip".** A node cannot know it. Compare `height` and `head_hash` with another node.
+- A producer that cannot write blocks, for example with a full disk, can still be "ready". Watch `height`.
+
+## 6. Transactions
+
+**A hash returned by `submit_transaction` means admitted by the producer,** or already in a block. It does not mean
+included.
+
+| `error.data.kind` | Nothing was admitted | What to do |
+|---|---|---|
+| `invalid`, `rejected` | Yes | Fix the transaction. `rejected` names the expected nonce |
+| `no_route`, `misrouted` | Yes | Fix the node's configuration |
+| `not_delivered`, `producer_error` | Yes | Send it again later |
+| `already_included` | It is in a block | Nothing: it succeeded |
+| **`outcome_unknown`, `bad_response`** | **Unknown** | **Ask its status, then send the same transaction again** |
+
+**After an unknown outcome, never sign a second transaction in its place.** Send the same one again, as often as
+needed: one nonce means one inclusion. A second one with the next nonce could be included as well.
+
+`GET /transactions/{hash}/status` answers `included`, `pending`, `forwarded`, `outcome_unknown`,
+`forward_failed`, `evicted` or `unknown`. **Only `included` means in a block**, and the protocol defines no
+finality. `unknown` means that this node knows nothing of it, which is not proof that it does not exist. What a
+node remembers of transactions it does not hold is lost when it restarts.
+
+## 7. Resource protection
+
+These are constants. Changing them means building the node.
+
+| Where | Limit |
+|---|---|
+| Mempool | `--mempool-max-pending`, 8192 by default, and 64 per sender. Pending transactions expire after `--mempool-ttl-secs`, 3600 by default |
+| P2P connections | 64 inbound and 16 outbound established, 32 pending, 8 per IP address, 2 per peer |
+| P2P traffic | Rates of new connections and of requests per peer and in all. Frames of at most 16 MiB |
+| Forwarding | 32 transactions in flight per follower, a time limit per transaction (`--forward-timeout-ms`, 5000 by default), no retry |
+| RPC and REST | **No limit on requests, and no authentication.** Keep them on loopback, or behind something that has both |
+
+## 8. Logs and monitoring
+
+- `RUST_LOG` chooses what is written, as `env_logger` reads it: `RUST_LOG=info` for operations,
+  `RUST_LOG=info,mbongo_network=debug` to look at P2P. With nothing set, only errors are written.
+- Once a minute, a P2P summary line gives connections and refusals.
+- **Debug levels write a lot.** Do not leave them on.
+- Logs hold addresses, peer ids, hashes and heights. They must not hold a key. If you find one, report it privately
+  (section 12).
+- Monitor `/health` for liveness, `/ready` for service, and in `/status`: `height` that moves, `peers` above 0,
+  `mempool.pending` against `max_pending`, `evictions`, and `forwards` other than `accepted`.
+
+## 9. Recovery
+
+| Situation | What to do |
+|---|---|
+| A node does not start | Read its last lines: it names the flag, the file or the directory |
+| "belongs to chain …" | The data directory is of another network. Use a new one |
+| Producer: `catching_up` that lasts | No peer answers. Check the network. A first node alone needs `--producer-start-alone` once |
+| Producer: `operator_needed` | A block signed by the authority cannot be applied. Find its source, stop it, and restart the producer (RFC 0006 §3, Recovery) |
+| Follower: `no_peers` | Check `--bootnodes` and the firewall |
+| Follower behind | It catches up by itself, with backoff. Compare `height` with the producer |
+| A submission `outcome_unknown` | Section 6 |
+| Disk full | Stop the node, free space, restart. A producer that cannot write stops producing |
+
+The restarts that are tested are in the restart matrix of `DEVNET_V0.4_OPERATIONS.md`.
+
+## 10. Known limits of the MVP
+
+- **One producer,** the genesis authority. No fork choice and no finality rule.
+- **No wallet, keystore or faucet:** deferred (AC2 and AC3 are not met). Transactions are signed with development
+  identities.
+- **No authentication on RPC or REST,** and no limit on their requests.
+- **Forwarding works between nodes on one machine only,** on `dev`.
+- **Multi-host operation has not been validated on separate machines.** That is part of S4.
+- Pending transactions, and what a node remembers of others, are lost on restart.
+- No fees: the mempool's limits are the only defence against a flood of valid transactions.
+- **Nothing here is quantum-resistant.** See section 10.1 of `S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`.
+
+## 11. PROVISIONAL: forwarding between machines
+
+> **Not merged. Not a capability of `dev`.** It is pull request #309, approved as an architecture and waiting for an
+> independent security review. Everything in this section can change. Do not deploy it on a network you rely on.
+
+**What it adds:** a producer opens a separate listener, `--forward-listener <file>`, that takes transactions from
+followers on other machines over **TLS 1.3, with a certificate on each side, and an explicit list of
+certificates.** A follower uses `--producer-endpoint <file>` instead of `--producer-rpc-url`. Its full runbook is
+`docs/runbooks/AUTHENTICATED_FORWARDING.md` on that branch.
+
+**Certificates.** Each node makes its own key and certificate with `openssl`, and the key never leaves the
+machine. Operators exchange the certificates, and check each SHA-256 by another channel, such as a call.
+
+**Rotation.** Adding or replacing a certificate needs a restart of the producer, except behind a private
+authority. A producer's certificate is replaced in steps: followers trust the new one beside the old, then the
+producer switches, then followers drop the old one.
+
+**Revocation.** Remove the follower from the list and replace the file in one step. A connection that is open is
+refused at its next request, with no restart. There is no revocation list and no OCSP.
+
+**Firewall: required.** Let in, on the forward port, the followers' addresses and nothing else.
+
+**Residual risk.** Measured on isolated networks on one machine: **three hostile source addresses that reach the
+port stop most forwarding, and six stop all of it,** while blocks go on. The firewall is the only protection
+today. A design that reduces this is proposed and not built.
+
+## 12. Reporting a security problem
+
+Privately, through the repository's **Security** tab, as `.github/SECURITY.md` says. Never in a public issue.

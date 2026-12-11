@@ -73,6 +73,7 @@ document disagrees with one of these, this table wins.
 | Running a devnet locally | [`development/devnet.md`](development/devnet.md) | CURRENT |
 | Devnet operations for protocol v0.4 and the first Compute vertical: profile, activation and reset, bootstrap, the full flow, restarts, failure runbook | [`runbooks/DEVNET_V0.4_OPERATIONS.md`](runbooks/DEVNET_V0.4_OPERATIONS.md) | CURRENT |
 | Devnet operations, v0.3 PowerShell persistent deployment | [`runbooks/DEVNET_V0.3_OPERATIONS.md`](runbooks/DEVNET_V0.3_OPERATIONS.md) | SUPERSEDED for Compute; still the v0.3-pinned deployment's own runbook |
+| How to run a producer and followers of a private test network: configuration, health, transactions, limits, logs, recovery and known limits | [`runbooks/OPERATOR_GUIDE.md`](runbooks/OPERATOR_GUIDE.md) | DRAFT (2026-12-11). Describes `dev`; forwarding between machines is marked provisional |
 | How the SDK is released | [`runbooks/RELEASE.md`](runbooks/RELEASE.md) | NORMATIVE |
 | TypeScript SDK | [`../sdk/typescript/README.md`](../sdk/typescript/README.md) | CURRENT |
 
