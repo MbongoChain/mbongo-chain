@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **PROPOSED, NON-NORMATIVE.** For the maintainer to accept, change or refuse. It authorizes no implementation |
+| **Status** | **ACCEPTED** by the maintainer on 2026-12-11: C, D and E, with the limits of section 5 and the rules of section 5.1. The implementation is its own pull request, stacked on #309 |
 | **Date** | 2026-12-11, against `dev` `24485c6c` and the forwarding candidate `1d3b9d01` (#309) |
 | **Answers** | SEC-01 of the security review of #309 |
 | **Replaces** | `docs/reviews/pr-309/FAIRNESS_PROPOSAL.md` on the branch `review/pr-309-security-package`, which this goes further than |
@@ -120,6 +120,23 @@ attack matters.
 **What this does not do:** it does not authenticate before the handshake, and it does not stop a hostile host that
 the firewall lets in and that has 12 or more source addresses from holding every pending slot.
 
+### 5.1 Resource accounting, as accepted
+
+Asked for by the maintainer before this document merges.
+
+| Question | Answer |
+|---|---|
+| **Partitioned or shared?** | **Strictly partitioned.** 48 places before authorization and 80 after, never lent to each other. 128 in all, as before |
+| **What counts as which** | *Pending:* from the TCP accept until the certificate is found on the list. *Established:* from then until the connection ends. A connection that is refused, by the handshake, by the list, or because its follower's places are full, stays *pending* until it ends, at most `handshake` (3 s) |
+| **The transition** | The established places, one in all and one for the certificate, are taken **first**. Only then is the pending place given back. A connection that moves therefore holds both for an instant, and is counted twice, never zero times. So the connections open can never exceed 48 + 80 |
+| **Concurrency** | Each count is one integer behind a lock, checked and changed in one step. A place is given back when its holder is dropped, whatever ends the connection: an answer, an error, a time limit, a panic or a cancellation |
+| **Established connections ended** | At idle (60 s, with the follower's own limit at 30 s so that it closes first). At age (10 minutes): its next answer says `Connection: close`, so no request crosses the closing. On withdrawal: at once, within the list's read interval (250 ms), a request in progress being finished within 15 s. A request that takes more than 15 s is cut, and its outcome is unknown |
+| **Idle connections** | Held by followers, at most 4 each. Each costs an established place and its buffers until one of the two idle limits ends it |
+| **Revocation** | The list file is read every 250 ms by one task. Every request is checked against what it read, and every connection whose certificate is gone is closed. An unreadable list removes everyone. Certificates and anchors are still read at start only: a changed anchor needs a restart, and an expired certificate is refused at the next connection, so within 10 minutes and the idle limit |
+| **Monopoly by one follower** | 8 established places for one certificate, of 80. A follower opens 4, and the rest is room for those that are closing. Before authorization, 4 places for one source address, of 48 |
+
+**Followers behind one address share its 4 pending places.** Two of them that connect at the same instant can be refused for a moment, as `not_delivered`, and succeed on the next attempt. Operators who place followers behind one address should know it.
+
 ## 6. How a legitimate follower gets through when the pending stage is full
 
 1. **It is usually not asking.** A connected follower uses its open connections (C). Handshake saturation does not
@@ -150,6 +167,40 @@ build.
 
 **Recorded each time:** transactions sent and admitted, latency p50, p95 and p99 from submission to admission, block
 interval, peak resident memory and CPU of the producer, connection counts per stage, and refusals by reason.
+
+### 7.1 The measurement, fixed before it is run
+
+| | |
+|---|---|
+| **Where** | The CI job "Mbongo Forwarding, isolated networks (Linux)", on GitHub's `ubuntu-24.04` runner, in network namespaces on one machine. Not separate hosts |
+| **Build** | The node and the test in release mode |
+| **Traffic of a follower** | One transfer every 100 ms, sent through the follower's own RPC, one after another, each waiting for its answer |
+| **Window** | 10 s of warm-up, not counted, then **60 s** measured |
+| **Sample** | About 600 submissions per scenario. A scenario with fewer than 500 is reported as inconclusive, not as passed |
+| **Denominator** | Submissions **started** in the window. Every answer that is not a hash counts as a failure, whatever its class |
+| **Latency** | From sending to the follower's RPC to its answer, measured by `curl` in the follower's namespace. The 99th percentile is the nearest rank |
+| **Hostile sources** | Addresses of one namespace, each opening as many connections as it can and sending nothing, opening again when closed |
+| **Memory and CPU** | Of the producer process, from `/proc`: the peak resident size (`VmHWM`) and the CPU time over the window |
+| **Runs** | One per scenario in each CI run. The criteria are judged on that run, and a failure is reported as it is |
+
+The thresholds of section 7 are not changed after results are seen without the maintainer's approval.
+
+**What the first implementation measures,** and what it reports as not measured: V1 to V9 and V11 are run. **V10, a
+compute flow during an attack, is not:** it needs a provider in the namespaces, which is separate work. **A1's
+comparison with today** needs a run of the code before this change on the same machine, and is reported as not
+measured unless it is made.
+
+### 7.2 Measured separately, at the maintainer's request
+
+1. A connected follower's availability under saturation (V8).
+2. A follower that reconnects under saturation (V7).
+3. A follower that **starts** under saturation.
+4. What an authorized but hostile follower can take: at most its 8 established places, and the producer's admission at
+   its rate.
+5. Followers that hold idle connections: 4 each, ended by the idle limits.
+6. Recovery after the attack (V11).
+
+A follower that cannot connect while the pending stage is saturated is reported as a residual limit, with its numbers.
 
 **Acceptance criteria, proposed before any implementation:**
 
