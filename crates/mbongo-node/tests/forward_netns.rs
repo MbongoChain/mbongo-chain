@@ -1,5 +1,6 @@
 //! Authenticated forwarding between isolated networks (proposal §9, the cases
-//! marked N): T1, T2, T3, T4 (withdrawal), T8, T9, T10, T12, T13 and T14.
+//! marked N): T1, T2, T3, T4 (withdrawal), T8, T9, T10, T12, T13 and T14. It
+//! also measures how forwarding fares against several hostile sources (SEC-01).
 //!
 //! Each node runs in its own Linux network namespace, with its own address,
 //! loopback, ports and firewall, and they meet on one bridge. The network has
@@ -709,6 +710,75 @@ fn isolated_networks() {
     assert!(produced >= seconds / 2, "only {produced} blocks");
     agreed(&[&producer, &a, &b], producer.height(), &included);
 
+    // ── SEC-01: hostile sources that hold all the connections they can ───
+    // Measured, and not required of forwarding: three sources are known to fill
+    // the listener. Required: blocks go on, a refusal is never misreported, and
+    // forwarding comes back.
+    for n in 11..17 {
+        ip(&format!(
+            "-n {} addr add 10.91.0.{n}/24 dev eth0",
+            stranger.namespace
+        ));
+    }
+    for sources in [1, 2, 3, 6] {
+        let from: Vec<_> = (11..11 + sources).map(|n| format!("10.91.0.{n}")).collect();
+        let (before, blocks, started) = (producer.cpu_ticks(), producer.height(), Instant::now());
+        let mut holders = Command::new("ip")
+            .args(within(
+                stranger.namespace,
+                &[&this, "--ignored", "--exact", "flooder"],
+            ))
+            .env("MBONGO_FLOOD", format!("{}:{FORWARD}", address(0)))
+            .env("MBONGO_FLOOD_SECONDS", "12")
+            .env("MBONGO_FLOOD_FILES", &dir)
+            .env("MBONGO_FLOOD_FROM", from.join(","))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let (mut forwarded, mut refused) = (0, 0);
+        while started.elapsed() < Duration::from_secs(11) {
+            let tx = account.transfer();
+            match a.submit(&tx) {
+                Ok(_) => {
+                    forwarded += 1;
+                    included.push(hash_of(&tx));
+                    account.nonce += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e["data"]["kind"], json!("not_delivered"), "{e}");
+                    refused += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let produced = producer.height() - blocks;
+        let cpu = (producer.cpu_ticks() - before) as f64 / 100.0 / started.elapsed().as_secs_f64();
+        assert!(holders.wait().unwrap().success());
+        let ended = Instant::now();
+        loop {
+            let tx = account.transfer();
+            if a.submit(&tx).is_ok() {
+                included.push(hash_of(&tx));
+                account.nonce += 1;
+                break;
+            }
+            assert!(
+                ended.elapsed() < Duration::from_secs(20),
+                "forwarding never came back"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!(
+            "SEC-01: {sources} hostile sources: {forwarded} forwarded, {refused} refused as \
+             not_delivered, {produced} blocks, producer at {cpu:.2} cores, forwarding back {:.1} s \
+             after",
+            ended.elapsed().as_secs_f64()
+        );
+        assert!(produced >= 5, "only {produced} blocks");
+    }
+    agreed(&[&producer, &a, &b], producer.height(), &included);
+
     // ── T10: restarts ───────────────────────────────────────────────────
     producer.stop();
     assert_eq!(a.refused(&account.transfer()), "not_delivered");
@@ -797,6 +867,9 @@ async fn flooder() {
         .unwrap();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
     let host = target.split(':').next().unwrap().to_string();
+    if let Ok(from) = std::env::var("MBONGO_FLOOD_FROM") {
+        return hold(&target, &from, seconds).await;
+    }
     let (opened, shaken) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
     let mut tasks = Vec::new();
@@ -829,4 +902,32 @@ async fn flooder() {
         opened.load(Ordering::Relaxed),
         shaken.load(Ordering::Relaxed)
     );
+}
+
+/// Holds as many connections as the target allows from each source, sending
+/// nothing, and opens each again when the target closes it.
+async fn hold(target: &str, from: &str, seconds: u64) {
+    use tokio::io::AsyncReadExt;
+    let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut tasks = Vec::new();
+    for source in from.split(',') {
+        for _ in 0..64 {
+            let target: std::net::SocketAddr = target.parse().unwrap();
+            let source: std::net::SocketAddr = format!("{source}:0").parse().unwrap();
+            tasks.push(tokio::spawn(async move {
+                while tokio::time::Instant::now() < end {
+                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                    if socket.bind(source).is_ok() {
+                        if let Ok(mut stream) = socket.connect(target).await {
+                            let _ = tokio::time::timeout_at(end, stream.read_u8()).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }));
+        }
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
 }

@@ -229,6 +229,9 @@ current `dev` before reuse.
 
 ## 6. Operator-visible status
 
+**Implemented as [`NODE_STATUS_ENDPOINTS.md`](NODE_STATUS_ENDPOINTS.md) describes,** which is the contract. Its
+section 4 lists what differs from this section and why.
+
 **`GET /transactions/:hash`** keeps its fields and adds `status`. Lookup order: storage,
 mempool, recent table.
 
@@ -597,6 +600,7 @@ version is added to `Cargo.lock`.
 |---|---|
 | "16 handshakes at once" | **Left out.** A single source that opens 16 connections and says nothing would hold it against every follower. The limit is on open connections per source address, which does the same for the producer without that effect |
 | 128 connections, 32 per follower | 128 in all, 48 per source address, 40 per follower. A follower sends 32 at once, and needs room for those that are closing |
+| The list is read once for each connection | Twice: when the connection is accepted, and when its request is complete. So a node that is withdrawn while its connection is open is refused |
 | Session resumption | Off on both sides. A resumed session would not verify the certificate again |
 | A chain key used as the TLS key | Refused, for the network's authority and the node's own P2P identity. An account key cannot be recognised |
 | A certificate that the other side could not accept (dates, use) | Refused at start |
@@ -619,6 +623,12 @@ Numbers are those of section 9 of the proposal.
 
 The proposal planned the **N** cases as a second pull request. They are in the same one, because CI runs only
 for pull requests against `dev`, so a second one could not have been tested before the first was merged.
+
+**Known limit, and not solved here:** three hostile source addresses that the firewall lets through can
+hold every connection of the listener, or four can spend its rate of new connections. Followers are then
+refused before the handshake, as `not_delivered`. Blocks go on, and forwarding comes back when the hostile
+connections end. The isolated test measures it. A change of the limits that would keep room for known
+followers is proposed in the review package of the pull request, and is not implemented.
 
 **Not covered:** F4b for an `AnchorReceipt`, which takes the same path as a `ComputeTask`. Limits are constants,
 and were not tuned under load. **H, separate machines, has not been done,** and stays a requirement of S4:

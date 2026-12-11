@@ -6,8 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use log::info;
 use mbongo_api::rest::{
-    Account as RestAccount, ApiBackend, ApiError, BlockDetail, BlockSummary,
-    Transaction as RestTransaction, Validator,
+    Account as RestAccount, ApiBackend, ApiError, BlockDetail, BlockSummary, NodeStatus,
+    Transaction as RestTransaction, TransactionStatus, Validator,
 };
 use mbongo_core::{
     compute_transactions_root, genesis_state_root, next_state_root, Account, Address, Block,
@@ -31,6 +31,10 @@ use producer_gate::ProducerGate;
 #[path = "forwarder.rs"]
 pub(crate) mod forwarder;
 use forwarder::Forwarder;
+
+#[path = "node_status.rs"]
+mod node_status;
+use node_status::Activity;
 
 /// Maximum transactions per block.
 const MAX_TX_PER_BLOCK: usize = 1000;
@@ -262,6 +266,8 @@ pub struct NodeBackend<S: Storage> {
     /// The route to the producer, on a node that is not the producer. Without
     /// one, such a node refuses every submission.
     forwarder: Option<Arc<Forwarder>>,
+    /// Recent events, for the status endpoints.
+    activity: Arc<Activity>,
 }
 
 /// Held for as long as one commit decision runs; functions that commit take
@@ -305,6 +311,7 @@ impl<S: Storage> Clone for NodeBackend<S> {
             writer: Arc::clone(&self.writer),
             gate: Arc::clone(&self.gate),
             forwarder: self.forwarder.clone(),
+            activity: Arc::clone(&self.activity),
         }
     }
 }
@@ -323,6 +330,7 @@ impl<S: Storage> NodeBackend<S> {
     pub fn with_mempool_config(storage: S, is_producer: bool, config: MempoolConfig) -> Self {
         Self {
             storage: Arc::new(storage),
+            activity: Arc::new(Activity::new(config.ttl)),
             mempool: Arc::new(RwLock::new(Mempool::with_config(config))),
             broadcaster: None,
             is_producer,
@@ -338,6 +346,11 @@ impl<S: Storage> NodeBackend<S> {
     /// It has no effect on a producer, which admits them itself.
     pub fn set_forwarder(&mut self, forwarder: Forwarder) {
         self.forwarder = Some(Arc::new(forwarder));
+    }
+
+    /// What the sync layer knows of its peers, for the status endpoints.
+    pub fn report_peers(&self, connected: usize, highest_reported: Option<u64>) {
+        self.activity.peers(connected, highest_reported);
     }
 
     /// Sets when this node may produce. An authority outside `--dev` starts
@@ -788,6 +801,8 @@ impl<S: Storage> NodeBackend<S> {
         evicted.extend(pool.sweep_expired(Instant::now(), |task_id| {
             Self::task_registered(storage, task_id)
         }));
+        // With the pool still locked, so that no reader finds one in neither.
+        self.activity.evicted(&evicted, Instant::now());
         drop(pool);
         log_evictions(&evicted);
     }
@@ -799,11 +814,10 @@ impl<S: Storage> NodeBackend<S> {
             return;
         }
         let storage = &self.storage;
-        let evicted = self
-            .mempool
-            .write()
-            .await
-            .evict_failed(failed, |task_id| Self::task_registered(storage, task_id));
+        let mut pool = self.mempool.write().await;
+        let evicted = pool.evict_failed(failed, |task_id| Self::task_registered(storage, task_id));
+        self.activity.evicted(&evicted, Instant::now());
+        drop(pool);
         log_evictions(&evicted);
     }
 
@@ -831,9 +845,12 @@ impl<S: Storage> NodeBackend<S> {
     /// Evicts what has stayed pending too long.
     pub async fn sweep_mempool(&self) {
         let storage = &self.storage;
-        let evicted = self.mempool.write().await.sweep_expired(Instant::now(), |task_id| {
+        let mut pool = self.mempool.write().await;
+        let evicted = pool.sweep_expired(Instant::now(), |task_id| {
             Self::task_registered(storage, task_id)
         });
+        self.activity.evicted(&evicted, Instant::now());
+        drop(pool);
         log_evictions(&evicted);
     }
 
@@ -1528,7 +1545,11 @@ impl<S: Storage> NodeBackend<S> {
                  --producer-endpoint): the transaction was neither sent nor kept",
             ));
         };
-        forwarder.submit(tx, &hash).await
+        let attempt = self.activity.forwarding(hash, Instant::now());
+        let result = forwarder.submit(tx, &hash).await;
+        let unix_time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        attempt.ended(&result, unix_time, Instant::now());
+        result
     }
 
     /// The transaction's signature, for this node's network, and the
@@ -2190,6 +2211,15 @@ impl<S: Storage + Send + Sync + 'static> ApiBackend for NodeBackend<S> {
     async fn list_validators(&self) -> Result<Vec<Validator>, ApiError> {
         // Phase 1 minimal: no validator tracking yet.
         Ok(Vec::new())
+    }
+
+    async fn node_status(&self) -> Result<NodeStatus, ApiError> {
+        self.status_now().await
+    }
+
+    async fn transaction_status(&self, hash: String) -> Result<TransactionStatus, ApiError> {
+        let parsed: Hash = hash.parse().map_err(|e: String| ApiError::Invalid(e))?;
+        self.transaction_status_now(&parsed).await
     }
 }
 

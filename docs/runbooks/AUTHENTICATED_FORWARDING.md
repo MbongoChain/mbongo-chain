@@ -138,9 +138,18 @@ Remove its line from `followers`, and replace the file in one step:
 mv listener.json.new listener.json
 ```
 
-**It takes effect on the next connection, with no restart.** A request already in progress can still
-finish, within 15 seconds. While the file cannot be read or is not valid, no follower is accepted,
-so write the new one aside and move it.
+**It takes effect at once, with no restart:**
+
+| Moment | Effect |
+|---|---|
+| A new connection after the change | Refused, `not_authorized` |
+| A connection that was open, whose request is not complete yet | Refused, `not_authorized`. The list is read again when the request is complete |
+| A request that had passed that last check | Goes on to admission. This is a matter of milliseconds |
+| A transaction the producer had admitted | Stays. Withdrawing a node does not undo what it sent |
+
+A connection carries one request, and no TLS session is ever resumed, so nothing else of an earlier
+authorization is left. While the file cannot be read or is not valid, no follower is accepted, so write
+the new one aside and move it.
 
 Then remove its certificate from `followers.pem`, at the next restart. Until then its handshake still
 succeeds, and it is refused at the second step.
@@ -189,6 +198,9 @@ calendar:
 ```bash
 openssl x509 -in follower.pem -noout -enddate
 ```
+
+The certificate is judged once for each connection, in the handshake. One that expires while a connection
+is open can still carry that connection's one request, for 20 seconds at most.
 
 Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 

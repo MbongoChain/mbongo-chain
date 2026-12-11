@@ -9,6 +9,8 @@
 //! 3. the list: that certificate's SHA-256 has to be on it. The list is read
 //!    again for each connection, and one that cannot be read accepts no one;
 //! 4. [`forward_router`]: two methods, with the producer's ordinary admission.
+//!    The list is read once more when the request is complete, so a node that
+//!    was withdrawn while its connection was open is refused.
 //!
 //! It opens no other way in. The ordinary RPC keeps its own address.
 
@@ -184,7 +186,7 @@ pub async fn run<B: RpcBackend>(
 
 /// One connection, from its handshake to the answer.
 async fn serve<B: RpcBackend>(
-    shared: &Shared<B>,
+    shared: &Arc<Shared<B>>,
     acceptor: &TlsAcceptor,
     stream: TcpStream,
     from: IpAddr,
@@ -206,6 +208,11 @@ async fn serve<B: RpcBackend>(
         // Only an answer is left to give.
         _ => shared.limits.exchange.min(shared.limits.handshake),
     };
+    let again = Arc::clone(shared);
+    let still_listed = move || {
+        let shared = Arc::clone(&again);
+        async move { listed(&shared, fingerprint).await.is_some() }
+    };
     let connection = http1::Builder::new()
         .keep_alive(false)
         .timer(TokioTimer::new())
@@ -213,20 +220,16 @@ async fn serve<B: RpcBackend>(
         .max_buf_size(16 * 1024)
         .serve_connection(
             TokioIo::new(tls),
-            TowerToHyperService::new(forward_router(access)),
+            TowerToHyperService::new(forward_router(access, still_listed)),
         );
     if timeout(time, connection).await.is_err() {
         notes.warn("forwarding: a request took too long", &from.to_string());
     }
 }
 
-/// What the holder of this certificate may do, by the list as it is now.
-async fn authorize<B: RpcBackend>(
-    shared: &Shared<B>,
-    certificate: Fingerprint,
-    from: IpAddr,
-) -> (ForwardAccess<B>, Option<Slot<Fingerprint>>) {
-    let notes = &shared.notes;
+/// The name of the node that holds this certificate, by the list as it is now.
+/// An unreadable list names no one.
+async fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
     let path = shared.config.path.clone();
     let read = tokio::task::spawn_blocking(move || Followers::read(&path));
     let list = match timeout(shared.limits.handshake, read).await {
@@ -234,25 +237,32 @@ async fn authorize<B: RpcBackend>(
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("reading it took too long".to_string()),
     };
-    let name = match &list {
-        Ok(list) => list.name_of(certificate),
+    match list {
+        Ok(list) => list.name_of(certificate).map(str::to_owned),
         Err(e) => {
-            notes.warn(
-                "forwarding: NO NODE IS ACCEPTED, the list cannot be read",
-                e,
-            );
-            return (ForwardAccess::NotAuthorized, None);
+            let kind = "forwarding: NO NODE IS ACCEPTED, the list cannot be read";
+            shared.notes.warn(kind, &e);
+            None
         }
-    };
-    let Some(name) = name else {
-        notes.warn(
-            "forwarding: a trusted certificate is not on the list",
+    }
+}
+
+/// What the holder of this certificate may do.
+async fn authorize<B: RpcBackend>(
+    shared: &Shared<B>,
+    certificate: Fingerprint,
+    from: IpAddr,
+) -> (ForwardAccess<B>, Option<Slot<Fingerprint>>) {
+    let Some(name) = listed(shared, certificate).await else {
+        shared.notes.warn(
+            "forwarding: a trusted certificate is not accepted",
             &format!("{from}, {certificate}"),
         );
         return (ForwardAccess::NotAuthorized, None);
     };
     let Some(slot) = shared.followers.take(certificate) else {
-        notes.warn("forwarding: a follower has too many open connections", name);
+        let kind = "forwarding: a follower has too many open connections";
+        shared.notes.warn(kind, &name);
         return (ForwardAccess::Busy, None);
     };
     log::debug!("forward listener: {name} connected from {from}");

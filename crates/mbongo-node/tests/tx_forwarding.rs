@@ -314,6 +314,48 @@ impl Certificates {
     }
 }
 
+/// How a log could show a transaction: its signature as hex, and as `Debug`
+/// prints the bytes.
+fn shapes(tx: &Transaction) -> [String; 2] {
+    let bytes = format!("{:?}", &tx.signature[..16]);
+    [
+        hex::encode(tx.signature),
+        bytes.trim_matches(['[', ']']).to_string(),
+    ]
+}
+
+/// The line `debug!("Sync response from {peer}: {response:?}")` of
+/// `mbongo-network/src/p2p.rs`, as `env_logger` writes it, and no other.
+fn is_synced_block(line: &str) -> bool {
+    let Some((head, message)) = line.split_once("] ") else {
+        return false;
+    };
+    let mut words = head.split_whitespace().skip(1);
+    words.next() == Some("DEBUG")
+        && words.next() == Some("mbongo_network::p2p")
+        && words.next().is_none()
+        && message.starts_with("Sync response from ")
+}
+
+#[test]
+fn only_the_synced_block_line_is_left_out() {
+    let p2p = "[2026-12-11T00:00:00Z DEBUG mbongo_network::p2p] ";
+    assert!(is_synced_block(&format!(
+        "{p2p}Sync response from 12D3: Blocks"
+    )));
+    let others = [
+        format!("{p2p}Sync request from 12D3: GetHeight"),
+        format!("{p2p}x Sync response from 12D3"),
+        p2p.replace("DEBUG", "INFO ") + "Sync response from 12D3",
+        p2p.replace("network::p2p", "node::backend") + "Sync response from 12D3",
+        "Sync response from 12D3".to_string(),
+        String::new(),
+    ];
+    for line in others {
+        assert!(!is_synced_block(&line), "{line}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_takes_transactions_to_the_producer() {
     scenario(false).await;
@@ -474,25 +516,24 @@ async fn scenario(tls: bool) {
         let text = String::from_utf8(tls_file(name)).unwrap();
         text.lines().nth(1).unwrap().to_string()
     });
-    // As hex, and as `Debug` would print the bytes.
-    let signatures = expected.map(|tx| {
-        let bytes = format!("{:?}", &tx.signature[..16]);
-        [
-            hex::encode(tx.signature),
-            bytes.trim_matches(['[', ']']).to_string(),
-        ]
-    });
+    let included = expected.map(shapes);
+    let uncommitted = [&forged, &foreign, &gap, &lost].map(shapes);
     for n in all {
         let log = std::fs::read_to_string(n.log_path()).unwrap();
         assert!(log.contains("DEBUG"), "the log was not written");
         for key in &keys {
             assert!(!log.contains(key.as_str()), "{} shows a key", n.rpc);
         }
-        // At the debug level, the P2P layer writes the blocks that a peer
-        // serves, which are public. Forwarding writes no transaction.
-        for line in log.lines().filter(|l| !l.contains("Sync response from ")) {
-            for signature in signatures.iter().flatten() {
-                assert!(!line.contains(signature.as_str()), "{}: {line}", n.rpc);
+        // No transaction that no block holds, on any line at all.
+        for text in uncommitted.iter().flatten() {
+            assert!(!log.contains(text.as_str()), "{} shows {text}", n.rpc);
+        }
+        // One line of the P2P layer, at the debug level, writes the blocks that
+        // a peer serves, which are public. It is left out for transactions in
+        // blocks, by its level, its module and its first words.
+        for line in log.lines().filter(|line| !is_synced_block(line)) {
+            for text in included.iter().flatten() {
+                assert!(!line.contains(text.as_str()), "{}: {line}", n.rpc);
             }
         }
     }

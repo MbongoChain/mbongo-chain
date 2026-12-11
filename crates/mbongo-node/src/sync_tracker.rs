@@ -50,6 +50,8 @@ struct PeerSync {
     /// Last height this peer answered. Never set from an announcement: an
     /// announced height is unverified, and only prompts a height request.
     reported_height: u64,
+    /// It answered at least once, so `reported_height` is its word and not 0.
+    answered: bool,
     wants_height: bool,
     height_in_flight: bool,
     failures: u32,
@@ -153,8 +155,17 @@ impl SyncTracker {
     pub fn height_answered(&mut self, peer: PeerId, height: u64) {
         if let Some(entry) = self.peers.get_mut(&peer) {
             entry.reported_height = height;
+            entry.answered = true;
             entry.height_in_flight = false;
         }
+    }
+
+    /// How many peers are connected, and the highest height one of them
+    /// reported. For the status endpoint: the height is unverified.
+    pub fn summary(&self) -> (usize, Option<u64>) {
+        let connected = self.peers.values().filter(|p| p.connected);
+        let answered = connected.clone().filter(|p| p.answered);
+        (connected.count(), answered.map(|p| p.reported_height).max())
     }
 
     /// The peer to ask for blocks now, and the height it reported: the highest
@@ -306,6 +317,26 @@ impl SyncTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_counts_connected_peers_and_what_they_answered() {
+        let (mut tracker, now) = (SyncTracker::default(), Instant::now());
+        let (a, b) = (PeerId::random(), PeerId::random());
+        assert_eq!(tracker.summary(), (0, None));
+        tracker.peer_connected(a);
+        tracker.peer_connected(b);
+        // Connected, and nothing answered: no height, which is not height 0.
+        assert_eq!(tracker.summary(), (2, None));
+        tracker.height_answered(a, 0);
+        assert_eq!(tracker.summary(), (2, Some(0)));
+        tracker.height_answered(b, 9);
+        assert_eq!(tracker.summary(), (2, Some(9)));
+        // A peer that leaves takes its word with it, in backoff or not.
+        tracker.peer_disconnected(b, true, now);
+        assert_eq!(tracker.summary(), (1, Some(0)));
+        tracker.peer_disconnected(a, false, now);
+        assert_eq!(tracker.summary(), (0, None));
+    }
 
     fn tracker_with(peers: &[PeerId]) -> SyncTracker {
         let mut tracker = SyncTracker::default();

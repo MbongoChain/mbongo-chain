@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use axum::{
     body::Bytes,
     extract::{rejection::BytesRejection, DefaultBodyLimit, State},
@@ -75,17 +77,31 @@ pub enum ForwardAccess<B> {
 /// It serves [`FORWARD_METHODS`], one request at a time, with no batch and no
 /// CORS. Every transaction counts as a forwarded one: [`FORWARDED_HEADER`] is
 /// not read here, so forging it or leaving it out changes nothing.
-pub fn forward_router<B: RpcBackend>(access: ForwardAccess<B>) -> Router {
+///
+/// `still_listed` is asked once the whole request has arrived, just before the
+/// backend is. The connection may have been open for a while by then, and the
+/// node withdrawn meanwhile.
+pub fn forward_router<B, F, L>(access: ForwardAccess<B>, still_listed: F) -> Router
+where
+    B: RpcBackend,
+    F: Fn() -> L + Clone + Send + Sync + 'static,
+    L: Future<Output = bool> + Send + 'static,
+{
     Router::new()
-        .route("/rpc", post(handle_forward::<B>))
+        .route("/rpc", post(handle_forward::<B, F, L>))
         .layer(DefaultBodyLimit::max(MAX_FORWARD_REQUEST_BYTES))
-        .with_state(access)
+        .with_state((access, still_listed))
 }
 
-async fn handle_forward<B: RpcBackend>(
-    State(access): State<ForwardAccess<B>>,
+async fn handle_forward<B, F, L>(
+    State((access, still_listed)): State<(ForwardAccess<B>, F)>,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> Response
+where
+    B: RpcBackend,
+    F: Fn() -> L + Clone + Send + Sync + 'static,
+    L: Future<Output = bool> + Send + 'static,
+{
     // The body is read before anything is answered, and bounded. An answer
     // sent over an unread body can be lost when the connection closes.
     let request = body.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -98,16 +114,17 @@ async fn handle_forward<B: RpcBackend>(
         )
             .into_response()
     };
+    let not_authorized = || {
+        refuse(
+            StatusCode::FORBIDDEN,
+            RpcErrorCode::InternalError,
+            "this node is not authorized to forward transactions",
+            Some(SubmitFailure::NotAuthorized),
+        )
+    };
     let backend = match access {
         ForwardAccess::Granted(backend) => backend,
-        ForwardAccess::NotAuthorized => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                RpcErrorCode::InternalError,
-                "this node is not authorized to forward transactions",
-                Some(SubmitFailure::NotAuthorized),
-            )
-        }
+        ForwardAccess::NotAuthorized => return not_authorized(),
         ForwardAccess::Busy => {
             return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -135,6 +152,9 @@ async fn handle_forward<B: RpcBackend>(
             "this listener serves submit_transaction and get_chain_info only",
             None,
         );
+    }
+    if !still_listed().await {
+        return not_authorized();
     }
     let answer = process_single(&backend, request, true).await;
     let status = answer.error.as_ref().map_or(StatusCode::OK, |e| http_status_for_error(e.code));
