@@ -250,7 +250,13 @@ fn producer_route(
         (None, Some(file)) => {
             let endpoint = ProducerEndpoint::load(file, chain_keys)
                 .map_err(|e| format!("--producer-endpoint {e}"))?;
-            let mut notes = vec![format!("with certificate {}", endpoint.fingerprint)];
+            let mut notes = vec![
+                format!("with certificate {}", endpoint.fingerprint),
+                format!(
+                    "over at most {} kept connections",
+                    backend::forwarder::MAX_SECURE_CONNECTIONS
+                ),
+            ];
             notes.extend(endpoint.notice.clone());
             Forwarder::secure(endpoint.url, endpoint.tls, timeout, chain_id)
                 .map(|route| Some((route, notes)))
@@ -1106,7 +1112,7 @@ mod tests {
         let args = parse(&["--dev", "--producer-endpoint", &endpoint]).unwrap();
         let (target, notes) = route(&args).unwrap().unwrap();
         assert_eq!(target, "https://localhost:9955/rpc");
-        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(forward_listener_config(&args, &[]).unwrap().is_none());
         let timeout = ["--forward-timeout-ms", "900"];
         assert!(parse(&[&["--dev", "--producer-endpoint", "x"], &timeout[..]].concat()).is_ok());
