@@ -897,6 +897,37 @@
       "path": "url <- multiaddr 0.18.2 <- libp2p 0.53.2 <- mbongo-network, mbongo-node, mbongo-stress; url <- reqwest 0.12.26 <- mbongo-compute <- mbongo-node; mbongo-api reaches it only through the build script of utoipa-swagger-ui 7.1.0"
     },
     {
+      "id": "RUSTSEC-2026-0620",
+      "kind": "vulnerability",
+      "package": "curve25519-dalek",
+      "version": "4.1.3",
+      "scope": "compiled-runtime",
+      "reached_by": [
+        "mbongo-api",
+        "mbongo-compute",
+        "mbongo-consensus",
+        "mbongo-core",
+        "mbongo-network",
+        "mbongo-node",
+        "mbongo-runtime",
+        "mbongo-storage",
+        "mbongo-stress",
+        "mbongo-verification",
+        "mbongo-wallet"
+      ],
+      "title": "Scalar Multiplication Arithmetic Bug in AVX-512 Backend",
+      "status": "open",
+      "decision": "Recorded on 2026-12-10 (SEC-DEP-3), from the RustSec advisory of 2026-11-29. Assessed: the affected AVX-512 backend of 4.1.3 is compiled only by a nightly rustc, and every toolchain this repository pins is stable (1.94.0, 1.85.0). Not accepted: the patch is a major version, and a node built with nightly would be exposed. See rust-advisories.md, Recorded 2026-12-10.",
+      "patched": [
+        ">= 5.1.0"
+      ],
+      "unaffected": [
+        "< 1.1.0"
+      ],
+      "aliases": [],
+      "path": "curve25519-dalek <- ed25519-dalek 2.2.0 <- mbongo-core and every crate above it; also <- libp2p-noise 0.44.0, snow 0.9.7 and x25519-dalek 2.0.1 <- libp2p 0.53.2 <- mbongo-network; x25519-dalek <- mbongo-compute"
+    },
+    {
       "id": "YANKED",
       "kind": "yanked",
       "package": "core2",
