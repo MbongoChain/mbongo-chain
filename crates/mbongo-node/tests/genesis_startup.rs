@@ -62,8 +62,11 @@ fn refused(args: &[&str], data: &Path) -> Output {
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(30) {
             child.kill().unwrap();
-            let _ = child.wait();
-            panic!("the node kept running: {args:?}");
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the node kept running: {args:?}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -95,9 +98,9 @@ fn running(args: &[&str], data: &Path) -> (Child, String) {
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
+            // Read on when nobody listens any more: a node whose stdout is
+            // closed panics at its next line, and gives its directory up.
+            let _ = tx.send(line);
         }
     });
     let mut banner = String::new();
@@ -329,8 +332,10 @@ fn starts_and_restarts_on_its_own_genesis() {
     // cannot leave it running.
     let (mut first, _) = running(&["--dev"], &dev_data);
     let out = refused(&["--dev"], &dev_data);
+    let ended = first.try_wait().unwrap();
     first.kill().unwrap();
     first.wait().unwrap();
+    assert!(ended.is_none(), "the first node ended by itself: {ended:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("storage error"), "{stderr}");
     // An engine failure (the lock), not a refusal of the directory's content.

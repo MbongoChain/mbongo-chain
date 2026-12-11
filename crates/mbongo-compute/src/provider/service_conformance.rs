@@ -47,6 +47,7 @@ use crate::data_plane::{
 };
 use crate::execution::{reference_input_commitment, reference_output_commitment};
 use crate::identity::{CapabilityId, ExecutorKey, IdSource, ObjectId, SessionId};
+use crate::inference::canonical::canonicalize;
 use crate::job::{job_spec_digest, JobSource, RuntimeAdapter, RuntimeIdentity, JOB_TAG};
 use crate::mvp::client::random_bytes;
 use crate::provider::durable::{DurableStore, RetentionPolicy};
@@ -83,18 +84,29 @@ fn node() -> String {
         .to_string()
 }
 
-/// The canonical `fixture-sum` job spec of the contract vectors.
+/// The job's wall-time limit, as in `provider_contract` and
+/// `provider_transport`.
+///
+/// The vectors say 5 s. That limit also bounds the start of Node, and the first
+/// job of a CI run has taken up to 4.3 s in passing runs: past 5 s it ends in
+/// `JOB_LIMIT_WALL_TIME`. The deadline is not this suite's subject:
+/// `provider_contract` (`s2_4`) tests it. The limit changes nothing in the
+/// job's output.
+const TEST_MAX_WALL_MS: u64 = 30_000;
+
+/// The `fixture-sum` job spec of the contract vectors, with
+/// [`TEST_MAX_WALL_MS`].
 fn job_spec() -> Vec<u8> {
     let path = Path::new(ROOT).join("test-vectors/job/job-contract-v1.json");
     let vectors: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).expect("vectors")).expect("vectors parse");
-    vectors["specs"]
+    let mut spec = vectors["specs"]
         .as_array()
         .and_then(|specs| specs.iter().find(|s| s["name"] == "fixture-sum"))
-        .and_then(|spec| spec["canonical"].as_str())
-        .expect("fixture-sum")
-        .as_bytes()
-        .to_vec()
+        .expect("fixture-sum")["spec"]
+        .clone();
+    spec["limits"]["max_wall_ms"] = TEST_MAX_WALL_MS.into();
+    canonicalize(&spec.to_string(), 1 << 20).expect("canonical spec")
 }
 
 /// A lease as a worker uses it: the session it was offered in, and the lease.
@@ -174,7 +186,7 @@ impl ProviderSubject {
                 capability_secs: GRANT_SECS,
             },
             limits: ProviderLimits {
-                max_wall_ms: 30_000,
+                max_wall_ms: TEST_MAX_WALL_MS,
                 ..defaults.limits
             },
             ..defaults
@@ -329,6 +341,20 @@ impl ProviderSubject {
                 Ok(plain.as_bytes().to_vec())
             }
             Err(e) => Err(Refusal::Denied(format!("{e:?}"))),
+        }
+    }
+
+    /// Prints why an attempt failed, for a reader of a failed run. The worker
+    /// reports every job failure as `Execution`: the wall-time limit, a runner
+    /// that failed and a refused output look the same in an `Outcome`. The
+    /// job's own code, and the runner's failed step, are free of job content.
+    fn explain_failure(&self, task_id: [u8; 32]) {
+        let status = self.service.view(&self.core(), task_id).expect("durable state");
+        let code = status.and_then(|s| s.failure_code);
+        println!("attempt failed, job code: {code:?}");
+        // The capture is shared by the process: a line can be another test's.
+        for line in captured_lines().iter().filter(|l| l.contains("runner failed: ")) {
+            println!("captured: {line}");
         }
     }
 
@@ -522,6 +548,9 @@ impl Subject for ProviderSubject {
             Err(e) => Outcome::Aborted(e.to_string()),
         };
         self.render(&format!("{outcome:?}"));
+        if let Outcome::Failed(task_id, _) = outcome {
+            self.explain_failure(task_id);
+        }
         outcome
     }
 
