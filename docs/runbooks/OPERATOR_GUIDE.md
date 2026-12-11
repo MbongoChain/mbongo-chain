@@ -210,11 +210,27 @@ producer switches, then followers drop the old one.
 **Revocation.** Remove the follower from the list and replace the file in one step. A connection that is open is
 refused at its next request, with no restart. There is no revocation list and no OCSP.
 
-**Firewall: required.** Let in, on the forward port, the followers' addresses and nothing else.
+**Firewall: required,** not advised. Let in, on the forward port, the followers' addresses and nothing else. The node
+does not check it.
 
-**Residual risk.** Measured on isolated networks on one machine: **three hostile source addresses that reach the
-port stop most forwarding, and six stop all of it,** while blocks go on. The firewall is the only protection
-today. A design that reduces this is proposed and not built.
+**Residual risk, as #309 stands.** Measured on isolated networks on one machine: **three hostile source addresses
+that reach the port stop most forwarding, and six stop all of it,** while blocks go on.
+
+**Planned change, approved and not merged: SEC-01.** Its design is
+[`S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`](../architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md), section 5.1.
+What it would change for an operator:
+
+| | As #309 stands | With SEC-01 |
+|---|---|---|
+| Connections of a follower | One for each transaction | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
+| Before authentication | 128 places, 48 for one source address | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it |
+| After authentication | Shared with the above | **80 places of their own, 8 for one follower** |
+| A follower withdrawn | Refused at its next request | Its connections are **closed within 250 ms** |
+| A connection's life | One request | Idle at most 60 s, and renewed after 10 minutes, so an expired certificate is noticed |
+
+**Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
+was sent. **Followers behind one address share its 4 places,** so two that connect at the same moment can be refused
+once. The firewall remains the protection against hostile addresses. Its measured results will be in its pull request.
 
 ## 12. Reporting a security problem
 
