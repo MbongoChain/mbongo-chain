@@ -359,6 +359,12 @@ impl<S: Storage> NodeBackend<S> {
         self.gate = Arc::new(gate);
     }
 
+    /// Holds the single writer, for a test that needs admission to wait.
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.writer).lock_owned().await
+    }
+
     /// Waits for the single writer.
     async fn lock_writer(&self) -> Writer<'_> {
         Writer {

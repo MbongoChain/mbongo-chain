@@ -82,6 +82,13 @@ pub enum ForwardAccess<B> {
 /// backend is. The connection may have been open for a while by then, and the
 /// node withdrawn meanwhile. A refusal of that kind also ends the connection.
 ///
+/// `withdrawn` ends when the node stops being authorized. A request still
+/// waiting for the backend then gets the same refusal, and the backend's work is
+/// dropped. That is only true to say because the producer's admission can be
+/// dropped at its lock waits alone, and does the rest without a pause: dropped,
+/// it admitted nothing. A request that the backend has finished is answered as
+/// it went. Nothing admitted is taken back.
+///
 /// A connection can carry several requests. Each has `request_time`, from its
 /// headers to its answer. A request past that has no answer: `abort` is
 /// notified, and the caller ends the connection. An answer of failure would be
@@ -91,9 +98,10 @@ pub enum ForwardAccess<B> {
 /// opens a new connection for its next request. Closing a connection without
 /// that word could cross a request already on its way, whose outcome would be
 /// unknown.
-pub fn forward_router<B, F, L>(
+pub fn forward_router<B, F, L, W, M>(
     access: ForwardAccess<B>,
     still_listed: F,
+    withdrawn: W,
     request_time: std::time::Duration,
     abort: std::sync::Arc<tokio::sync::Notify>,
     last: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -102,12 +110,15 @@ where
     B: RpcBackend,
     F: Fn() -> L + Clone + Send + Sync + 'static,
     L: Future<Output = bool> + Send + 'static,
+    W: Fn() -> M + Clone + Send + Sync + 'static,
+    M: Future<Output = ()> + Send + 'static,
 {
     Router::new()
-        .route("/rpc", post(handle_forward::<B, F, L>))
+        .route("/rpc", post(handle_forward::<B, F, L, W, M>))
         .with_state(ForwardState {
             access,
             still_listed,
+            withdrawn,
             request_time,
             abort,
             last,
@@ -116,19 +127,25 @@ where
 
 /// What [`forward_router`] gives each request.
 #[derive(Clone)]
-struct ForwardState<B, F> {
+struct ForwardState<B, F, W> {
     access: ForwardAccess<B>,
     still_listed: F,
+    withdrawn: W,
     request_time: std::time::Duration,
     abort: std::sync::Arc<tokio::sync::Notify>,
     last: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-async fn handle_forward<B, F, L>(State(state): State<ForwardState<B, F>>, body: Body) -> Response
+async fn handle_forward<B, F, L, W, M>(
+    State(state): State<ForwardState<B, F, W>>,
+    body: Body,
+) -> Response
 where
     B: RpcBackend,
     F: Fn() -> L + Clone + Send + Sync + 'static,
     L: Future<Output = bool> + Send + 'static,
+    W: Fn() -> M + Clone + Send + Sync + 'static,
+    M: Future<Output = ()> + Send + 'static,
 {
     let abort = std::sync::Arc::clone(&state.abort);
     let last = std::sync::Arc::clone(&state.last);
@@ -144,17 +161,20 @@ where
     std::future::pending().await
 }
 
-async fn answer_forward<B, F, L>(state: ForwardState<B, F>, body: Body) -> Response
+async fn answer_forward<B, F, L, W, M>(state: ForwardState<B, F, W>, body: Body) -> Response
 where
     B: RpcBackend,
     F: Fn() -> L + Clone + Send + Sync + 'static,
     L: Future<Output = bool> + Send + 'static,
+    W: Fn() -> M + Clone + Send + Sync + 'static,
+    M: Future<Output = ()> + Send + 'static,
 {
     // The body is read before anything is answered, and bounded. An answer
     // sent over an unread body can be lost when the connection closes.
     let ForwardState {
         access,
         still_listed,
+        withdrawn,
         ..
     } = state;
     let body = to_bytes(body, MAX_FORWARD_REQUEST_BYTES).await;
@@ -213,10 +233,17 @@ where
             None,
         );
     }
+    // Made before the last check: it checks again as it starts.
+    let withdrawn = withdrawn();
     if !still_listed().await {
         return not_authorized();
     }
-    let answer = process_single(&backend, request, true).await;
+    // Finished work wins a tie: its answer is the truth.
+    let answer = tokio::select! {
+        biased;
+        answer = process_single(&backend, request, true) => answer,
+        () = withdrawn => return not_authorized(),
+    };
     let status = answer.error.as_ref().map_or(StatusCode::OK, |e| http_status_for_error(e.code));
     (status, Json(answer)).into_response()
 }

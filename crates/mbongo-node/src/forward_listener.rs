@@ -49,6 +49,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use mbongo_network::rate_limit::{source_key, InboundRateConfig, RateLimiter, SourceKey};
 use mbongo_network::{forward_router, ForwardAccess, RpcBackend};
+use rustls::pki_types::CertificateDer;
+use rustls::server::danger::ClientCertVerifier;
+use rustls::time_provider::TimeProvider;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, timeout_at};
@@ -84,12 +87,17 @@ pub struct Limits {
     /// Longest wait for the next request on an established connection.
     pub idle: Duration,
     /// Age at which an established connection is told to end, at its next
-    /// answer. A new one shows its certificate again, so an expiry takes effect
-    /// within this time, and the idle limit after it.
+    /// answer. A new one goes through a full handshake again. The certificate's
+    /// dates are also checked at each request, so an expiry does not wait for
+    /// this.
     pub max_age: Duration,
     /// How often the list file is read. A withdrawal takes effect within this
-    /// time.
+    /// time, and the time the read takes.
     pub list_poll: Duration,
+    /// Age past which the list last read is not trusted: no node is accepted
+    /// until a read completes. A stalled disk then stops forwarding rather
+    /// than keep a withdrawn node in.
+    pub list_stale: Duration,
 }
 
 impl Default for Limits {
@@ -112,6 +120,7 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             max_age: Duration::from_secs(600),
             list_poll: Duration::from_millis(250),
+            list_stale: Duration::from_secs(1),
         }
     }
 }
@@ -179,6 +188,11 @@ struct Shared<B> {
     followers: Slots<Fingerprint>,
     /// The list, as the file last held it, or why it could not be read.
     list: watch::Receiver<Arc<Result<Followers, String>>>,
+    /// When the last read of the list ended, well or not.
+    read_at: Arc<Mutex<Instant>>,
+    /// Judges a certificate again at each request, with the handshake's clock.
+    verifier: Arc<dyn ClientCertVerifier>,
+    clock: Arc<dyn TimeProvider>,
     notes: Notes,
 }
 
@@ -193,8 +207,14 @@ pub async fn run<B: RpcBackend>(
     let path = config.path.clone();
     let mut rate = RateLimiter::new(limits.rate, Instant::now());
     let first = read_list(path.clone()).await;
+    let read_at = Arc::new(Mutex::new(Instant::now()));
     let (changes, list) = watch::channel(Arc::new(first));
-    tokio::spawn(watch_list(path, limits.list_poll, changes));
+    tokio::spawn(watch_list(
+        path,
+        limits.list_poll,
+        changes,
+        Arc::clone(&read_at),
+    ));
     let shared = Arc::new(Shared {
         limits,
         backend,
@@ -203,6 +223,9 @@ pub async fn run<B: RpcBackend>(
         established: Slots::new(limits.established),
         followers: Slots::new(limits.per_follower),
         list,
+        read_at,
+        verifier: Arc::clone(&config.verifier),
+        clock: Arc::clone(&config.tls.time_provider),
         notes: Notes::default(),
     });
     loop {
@@ -249,16 +272,19 @@ async fn read_list(path: std::path::PathBuf) -> Result<Followers, String> {
 }
 
 /// Reads the list at `path` every `poll`, and publishes it when it changes.
-/// Nothing waits on the file but this task, so a slow disk delays a
-/// withdrawal, and never makes a listed follower look unlisted.
+/// Nothing waits on the file but this task, and it reads once at a time, so
+/// one read is the most work a slow disk can hold. Past `list_stale` without a
+/// read, no node is accepted: see [`listed`].
 async fn watch_list(
     path: std::path::PathBuf,
     poll: Duration,
     changes: watch::Sender<Arc<Result<Followers, String>>>,
+    read_at: Arc<Mutex<Instant>>,
 ) {
     while !changes.is_closed() {
         sleep(poll).await;
         let now = read_list(path.clone()).await;
+        *read_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         changes.send_if_modified(|list| {
             let changed = **list != now;
             if changed {
@@ -301,10 +327,29 @@ async fn serve<B: RpcBackend>(
         return notes.warn("forwarding: no certificate", &from.to_string());
     };
     let fingerprint = Fingerprint::of(certificate);
-    let again = Arc::clone(shared);
+    let chain: Arc<[CertificateDer<'static>]> = tls.get_ref().1.peer_certificates().map_or_else(
+        || Arc::from([]),
+        |all| all.iter().map(|c| c.clone().into_owned()).collect(),
+    );
+    let (again, chain_again) = (Arc::clone(shared), Arc::clone(&chain));
     let still_listed = move || {
-        let shared = Arc::clone(&again);
-        async move { listed(&shared, fingerprint).is_some() }
+        let (shared, chain) = (Arc::clone(&again), Arc::clone(&chain_again));
+        async move { authorized(&shared, fingerprint, &chain) }
+    };
+    let (again, chain_again) = (Arc::clone(shared), Arc::clone(&chain));
+    let withdrawn = move || {
+        let (shared, chain) = (Arc::clone(&again), Arc::clone(&chain_again));
+        let mut changes = shared.list.clone();
+        changes.borrow_and_update();
+        async move {
+            // A change wakes it at once; staleness and expiry, at the poll.
+            while authorized(&shared, fingerprint, &chain) {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = sleep(shared.limits.list_poll) => {}
+                }
+            }
+        }
     };
     let (access, established) = authorize(shared, fingerprint, from);
     let mut builder = http1::Builder::new();
@@ -313,7 +358,14 @@ async fn serve<B: RpcBackend>(
         // Refused: one answer, on the pending budget, and the connection ends.
         builder.keep_alive(false).header_read_timeout(limits.handshake);
         let last = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let router = forward_router(access, still_listed, limits.handshake, Arc::default(), last);
+        let router = forward_router(
+            access,
+            still_listed,
+            withdrawn,
+            limits.handshake,
+            Arc::default(),
+            last,
+        );
         let connection =
             builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
         let _ = timeout(limits.handshake, connection).await;
@@ -329,6 +381,7 @@ async fn serve<B: RpcBackend>(
     let router = forward_router(
         access,
         still_listed,
+        withdrawn,
         limits.request,
         Arc::clone(&abort),
         Arc::clone(&last),
@@ -367,9 +420,43 @@ async fn serve<B: RpcBackend>(
     }
 }
 
+/// Whether a request from this certificate may go to the producer now: it is
+/// on the list as last read, and its dates are valid by the handshake's clock.
+/// The handshake checked the rest of the certificate, and nothing else changes
+/// while the node runs.
+fn authorized<B: RpcBackend>(
+    shared: &Shared<B>,
+    certificate: Fingerprint,
+    chain: &[CertificateDer<'static>],
+) -> bool {
+    let Some((leaf, rest)) = chain.split_first() else {
+        return false;
+    };
+    let Some(now) = shared.clock.current_time() else {
+        return false;
+    };
+    if let Err(e) = shared.verifier.verify_client_cert(leaf, rest, now) {
+        shared.notes.warn(
+            "forwarding: a certificate is no longer valid",
+            &e.to_string(),
+        );
+        return false;
+    }
+    listed(shared, certificate).is_some()
+}
+
 /// The name of the node that holds this certificate, by the list as it was
-/// last read. An unreadable list names no one.
+/// last read. An unreadable list, or one not read in time, names no one.
 fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
+    let read_at = *shared.read_at.lock().unwrap_or_else(PoisonError::into_inner);
+    if read_at.elapsed() > shared.limits.list_stale {
+        let kind = "forwarding: NO NODE IS ACCEPTED, the list has not been read in time";
+        shared.notes.warn(
+            kind,
+            &format!("{:?} since the last read", read_at.elapsed()),
+        );
+        return None;
+    }
     let list = Arc::clone(&shared.list.borrow());
     match &*list {
         Ok(list) => list.name_of(certificate).map(str::to_owned),

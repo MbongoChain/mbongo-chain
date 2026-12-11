@@ -248,3 +248,17 @@ fn a_key_that_others_can_read_is_refused() {
     };
     assert!(err.contains("expected mode 600"), "{err}");
 }
+
+/// The list is read again while the node runs: its size bounds that work. A
+/// file past 1 MiB is refused unread, and the listener then accepts no one.
+#[test]
+fn a_list_past_one_mebibyte_is_refused() {
+    let files = Files::new();
+    let mut file = files.listener(&["follower-a"]);
+    let path = files.write("listener.json", &file.to_string());
+    assert!(Followers::read(&path).is_ok());
+    file["padding"] = Value::String("x".repeat(1024 * 1024));
+    let path = files.write("listener.json", &file.to_string());
+    let err = Followers::read(&path).unwrap_err();
+    assert!(err.contains("larger than 1048576 bytes"), "{err}");
+}

@@ -1059,7 +1059,9 @@ struct Sample {
     failures: std::collections::BTreeMap<String, usize>,
     /// The first message of each kind of failure.
     examples: std::collections::BTreeMap<String, String>,
-    started: Vec<(Instant, bool)>,
+    /// Each submission: when it was sent, whether it was admitted, and how long
+    /// its answer took, in seconds.
+    started: Vec<(Instant, bool, f64)>,
 }
 
 impl Sample {
@@ -1149,6 +1151,17 @@ impl Machine {
 
 /// One transfer every 100 ms: `warm` seconds not counted, then `secs`.
 fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sample {
+    traffic_every(node, account, warm, secs, Duration::from_millis(100))
+}
+
+/// One transfer every `every`, or one after another if it is zero.
+fn traffic_every(
+    node: &Machine,
+    account: &mut Account,
+    warm: u64,
+    secs: u64,
+    every: Duration,
+) -> Sample {
     let mut sample = Sample::default();
     let start = Instant::now();
     let begin = start + Duration::from_secs(warm);
@@ -1159,7 +1172,7 @@ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sampl
         if now < next {
             std::thread::sleep(next - now);
         }
-        next += Duration::from_millis(100);
+        next += every;
         let sent = Instant::now();
         let tx = account.transfer();
         let (answer, time) = node.timed_submit(&tx);
@@ -1167,7 +1180,7 @@ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sampl
             account.nonce += 1;
         }
         if sent >= begin {
-            sample.started.push((sent, answer.is_ok()));
+            sample.started.push((sent, answer.is_ok(), time));
             match answer {
                 Ok(()) => sample.latencies.push(time),
                 Err((kind, message)) => {
@@ -1597,11 +1610,18 @@ fn sec01_acceptance() {
         format!("it held at most {held} connections | {}", sample.line()),
     );
 
-    // ── V9: withdrawal during traffic, with and without an attack ──────
-    for k in [0usize, 6] {
+    // ── V9: withdrawal during traffic, with and without an attack, and
+    // with the other followers sending one transaction after another ──────
+    for (k, busy) in [(0usize, false), (6, false), (0, true)] {
         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
         let mut changed_at = None;
         let sample = std::thread::scope(|scope| {
+            if busy {
+                let (for_a, for_c) = (&mut for_a, &mut for_c);
+                let (a, c) = (&a, &c);
+                scope.spawn(move || traffic_every(a, for_a, 0, 20, Duration::ZERO));
+                scope.spawn(move || traffic_every(c, for_c, 0, 20, Duration::ZERO));
+            }
             let sender = scope.spawn(|| traffic(&b, &mut for_b, 0, 20));
             std::thread::sleep(Duration::from_secs(8));
             let without_b: Vec<(&str, &String)> =
@@ -1614,18 +1634,34 @@ fn sec01_acceptance() {
         });
         let (sample, left) = sample;
         let changed_at = changed_at.unwrap();
-        let late: Vec<f64> = sample
+        // Admission comes before the answer: the answer's time bounds it.
+        let after: Vec<f64> = sample
             .started
             .iter()
-            .filter(|(sent, ok)| *ok && *sent > changed_at + Duration::from_secs(1))
-            .map(|(sent, _)| (*sent - changed_at).as_secs_f64())
+            .filter(|(_, ok, _)| *ok)
+            .map(|(sent, _, took)| {
+                (*sent + Duration::from_secs_f64(*took)).saturating_duration_since(changed_at)
+            })
+            .filter(|d| !d.is_zero())
+            .map(|d| d.as_secs_f64())
             .collect();
+        let window = after.iter().copied().fold(0.0, f64::max);
+        let late: Vec<f64> = after.iter().copied().filter(|d| *d > 1.0).collect();
         list(&dir, &listed);
         let flood = attack.map(Attack::report).unwrap_or_default();
+        let name = if busy {
+            "A5 with the other followers busy".to_string()
+        } else {
+            format!("A5 at {k} sources")
+        };
         verdict(
-            &format!("A5 at {k} sources"),
+            &name,
             late.is_empty() && left == 0,
-            format!("admitted later than 1 s after: {late:?}, connections left after 1 s: {left} | {flood}"),
+            format!(
+                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left} | {flood}",
+                after.len(),
+                window * 1000.0
+            ),
         );
         std::thread::sleep(Duration::from_secs(1));
     }

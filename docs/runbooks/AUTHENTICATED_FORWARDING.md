@@ -64,9 +64,32 @@ Then exchange the two `.pem` files, and check the SHA-256 with the other operato
 channel**, such as a call. The security of the link rests on that check. A `.pem` file is public; a
 `.key` file is not.
 
-On Unix, a node refuses a key file that others can read. **On Windows it does not check:** restrict
-the file yourself. On both, nothing checks who can **write** `listener.json`, and whoever can write it
-decides who may forward. Keep it writable by the node's operator only.
+On Unix, a node refuses a key file that others can read. **On Windows it does not check,** and cannot
+without a new dependency: Rust's standard library reads no Windows access list. On both, nothing checks
+who can **write** `listener.json` or the certificates, and whoever can write them decides who may forward.
+
+### 2.1 Windows: permissions are the operator's
+
+Run the node under its own account, not an administrator's. Keep the `.key` files, the configuration files
+and `listener.json` in one directory of their own. Put the files in first: afterwards only an administrator can
+write there. Then, in PowerShell, with the node's account in place of `<account>`:
+
+```powershell
+icacls C:\mbongo\forward /inheritance:r /grant:r "<account>:(OI)(CI)(R)" "*S-1-5-32-544:(OI)(CI)(F)"
+```
+
+This removes what the directory inherited, lets the node's account read, and lets the Administrators group,
+named by its SID so that the command works in any language, change the files. Then check, file by file, that
+no one else is left:
+
+```powershell
+Get-ChildItem C:\mbongo\forward | ForEach-Object { $_.Name; (Get-Acl $_.FullName).Access |
+  Format-Table IdentityReference, FileSystemRights, AccessControlType, IsInherited -AutoSize }
+```
+
+Expect the node's account with `Read`, administrators, and `SYSTEM` at most. Any other entry, such as
+`Users` or `Everyone`, is a key others can read, or a list others can change. Check again after every
+copy or restore: a file copied in takes the permissions of where it lands. The node checks none of this.
 
 ## 3. Configure
 
@@ -107,9 +130,9 @@ Start with `--producer-endpoint endpoint.json`.
 Both nodes print the SHA-256 of their own certificate. Any error in a file stops the node before it
 opens its data. Nothing is ignored and nothing falls back.
 
-**Network:** let the followers' addresses reach the producer's forward port, and no others. The
-listener has limits for strangers, and a firewall rule is still the better protection: a handshake
-costs the producer some CPU before it knows who is there.
+**Network: required.** Let the followers' addresses reach the producer's forward port, and no others.
+The node does not check this. Without it, hostile sources can fill the places kept for connections that
+have not yet authenticated, and a follower that must connect then is refused (section 8).
 
 **The producer's ordinary RPC stays on loopback.** Outside `--dev`, a producer refuses another
 `--rpc-host`.
@@ -138,18 +161,29 @@ Remove its line from `followers`, and replace the file in one step:
 mv listener.json.new listener.json
 ```
 
-**It takes effect at once, with no restart:**
+**It takes effect with no restart.** The producer reads the list every 250 ms, in one task. What follows
+counts from the read that sees the change:
 
 | Moment | Effect |
 |---|---|
-| A new connection after the change | Refused, `not_authorized` |
-| A connection that was open, whose request is not complete yet | Refused, `not_authorized`. The list is read again when the request is complete |
-| A request that had passed that last check | Goes on to admission. This is a matter of milliseconds |
-| A transaction the producer had admitted | Stays. Withdrawing a node does not undo what it sent |
+| A new connection | Refused, `not_authorized` |
+| A request whose body is still arriving | Refused, `not_authorized`, when it is complete: each request is checked then |
+| A request checked, and still waiting for the producer's admission | Stopped, and refused, `not_authorized`. Nothing of it was admitted |
+| A request the producer has admitted | Answered as it went. Withdrawing a node does not undo what it sent |
+| An open connection | Closed: idle at once, and once its request in progress is answered |
 
-A connection carries one request, and no TLS session is ever resumed, so nothing else of an earlier
-authorization is left. While the file cannot be read or is not valid, no follower is accepted, so write
-the new one aside and move it.
+So a withdrawn follower can have a transaction admitted only before the producer read the change: within
+250 ms of it, and the time the read takes. **If the list has not been read for 1 s,** because the disk is
+stalled for instance, no follower is accepted until a read completes: a withdrawal is never held back
+longer than that. Measured on isolated networks, with and without load, in pull request #316.
+
+This bound rests on one property of the producer: its admission can only pause while it waits for its
+locks, and does the rest at once. Stopping it while it waits therefore admits nothing. A change to admission
+that pauses after taking its locks would void it.
+
+Two changes within 250 ms can be seen as one: a follower removed and listed again in that time may never
+be refused. No TLS session is ever resumed. While the file cannot be read or is not valid, or is larger
+than 1 MiB, no follower is accepted, so write the new one aside and move it.
 
 Then remove its certificate from `followers.pem`, at the next restart. Until then its handshake still
 succeeds, and it is refused at the second step.
@@ -199,8 +233,8 @@ calendar:
 openssl x509 -in follower.pem -noout -enddate
 ```
 
-The certificate is judged once for each connection, in the handshake. One that expires while a connection
-is open can still carry that connection's one request, for 20 seconds at most.
+The certificate is judged in full in each handshake, and its dates again at each request, by the
+producer's clock. One that expires while a connection is open is refused at its next request.
 
 Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 
@@ -208,18 +242,24 @@ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 
 | Limit | Value |
 |---|---|
-| Connections to the listener, in all | 128 |
-| From one source: an IPv4 address, or an IPv6 /64 network | 48 open, and 64 new per second after a burst of 128 |
-| Of one follower | 40 |
-| New connections in all | 256 per second after a burst of 512 |
-| Handshake | 5 s |
-| Request and answer | 15 s |
+| Connections before authorization, in all | 48 |
+| Of those, from one source: an IPv4 address, or an IPv6 /64 network | 4 |
+| Connections of listed followers, in all | 80 |
+| Of those, with one certificate | 8. A follower uses about 4: 2 requests at once, and 2 kept idle |
+| In all | 128, the two budgets never lent to each other |
+| New connections | 64 per second from one source after a burst of 128; 256 in all after a burst of 512 |
+| First byte of the handshake / its end | 1 s / 3 s, from the connection |
+| Request and answer | 15 s. Past that the connection is dropped with no answer: `outcome_unknown` |
+| Idle connection | 60 s (the follower closes its own after 30 s) |
+| Connection age | 10 minutes, then the next answer says it ends |
+| The list file | 1 MiB, read every 250 ms; not trusted after 1 s without a read |
 | Request size | 64 KiB, about three times the largest transaction |
 
-They are constants, set for a few followers. A refused connection is closed before the handshake, so
-the follower reports `not_delivered`. **Followers behind one source share its limits,** and on IPv6 so do
-all the machines of one /64 network. Someone who controls three sources that the firewall lets through
-can fill the listener, and stop forwarding for as long as they keep at it. Block production and the
-ordinary RPC are not behind it.
+They are constants, set for a few followers. A connection refused before its handshake is closed unread,
+so the follower reports `not_delivered`. **A follower that is already connected does not compete for the
+first budget.** One that must connect while it is full is refused: hostile sources that the firewall lets
+through can keep a follower from coming back after a restart, or from starting. **Followers behind one
+source share its 4 places,** and on IPv6 so do all the machines of one /64 network. The firewall
+allow-list is required. Block production and the ordinary RPC are not behind the listener.
 
 The log shows each kind of refusal at most once every 10 seconds, with a count of those not shown.

@@ -594,9 +594,9 @@ impl rustls::time_provider::TimeProvider for Clock {
     }
 }
 
-/// A certificate is judged once, in the handshake. If it expires while the
-/// connection is open, that connection can still carry its one request, within
-/// the time limit of an exchange. The next connection is refused.
+/// A certificate's dates are checked at each request, by the handshake's clock:
+/// one that expires while its connection is open is refused at its next
+/// request there, and at the next handshake.
 #[tokio::test]
 async fn a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next() {
     let end = 4_922_899_199; // 2125-12-31T23:59:59Z, when the certificates end
@@ -613,9 +613,12 @@ async fn a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next
     let s = start(files, config, Limits::default()).await;
     let mut kept = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    clock.0.store(end + 60, Ordering::SeqCst);
     let answer = send_on(&mut kept, &transfer(1, 0)).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    clock.0.store(end + 60, Ordering::SeqCst);
+    let answer = send_on(&mut kept, &transfer(1, 1)).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(answer.contains("not_authorized"), "{answer}");
     let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 1)).await;
     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
     assert_eq!(s.producer.submissions(), 1);
@@ -1482,7 +1485,10 @@ async fn an_idle_connection_ends_and_the_follower_reconnects() {
 /// A connection reaches `max_age` while a follower sends all the time: its next
 /// answer says that it ends, and the next request uses a new connection. No
 /// request crosses the closing, so none is reported in doubt.
-#[tokio::test]
+// Many handshakes, client and listener in one process: on one thread, the
+// list's reader can fall behind and the listener then refuses everyone, as it
+// should. The node runs on several threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_that_reaches_its_age_ends_between_requests() {
     let limits = Limits {
         max_age: Duration::from_millis(500),
@@ -1692,4 +1698,67 @@ async fn a_refused_connection_ends_after_its_answer() {
     let read = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut byte)).await;
     assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
     assert_eq!(s.producer.submissions(), 0);
+}
+
+/// A list that has not been read for `list_stale` is not trusted: a stalled
+/// disk stops forwarding, rather than keep a withdrawn node in. A read that
+/// completes brings it back.
+#[tokio::test]
+async fn a_list_not_read_in_time_accepts_no_one() {
+    let limits = Limits {
+        list_poll: Duration::from_millis(1_500),
+        list_stale: Duration::from_millis(600),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut stream, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // No read since the start: past 600 ms, nothing is trusted.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let answer = send_on(&mut stream, &transfer(1, 1)).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(answer.contains("not_authorized"), "{answer}");
+    // The read at 1.5 s trusts the list again.
+    let route = s.follower("follower-a");
+    let again = std::time::Instant::now();
+    while route.submit(&transfer(1, 1).0, &transfer(1, 1).1).await.is_err() {
+        assert!(
+            again.elapsed() < Duration::from_secs(5),
+            "never trusted again"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        s.producer.next_block().await,
+        vec![transfer(1, 0).1, transfer(1, 1).1]
+    );
+}
+
+/// MB-309-02. A request already checked, waiting for the producer's admission,
+/// is stopped when its node is withdrawn: it is refused, and nothing is
+/// admitted. One that the producer has finished is answered as it went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waiting_for_admission_is_stopped_by_a_withdrawal() {
+    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
+    let route = s.follower("follower-a");
+    admitted(&route, &transfer(1, 0)).await;
+    // The producer's writer is held: admission waits for it.
+    let writer = s.producer.node.hold_writer().await;
+    let waiting = {
+        let route = Arc::new(route);
+        tokio::spawn(async move { route.submit(&transfer(1, 1).0, &transfer(1, 1).1).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.producer.submissions(), 2, "it reached the producer");
+    let changed = std::time::Instant::now();
+    s.relist(&["follower-b"]).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+    let waited = changed.elapsed();
+    drop(writer);
+    let err = refused.unwrap_err();
+    assert_eq!(err.submit_failure(), SubmitFailure::NotAuthorized, "{err}");
+    assert!(waited < Duration::from_secs(1), "stopped after {waited:?}");
+    // Only the first was admitted.
+    assert_eq!(s.producer.next_block().await, vec![transfer(1, 0).1]);
 }

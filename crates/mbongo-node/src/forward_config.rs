@@ -146,6 +146,9 @@ pub struct ListenerConfig {
     pub listen: SocketAddr,
     /// TLS 1.3, with a verified certificate from the client.
     pub tls: Arc<ServerConfig>,
+    /// The check of a client's certificate that `tls` makes, kept to make it
+    /// again at each request.
+    pub verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     /// The fingerprint of this listener's own certificate.
     pub fingerprint: Fingerprint,
     /// How many nodes the list accepts at start.
@@ -183,7 +186,7 @@ impl ListenerConfig {
         let mut tls = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| e.to_string())?
-            .with_client_cert_verifier(verifier)
+            .with_client_cert_verifier(Arc::clone(&verifier))
             .with_single_cert(own.chain, own.key)
             .map_err(|e| format!("certificate and key: {e}"))?;
         tls.max_early_data_size = 0;
@@ -193,6 +196,7 @@ impl ListenerConfig {
             path: path.to_path_buf(),
             listen: file.listen,
             tls: Arc::new(tls),
+            verifier,
             fingerprint,
             followers,
             notice,
@@ -286,8 +290,23 @@ fn pem_error(error: &pem::Error) -> String {
     }
 }
 
+/// The most a configuration file may hold. The listener's list is read again
+/// while the node runs, so its size bounds that work.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
-    let bytes = std::fs::read(path).map_err(|e| shown(path, &e.to_string()))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| shown(path, &e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| shown(path, &e.to_string()))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(shown(
+            path,
+            &format!("larger than {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
     serde_json::from_slice(&bytes).map_err(|e| shown(path, &e.to_string()))
 }
 
