@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 
+use backend::forwarder::Forwarder;
 use backend::NodeBackend;
 use mbongo_network::{
     InboundBlock, P2PNode, RpcBackend, SyncCommand, SyncEvent, SyncResponse, MAX_RANGE,
@@ -131,6 +132,24 @@ struct Args {
     #[arg(long, value_name = "HEIGHT")]
     producer_start_alone: Option<u64>,
 
+    /// The producer's JSON-RPC, where this node sends the transactions it is
+    /// given: http://<loopback address>:<port>/rpc. Without it, a node that is
+    /// not the producer refuses submissions. Never with --producer. Loopback
+    /// only: the producer's RPC has no authentication
+    #[arg(long, value_name = "URL")]
+    producer_rpc_url: Option<String>,
+
+    /// Longest time one forwarded transaction may take, in milliseconds
+    /// (100 to 60000)
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 5000,
+        requires = "producer_rpc_url",
+        value_parser = clap::value_parser!(u64).range(100..=60_000)
+    )]
+    forward_timeout_ms: u64,
+
     /// Block production interval in seconds (only used with --producer)
     #[arg(long, default_value = "5")]
     block_time: u64,
@@ -177,6 +196,25 @@ fn resolve_bind_addr(host: &str, port: u16, flag: &str) -> Result<SocketAddr, St
         format!("invalid {flag} value {host:?}: expected an IP literal, e.g. 127.0.0.1 or 0.0.0.0")
     })?;
     Ok(SocketAddr::new(ip, port))
+}
+
+/// The route to the producer that the flags name, for a node of `chain_id`.
+fn producer_route(
+    args: &Args,
+    chain_id: mbongo_core::ChainId,
+) -> Result<Option<Forwarder>, String> {
+    let Some(url) = &args.producer_rpc_url else {
+        return Ok(None);
+    };
+    if args.producer {
+        return Err(
+            "--producer-rpc-url cannot be used with --producer, which admits \
+                    transactions itself"
+                .to_string(),
+        );
+    }
+    let timeout = std::time::Duration::from_millis(args.forward_timeout_ms);
+    Forwarder::new(url, timeout, chain_id).map(Some)
 }
 
 /// The protocol lock this binary implements (informational; see the lock).
@@ -266,6 +304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // A wrong route to the producer stops the node before anything is opened.
+    let route = producer_route(&args, selected.genesis.chain_id)?;
+
     println!("Starting Mbongo Chain node...");
     // Operator version visibility (not a protocol field, not negotiated):
     // the authority this binary implements. See
@@ -276,6 +317,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  RPC:      http://{rpc_addr}");
     println!("  REST:     http://{rest_addr}");
     println!("  P2P:      0.0.0.0:{}", args.p2p_port);
+    match &route {
+        Some(route) => println!("  Forward:  transactions go to {}", route.target()),
+        None if args.producer => {}
+        None => println!("  Forward:  none, submitted transactions are refused"),
+    }
 
     if let Some(name) = &args.name {
         println!("  Name:     {name}");
@@ -315,6 +361,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = NodeBackend::with_mempool_config(storage, args.producer, mempool_config);
     if let Some(seed) = &producer_seed {
         backend.set_producer_key(seed);
+    }
+    if let Some(route) = route {
+        backend.set_forwarder(route);
     }
     // An authority outside --dev waits to catch up, and stops on a signed
     // block above its tip (RFC 0006 §3). --dev does neither.
@@ -838,6 +887,68 @@ mod tests {
         assert_eq!(args.p2p_host, std::net::Ipv4Addr::LOCALHOST);
         // The flag takes no value.
         assert!(Args::try_parse_from(["mbongo-node", "--dev", "--no-mdns", "true"]).is_err());
+    }
+
+    /// F12: every wrong route is refused before the node opens anything, and
+    /// the message names no credentials.
+    #[test]
+    fn a_producer_route_is_loopback_http_and_never_with_producer() {
+        let chain_id = mbongo_core::Genesis::dev().chain_id;
+        let route = |extra: &[&str]| {
+            let args = ["mbongo-node", "--dev"].iter().chain(extra).copied();
+            producer_route(&Args::try_parse_from(args).unwrap(), chain_id)
+                .map(|f| f.map(|f| f.target().to_string()))
+        };
+        assert_eq!(route(&[]), Ok(None));
+        for url in ["http://127.0.0.1:9944/rpc", "http://[::1]:9944/rpc"] {
+            assert_eq!(
+                route(&["--producer-rpc-url", url]),
+                Ok(Some(url.to_string()))
+            );
+        }
+        let refused = [
+            ("not a url", "not a URL"),
+            ("https://127.0.0.1:9944/rpc", "expected http://"),
+            ("http://127.0.0.1:9944/", "the path must be /rpc"),
+            ("http://127.0.0.1:9944/rpc?x=1", "the path must be /rpc"),
+            ("http://user:secret@127.0.0.1:9944/rpc", "credentials"),
+            ("http://10.0.0.5:9944/rpc", "loopback"),
+            ("http://0.0.0.0:9944/rpc", "loopback"),
+            ("http://producer:9944/rpc", "loopback"),
+            ("http://localhost:9944/rpc", "loopback"),
+        ];
+        assert_eq!(refused.len(), 9, "cases stated before they run");
+        for (url, why) in refused {
+            let err = route(&["--producer-rpc-url", url]).unwrap_err();
+            assert!(err.contains(why), "{url}: {err}");
+            assert!(!err.contains("secret"), "{err}");
+        }
+        let err = route(&[
+            "--producer",
+            "--producer-rpc-url",
+            "http://127.0.0.1:9944/rpc",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--producer"), "{err}");
+    }
+
+    #[test]
+    fn the_forward_timeout_is_bounded_and_needs_a_route() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(["mbongo-node", "--dev"].iter().chain(extra).copied())
+        };
+        assert_eq!(parse(&[]).unwrap().forward_timeout_ms, 5000);
+        assert!(parse(&["--forward-timeout-ms", "1000"]).is_err());
+        let url = "http://127.0.0.1:9944/rpc";
+        for (ms, ok) in [
+            ("99", false),
+            ("100", true),
+            ("60000", true),
+            ("60001", false),
+        ] {
+            let args = ["--producer-rpc-url", url, "--forward-timeout-ms", ms];
+            assert_eq!(parse(&args).is_ok(), ok, "{ms}");
+        }
     }
 
     #[test]

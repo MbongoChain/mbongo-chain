@@ -115,8 +115,13 @@ cargo run --bin mbongo-node -- --dev --no-mdns --producer --block-time 5 --rpc-p
 **Terminal 2 — Follower:**
 
 ```powershell
-cargo run --bin mbongo-node -- --dev --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30333 --rpc-port 9945 --rest-port 8081 --p2p-port 30334 --data-dir data_follower
+cargo run --bin mbongo-node -- --dev --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30333 --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9945 --rest-port 8081 --p2p-port 30334 --data-dir data_follower
 ```
+
+A follower holds no transaction. It sends each one it is given to the producer at
+`--producer-rpc-url`, and answers with the hash only once the producer has admitted it.
+Without that flag it refuses them. The address must be on the same host (loopback): the
+producer's RPC has no authentication.
 
 Every node needs exactly one of `--dev` (the built-in dev genesis, public test
 keys) and `--genesis <file>` (a network defined by its genesis file, RFC 0006

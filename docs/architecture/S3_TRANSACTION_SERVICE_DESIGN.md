@@ -1,7 +1,7 @@
 # S3: Transaction Service and Recovery Design
 
-**Status: PROPOSED, with decisions D1 to D5 recorded in section 10.** PRs 1 and 2a are merged.
-PR 2b is implemented and awaits merge authorization, in section 12. Stage S3 of [`MVP_v0.2_NETWORK_READINESS.md`](../product/MVP_v0.2_NETWORK_READINESS.md),
+**Status: PROPOSED, with decisions D1 to D5 recorded in section 10.** PRs 1, 2a and 2b are
+merged. PR 3, forwarding, is implemented and awaits merge authorization, in section 13. Stage S3 of [`MVP_v0.2_NETWORK_READINESS.md`](../product/MVP_v0.2_NETWORK_READINESS.md),
 tracked in #207. The roadmap stays in #209, and this document holds no schedule.
 
 **Covers:** forwarding to the producer, explicit failure, mempool bounds and eviction,
@@ -339,7 +339,7 @@ Each PR meets section 10 of the specification, in this order:
 |---|---|---|---|---|
 | 1 | **Mempool bounds, eviction, post-commit hook** | `mempool.rs`, `main.rs`, and in `backend.rs` admission, `handle_incoming_block` and the removal in `produce_block` | Tier 0 file, no locked surface | Nothing from RFC 0006 |
 | 2 | Sync recovery: #147 refreshed, redial, per-peer state and rotation, stable identity, R1–R7, R11. Split into 2a and 2b, section 12.7 | `p2p.rs`, `main.rs`, `handle_incoming_block` in `backend.rs` | Tier 0 file, no locked surface | Nothing from RFC 0006 |
-| 3 | Forwarding and explicit failure, with the RPC spec revision | `main.rs`, `backend.rs` admission, `server.rs`, `rpc.rs`, new `forwarder.rs` | Tier 0 files, RPC (D2) | PR 1 and S1. It ships with `rpc_v0.4` (D2) |
+| 3 | Forwarding and explicit failure, with the RPC spec revision. Implemented, section 13 | `main.rs`, `backend.rs` admission, `server.rs`, `rpc.rs`, new `forwarder.rs` | Tier 0 files, RPC (D2) | PR 1 and S1. It ships with `rpc_v0.4` (D2) |
 | 4 | Status and `/status` | `rest.rs`, `backend.rs` | Tier 0 file, no locked surface | PRs 1, 2 and 3: peer count needs the P2P events from PR 2 |
 | 5 | Eviction of what S1's builder leaves out. No block-building code | `mempool.rs`, hook | Tier 1 | PR 1, S1 |
 | 6 | Final acceptance on v0.5: F13, F14, R7s, full R and AC runs | Harness, chain check | 1 | S0, S1 merged |
@@ -517,3 +517,52 @@ required gate: it is part of `cargo test` on every pull request. The longer rest
 
 **RFC 0006:** 2b implements reconnection and `--node-key-file` as section 3 states them. If
 that text changes before acceptance, 12.2 and 12.3 follow it. The release needs 2b at G4.
+
+## 13. PR 3 as implemented: forwarding
+
+**Status: implemented, awaiting merge authorization.** Sections 2 and 3 hold, with the
+differences below. Where they disagree, this section describes the code.
+
+### 13.1 Loopback only
+
+`--producer-rpc-url` accepts `http://<loopback address>[:port]/rpc` and nothing else: no name,
+no other host, no `https`, no credentials. Any other value stops the node before it opens
+anything.
+
+The reason is decision D-2 of [`S1_IMPLEMENTATION_PLAN.md`](S1_IMPLEMENTATION_PLAN.md) §3a: the
+producer's RPC has no authentication and serves `produce_block`, so relay must not cross
+machines before an authenticated RPC profile exists. The node enforces it, rather than
+leaving it to a firewall. **So forwarding works today between nodes on one host.** Several
+hosts need that profile, which is separate work. A local proxy that authenticates to the
+producer's host could listen on loopback and need no change here. That has not been tried.
+
+### 13.2 What else differs from sections 2 and 3
+
+| Point | Here |
+|---|---|
+| Network check | Before the first transaction, the follower asks the target `get_chain_info` and compares `chain_id`. It asks again after any answer that is neither a hash, `rejected` nor `already_included`. Planned for PR 6 (F13), possible now that S1 is merged |
+| A target of another network, or one that cannot show its network | `misrouted`. No answer to the check is `not_delivered`: no transaction has been sent yet, so the outcome is never in doubt |
+| A class that a producer does not give | `bad_response` |
+| Storage failure on the follower | `not_delivered`, with nothing sent |
+| No route | Reported after the node's own checks, so a faulty transaction is `invalid` even there, and one already in a block still gives its answer |
+| A producer's error with no class | The RPC server adds `rejected`. Storage failures are `producer_error`, and a stored duplicate is `already_included` |
+| Connections | A new one for each request, so "not sent" and "unknown" are not blurred by a pooled connection closed meanwhile |
+| Messages | Passed on from the producer, cut at 1024 characters |
+
+The producer's admission keeps its code and its order. `kind` and the `x-mbongo-forwarded`
+header are additive. They are written into `rpc_v0.4.md` when it is cut at G4.
+
+### 13.3 Tests
+
+| Cases | Where | Run |
+|---|---|---|
+| F1, F2, F3, F6, F9, F14, restarts of the producer and of the follower | `crates/mbongo-node/tests/tx_forwarding.rs`, three real nodes on one host | Every pull request |
+| F3, F4, F5, F10, F11, F13, F17 | `crates/mbongo-node/src/forwarder_tests.rs`, against a scripted target | Every pull request |
+| F2, F7, F8, F9, F14, F15, F17 | `crates/mbongo-node/src/backend_forward_tests.rs` | Every pull request |
+| F12 | `crates/mbongo-node/src/main.rs` | Every pull request |
+| F16, error shape, header | `crates/mbongo-network/tests/jsonrpc_tests.rs` | Every pull request |
+
+**Not covered:** F4b, a lost answer for a `ComputeTask` or an `AnchorReceipt` through a follower
+that lags, end to end. Its parts are: a lost answer is `outcome_unknown`, and a stored
+duplicate is `already_included`, passed on as such. Nothing was run across hosts.
+`devnet_harness` still submits to the producer directly.

@@ -1,7 +1,7 @@
 use axum::body::to_bytes;
 use axum::http::StatusCode;
 use mbongo_core::Transaction;
-use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend};
+use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend, SubmitFailure, FORWARDED_HEADER};
 use mbongo_network::server::router;
 use serde_json::{json, Value};
 use tower::ServiceExt; // for oneshot()
@@ -1184,4 +1184,149 @@ fn the_chain_info_vector_agrees_with_the_block_signature_vector() {
             json!([format!("0x{}", source["authority"].as_str().unwrap())])
         );
     }
+}
+
+// ── Submission failures and forwarding (S3 PR 3; RFC 0006 §7) ───────────
+
+/// Refuses each submission with the next of its errors, and records whether
+/// it came through the forwarded path.
+#[derive(Clone, Default)]
+struct RefusingBackend {
+    errors: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<BackendError>>>,
+    forwarded: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl RefusingBackend {
+    fn new(errors: Vec<BackendError>) -> Self {
+        Self {
+            errors: std::sync::Arc::new(std::sync::Mutex::new(errors.into())),
+            ..Self::default()
+        }
+    }
+
+    fn next(&self, forwarded: bool) -> Result<String, BackendError> {
+        self.forwarded.lock().unwrap().push(forwarded);
+        Err(self.errors.lock().unwrap().pop_front().expect("one error per submission"))
+    }
+}
+
+impl RpcBackend for RefusingBackend {
+    async fn get_block_height(&self) -> Result<u64, BackendError> {
+        Err(BackendError::Internal("no chain".to_string()))
+    }
+
+    async fn submit_transaction(&self, _tx: Transaction) -> Result<String, BackendError> {
+        self.next(false)
+    }
+
+    async fn submit_forwarded_transaction(&self, _tx: Transaction) -> Result<String, BackendError> {
+        self.next(true)
+    }
+
+    async fn produce_block(&self) -> Result<String, BackendError> {
+        MockBackend.produce_block().await
+    }
+
+    async fn get_latest_block_hash(&self) -> Result<String, BackendError> {
+        MockBackend.get_latest_block_hash().await
+    }
+
+    async fn get_block_by_height(&self, height: u64) -> Result<Value, BackendError> {
+        MockBackend.get_block_by_height(height).await
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        MockBackend.get_chain_info().await
+    }
+}
+
+fn submission(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "submit_transaction",
+        "params": signed_transaction_params(),
+        "id": id
+    })
+}
+
+const FAILURES: [(SubmitFailure, &str); 9] = [
+    (SubmitFailure::NoRoute, "no_route"),
+    (SubmitFailure::Invalid, "invalid"),
+    (SubmitFailure::NotDelivered, "not_delivered"),
+    (SubmitFailure::OutcomeUnknown, "outcome_unknown"),
+    (SubmitFailure::Rejected, "rejected"),
+    (SubmitFailure::AlreadyIncluded, "already_included"),
+    (SubmitFailure::ProducerError, "producer_error"),
+    (SubmitFailure::Misrouted, "misrouted"),
+    (SubmitFailure::BadResponse, "bad_response"),
+];
+
+#[tokio::test]
+async fn a_failed_submission_keeps_its_code_and_names_its_class() {
+    for (failure, kind) in FAILURES {
+        let backend = RefusingBackend::new(vec![BackendError::submission(failure, "why")]);
+        let (status, v) = post_rpc(backend, submission(7)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}");
+        assert!(v.get("result").is_none(), "{kind}: never a hash");
+        assert_eq!(
+            v["error"],
+            json!({
+                "code": -32603,
+                "message": "internal backend error: why",
+                "data": {"kind": kind}
+            })
+        );
+    }
+    // An error with no class is a refusal, and its message is unchanged.
+    let backend = RefusingBackend::new(vec![BackendError::Internal("why".to_string())]);
+    let (_, v) = post_rpc(backend, submission(8)).await;
+    assert_eq!(v["error"]["data"], json!({"kind": "rejected"}));
+    assert_eq!(v["error"]["message"], json!("internal backend error: why"));
+}
+
+#[tokio::test]
+async fn only_submissions_carry_a_class() {
+    let backend = RefusingBackend::default();
+    let body = json!({"jsonrpc": "2.0", "method": "get_block_height", "id": 1});
+    let (_, v) = post_rpc(backend, body).await;
+    assert_eq!(v["error"]["code"], json!(-32603));
+    assert!(v["error"].get("data").is_none());
+}
+
+#[tokio::test]
+async fn a_batch_gives_each_submission_its_own_failure() {
+    // F16.
+    let errors = FAILURES.map(|(f, kind)| BackendError::submission(f, kind));
+    let backend = RefusingBackend::new(errors.into());
+    let body = Value::Array((0..9).map(submission).collect());
+    let (status, v) = post_rpc(backend, body).await;
+    assert_eq!(status, StatusCode::OK);
+    let answers = v.as_array().unwrap();
+    assert_eq!(answers.len(), 9);
+    for (i, (_, kind)) in FAILURES.iter().enumerate() {
+        assert_eq!(answers[i]["id"], json!(i));
+        assert_eq!(answers[i]["error"]["data"]["kind"], json!(kind));
+    }
+}
+
+#[tokio::test]
+async fn the_forwarding_header_selects_the_one_hop_path() {
+    let refuse = || BackendError::Internal("no".to_string());
+    let backend = RefusingBackend::new(vec![refuse(), refuse(), refuse()]);
+    post_rpc(backend.clone(), submission(1)).await;
+    let body = Value::Array(vec![submission(2), submission(3)]);
+    let response = router(backend.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/rpc")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header(FORWARDED_HEADER, "1")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*backend.forwarded.lock().unwrap(), [false, true, true]);
 }

@@ -513,19 +513,29 @@ async fn production_needs_the_authority_key() {
     let keyless = NodeBackend::new(InMemoryStorage::new(), true);
     let mut wrong = NodeBackend::new(InMemoryStorage::new(), true);
     wrong.set_producer_key(&[0x5Au8; 32]);
-    // A node that does not produce, even with the authority key.
+    // A node that does not produce, even with the authority key. It holds no
+    // pending transaction either: it refuses the one submitted to it.
     let mut follower = NodeBackend::new(InMemoryStorage::new(), false);
     follower.set_producer_key(&dev_authority_seed());
     let nodes = [
-        ("no key", keyless, "no producer key"),
-        ("not the authority", wrong, "is not the authority"),
-        ("not a producer", follower, "not configured as producer"),
+        ("no key", keyless, true, "no producer key"),
+        ("not the authority", wrong, true, "is not the authority"),
+        (
+            "not a producer",
+            follower,
+            false,
+            "not configured as producer",
+        ),
     ];
     assert_eq!(nodes.len(), 3);
-    for (what, node, message) in nodes {
+    for (what, node, admits, message) in nodes {
         node.ensure_genesis(&Genesis::dev()).unwrap();
         fund(&node, &alice, 10);
-        node.submit_transaction(tx.clone()).await.unwrap();
+        assert_eq!(
+            node.submit_transaction(tx.clone()).await.is_ok(),
+            admits,
+            "{what}"
+        );
         let before = snapshot(&node, &[address_of(&alice)], std::slice::from_ref(&tx));
         let err = node.produce_block().await.unwrap_err();
         assert!(err.to_string().contains(message), "{what}: {err}");
@@ -534,9 +544,10 @@ async fn production_needs_the_authority_key() {
             before,
             "{what}"
         );
-        assert!(
+        assert_eq!(
             node.is_pending(&compute_tx_hash(&tx)).await,
-            "{what}: still pending"
+            admits,
+            "{what}: pending as before"
         );
     }
 }
