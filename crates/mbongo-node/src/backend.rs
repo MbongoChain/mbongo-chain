@@ -1541,8 +1541,8 @@ impl<S: Storage> NodeBackend<S> {
         let Some(forwarder) = &self.forwarder else {
             return Err(BackendError::submission(
                 SubmitFailure::NoRoute,
-                "this node is not the producer and has no route to it (--producer-rpc-url): the \
-                 transaction was neither sent nor kept",
+                "this node is not the producer and has no route to it (--producer-rpc-url or \
+                 --producer-endpoint): the transaction was neither sent nor kept",
             ));
         };
         let attempt = self.activity.forwarding(hash, Instant::now());
@@ -1662,6 +1662,13 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // every path takes them.
             let _writer = self.lock_writer().await;
             let mut pool = mempool.write().await;
+
+            // Again, now that no block can commit. The wait above may have
+            // been for the block that holds this very transaction, and the
+            // nonce rules would then refuse one that is included.
+            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                return stored_submission(&tx, &tx_hash);
+            }
 
             // Idempotent re-submission of an already pending transaction.
             // This moved ahead of the nonce rules: the transaction

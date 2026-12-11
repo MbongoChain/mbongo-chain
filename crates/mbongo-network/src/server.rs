@@ -1,7 +1,10 @@
+use std::future::Future;
+
 use axum::{
-    extract::State,
+    body::Bytes,
+    extract::{rejection::BytesRejection, DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::post,
     Json, Router,
 };
@@ -10,8 +13,15 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::rpc::{
     http_status_for_error, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcErrorCode,
-    FORWARDED_HEADER,
+    SubmitFailure, FORWARDED_HEADER,
 };
+
+/// Largest request [`forward_router`] reads, in bytes. The largest valid
+/// transaction takes about a third of it.
+pub const MAX_FORWARD_REQUEST_BYTES: usize = 64 * 1024;
+
+/// The methods [`forward_router`] serves: what a follower needs, and no more.
+pub const FORWARD_METHODS: [&str; 2] = ["submit_transaction", "get_chain_info"];
 
 /// Shared application state holding the backend implementation.
 #[derive(Clone)]
@@ -45,6 +55,110 @@ pub async fn serve_on_addr<B: RpcBackend>(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// What the producer decided about the node behind one connection.
+///
+/// Only `Granted` holds the backend, so a refused node cannot reach it.
+#[derive(Clone)]
+pub enum ForwardAccess<B> {
+    /// An authorized node.
+    Granted(B),
+    /// Its certificate verifies, and it is not on the producer's list.
+    NotAuthorized,
+    /// An authorized node, with too many connections open.
+    Busy,
+}
+
+/// The JSON-RPC a producer serves to the nodes that forward to it (S3,
+/// `docs/architecture/S3_AUTHENTICATED_FORWARDING_PROPOSAL.md` §5), over a
+/// connection whose peer is already authenticated. One router per connection.
+///
+/// It serves [`FORWARD_METHODS`], one request at a time, with no batch and no
+/// CORS. Every transaction counts as a forwarded one: [`FORWARDED_HEADER`] is
+/// not read here, so forging it or leaving it out changes nothing.
+///
+/// `still_listed` is asked once the whole request has arrived, just before the
+/// backend is. The connection may have been open for a while by then, and the
+/// node withdrawn meanwhile.
+pub fn forward_router<B, F, L>(access: ForwardAccess<B>, still_listed: F) -> Router
+where
+    B: RpcBackend,
+    F: Fn() -> L + Clone + Send + Sync + 'static,
+    L: Future<Output = bool> + Send + 'static,
+{
+    Router::new()
+        .route("/rpc", post(handle_forward::<B, F, L>))
+        .layer(DefaultBodyLimit::max(MAX_FORWARD_REQUEST_BYTES))
+        .with_state((access, still_listed))
+}
+
+async fn handle_forward<B, F, L>(
+    State((access, still_listed)): State<(ForwardAccess<B>, F)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response
+where
+    B: RpcBackend,
+    F: Fn() -> L + Clone + Send + Sync + 'static,
+    L: Future<Output = bool> + Send + 'static,
+{
+    // The body is read before anything is answered, and bounded. An answer
+    // sent over an unread body can be lost when the connection closes.
+    let request = body.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let id = request.as_ref().and_then(|r| r.get("id")).cloned();
+    let refuse = |status, code, message: &str, failure: Option<SubmitFailure>| {
+        let data = failure.map(|f| json!({ "kind": f.as_str() }));
+        (
+            status,
+            Json(JsonRpcResponse::error(id.clone(), code, message, data)),
+        )
+            .into_response()
+    };
+    let not_authorized = || {
+        refuse(
+            StatusCode::FORBIDDEN,
+            RpcErrorCode::InternalError,
+            "this node is not authorized to forward transactions",
+            Some(SubmitFailure::NotAuthorized),
+        )
+    };
+    let backend = match access {
+        ForwardAccess::Granted(backend) => backend,
+        ForwardAccess::NotAuthorized => return not_authorized(),
+        ForwardAccess::Busy => {
+            return refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                RpcErrorCode::InternalError,
+                "too many connections from this node: nothing was admitted",
+                Some(SubmitFailure::ProducerError),
+            )
+        }
+    };
+    // An object only: `JsonRpcRequest` could also be read from an array, and
+    // an array is a batch.
+    let Some(request) = request.filter(Value::is_object) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            RpcErrorCode::InvalidRequest,
+            "expected one JSON-RPC request object, of at most 64 KiB",
+            None,
+        );
+    };
+    let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+    if !FORWARD_METHODS.contains(&method) {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            RpcErrorCode::MethodNotFound,
+            "this listener serves submit_transaction and get_chain_info only",
+            None,
+        );
+    }
+    if !still_listed().await {
+        return not_authorized();
+    }
+    let answer = process_single(&backend, request, true).await;
+    let status = answer.error.as_ref().map_or(StatusCode::OK, |e| http_status_for_error(e.code));
+    (status, Json(answer)).into_response()
 }
 
 async fn handle_rpc<B: RpcBackend>(
