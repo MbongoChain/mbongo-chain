@@ -233,8 +233,9 @@ does not check it.
 **Residual risk, as #309 stands.** Measured on isolated networks on one machine: **three hostile source addresses
 that reach the port stop most forwarding, and six stop all of it,** while blocks go on.
 
-**Planned change, approved and not merged: SEC-01.** Its design is
+**Planned change: SEC-01.** Its design is accepted and on `dev`:
 [`S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`](../architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md), section 5.1.
+Its implementation, #316, is not merged, and is built on #309, which is not either.
 What it would change for an operator:
 
 | | As #309 stands | With SEC-01 |
