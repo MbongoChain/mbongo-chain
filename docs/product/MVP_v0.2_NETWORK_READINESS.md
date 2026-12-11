@@ -215,6 +215,32 @@ architecture approved by the maintainer. The research is #248, and it approves n
 This MVP therefore claims no production-ready custody of MBO, no public monetary network and
 no post-quantum protection.
 
+### 8.2 Post-MVP workstream, proposed
+
+`POST_QUANTUM_CRYPTOGRAPHIC_ARCHITECTURE`: **proposed, not started.** It prepares the decision that
+section 8.1 waits for. It starts after this MVP, when the maintainer says so. It is not a stage of
+the MVP, changes none of its criteria, and runs no implementation beside it. Research stays in #248.
+
+Initial scope:
+
+1. Inventory of every cryptographic dependency, of the chain, the transport, compute and the SDK.
+2. Quantum threat model, including data recorded now and read later.
+3. Architecture for cryptographic agility.
+4. NIST post-quantum standards: final, pending, and their transition timeline.
+5. Classical, hybrid and post-quantum architectures compared.
+6. Maturity of Rust implementations, with their dependencies and advisories.
+7. Measured sizes of signatures and public keys.
+8. Verification throughput and resource use, measured.
+9. Overhead for transactions, blocks and the network.
+10. Compatibility with consensus.
+11. Migration of wallets and keys.
+12. Authentication of compute tasks and receipts.
+13. Governance of the protocol upgrade.
+14. Requirements for an independent security review.
+
+Its result is a proposal. The final cryptographic architecture needs the maintainer's explicit
+approval, and any change to a locked surface needs an accepted RFC.
+
 ## 9. Approval gates
 
 | Gate | Decision | Who |
@@ -231,6 +257,9 @@ no post-quantum protection.
 Every implementation PR states: its specification and issue, scope and exclusions, tests
 and evidence, protected-surface changes, known limitations, and required approvals.
 It uses `Refs #N` unless closing that issue is the intent.
+
+Every architecture proposal from 2026-12-11 on also carries the cryptographic agility statement of
+[`RFC_PROCESS.md`](../RFC_PROCESS.md#cryptographic-agility-statement).
 
 ## 11. Decision log
 
@@ -257,3 +286,7 @@ Append only. Never rewrite an entry: a change of mind is a new entry.
 | 2026-12-11 | The wallet, `mbongo-keystore:v1` and the faucet are deferred until a post-quantum cryptographic architecture is formally approved. This replaces the S2 wallet implementation proposed earlier the same day, of which nothing was built | Maintainer |
 | 2026-12-11 | AC2 and AC3 are deferred and not met. AC4 is revised to use existing development identities, through a follower. S4 no longer depends on S2, and G4 no longer includes it | Maintainer |
 | 2026-12-11 | The Ed25519 protocol stays in use for controlled test networks, with signature verification unchanged. It is not the final cryptographic architecture. No MBO custody and no public monetary network is claimed | Maintainer |
+| 2026-12-11 | Every remaining MVP architecture proposal states its cryptographic dependencies and how they could be replaced. The MVP plan does not change, and no post-quantum implementation is authorized | Maintainer |
+| 2026-12-11 | `POST_QUANTUM_CRYPTOGRAPHIC_ARCHITECTURE` is proposed as a post-MVP workstream (§8.2). It is not started, and its conclusions need explicit approval | Maintainer |
+| 2026-12-11 | Forwarding between hosts uses mutual TLS on a separate listener of the producer, and decision D-2 is revised accordingly. Certificates are exchanged directly, for the private MVP network only ([`S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`](../architecture/S3_AUTHENTICATED_FORWARDING_PROPOSAL.md) §8, §11) | Maintainer |
+| 2026-12-11 | #306 and #307 were merged with no independent review. The authenticated forwarding implementation needs an independent, security-focused review before it merges | Maintainer |
