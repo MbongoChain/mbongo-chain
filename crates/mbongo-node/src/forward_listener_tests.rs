@@ -1313,11 +1313,9 @@ async fn a_follower_reuses_a_few_connections() {
     for nonce in 0..40 {
         admitted(&route, &transfer(1, nonce)).await;
     }
-    assert_eq!(
-        link.opened.load(Ordering::SeqCst),
-        1,
-        "one connection, reused"
-    );
+    // Reused: a second may be opened when the first is not ready yet.
+    let opened = link.opened.load(Ordering::SeqCst);
+    assert!(opened <= 2, "{opened} connections for 40 requests in a row");
     let sends: Vec<_> = (40..60)
         .map(|nonce| {
             let route = Arc::clone(&route);

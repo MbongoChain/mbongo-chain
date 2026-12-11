@@ -31,9 +31,17 @@ use tokio::time::Instant;
 
 /// Forwards in flight at once. One more is refused, not queued.
 pub const MAX_IN_FLIGHT: usize = 32;
-/// Connections to the producer's forward listener at once, each reused for one
-/// request after another. A forward waits for one, within its deadline.
-pub const MAX_SECURE_CONNECTIONS: usize = 4;
+/// Requests to the producer's forward listener at once. A forward waits for
+/// its turn, within its deadline.
+pub const MAX_SECURE_REQUESTS: usize = 2;
+/// Connections kept idle for reuse. With the requests in progress, a follower
+/// holds at most [`MAX_SECURE_CONNECTIONS`]. The client may open a new
+/// connection when a reused one is not ready yet, and drops it after: the
+/// listener's 8 places per follower leave room for those.
+const SECURE_IDLE_CONNECTIONS: usize = 2;
+/// Connections a follower holds in the usual course: those in use and those
+/// kept idle.
+pub const MAX_SECURE_CONNECTIONS: usize = MAX_SECURE_REQUESTS + SECURE_IDLE_CONNECTIONS;
 /// How long an idle connection is kept. Shorter than the listener's own limit,
 /// so the follower closes first.
 const SECURE_IDLE: Duration = Duration::from_secs(30);
@@ -143,10 +151,10 @@ impl Forwarder {
         let builder = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .https_only(true)
-            .pool_max_idle_per_host(MAX_SECURE_CONNECTIONS)
+            .pool_max_idle_per_host(SECURE_IDLE_CONNECTIONS)
             .pool_idle_timeout(SECURE_IDLE);
         let mut route = Self::build(builder, url, timeout, chain_id)?;
-        route.connections = Some(Semaphore::new(MAX_SECURE_CONNECTIONS));
+        route.connections = Some(Semaphore::new(MAX_SECURE_REQUESTS));
         Ok(route)
     }
 
