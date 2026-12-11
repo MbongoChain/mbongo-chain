@@ -50,7 +50,8 @@ returned at submission cannot find the transaction.
 - [ ] `apply_block` validity rules
 - [x] Atomic `write_batch` requirement — relied on, unchanged; one new operation joins the block's batch
 - [x] Storage trait semantics — one new batch operation, two new reads, schema 5. The reads
-  are `get_tx_location` (EXP-4B1, §3) and the raw stored-block read (EXP-4B2, §4.2 step 5)
+  are `get_tx_location` (EXP-4B1, §3) and the raw stored-block read (EXP-4B2, §4.2 steps 4
+  and 5)
   *(Amendment 0007-A1)*
 - [ ] P2P wire formats
 - [ ] Protocol negotiation strings
@@ -239,7 +240,7 @@ A new column family, `tx_locations`:
 - **Storage operations:**
   - `BatchOp::PutTxLocation(Hash, u64, u32)`;
   - `Storage::get_tx_location(&Hash) -> Result<Option<(u64, u32)>, StorageError>`;
-  - the raw stored-block read of §4.2 step 5, added by EXP-4B2. Its signature is an
+  - the raw stored-block read of §4.2 steps 4 and 5, added by EXP-4B2. Its signature is an
     EXP-4B2 design decision *(Amendment 0007-A1)*;
   - no single-key writer for `tx_locations` is added.
 
@@ -353,15 +354,21 @@ The lookup must not use them as they are, and none of the cases of steps 2 to 7 
   location, `latest_height` and the height index), and for the other metadata the commit
   path reads.
 - **EXP-4B2** adds the corruption-safe reads of steps 5 to 7: the stored block bytes, the
-  header, and the body up to `L.position`.
+  header, and the body up to `L.position`. Its raw stored-block read also supplies `B` for
+  step 4 (*New read*, below).
 
-**Four outcomes (normative).** *(Amendment 0007-A1.)* Each read EXP-4B1 hardens, and every
-`Storage` read the lookup uses, keeps four outcomes distinct: a missing record, a valid
-record, a malformed record and a failed read.
-- A malformed record and a failed read are distinct errors.
-- Neither is ever returned as `None`, as an absent value, or as the value an absent
-  counter stands for (0, review finding R-1).
-- Neither ever becomes `UNKNOWN`.
+**Read outcomes (normative).** *(Amendment 0007-A1.)* This binds each read EXP-4B1 hardens,
+and every `Storage` read the lookup uses.
+- **A read that can return an absent record** (a location, a height-index or sequence-index
+  entry, a block) keeps four outcomes distinct: a missing record, a valid record, a malformed
+  record and a failed read.
+- **A counter read** (`latest_height`, `tx_seq`, `last_included_tx_seq`) returns a number, and
+  a missing counter is 0 (review finding R-1). It keeps three outcomes distinct: a valid
+  value, a malformed value and a failed read. A missing counter and a stored 0 are the same
+  answer.
+- In both, a malformed value and a failed read are distinct errors. Neither is ever returned
+  as `None`, as an absent value, or as the 0 of a missing counter, and neither ever becomes
+  `UNKNOWN`.
 
 The lookup maps them to `INDEX_CORRUPT` and `STORAGE_UNAVAILABLE` (§5.4). That mapping is
 EXP-4B2's.
@@ -389,6 +396,16 @@ returned `block_hash` to the exact stored bytes.
   today. EXP-4B2 adds it, with the lookup. *(Amendment 0007-A1.)* EXP-4B1 adds no
   production read of stored block bytes. Its tests may read them only through test-only
   diagnostics that are not part of `Storage`.
+- **The new read supplies `B` (normative).** *(Amendment 0007-A1.)* No `Storage` read returns
+  the hash stored in the height index: `get_block_by_height` uses it, and returns only the
+  decoded block. So, for `L.height`, the raw stored-block read of EXP-4B2 yields both the hash
+  stored at `height_index[L.height]`, which is the `B` of step 4, and the stored bytes of
+  `blocks[B]`.
+  - `B` is the stored hash. It is never computed from the block: step 5 would then compare a
+    hash with itself.
+  - The outcomes of steps 4 and 5 are unchanged. A missing index entry or a missing block is
+    a missing record, and an index value that is not 32 bytes is a malformed record (*Read
+    outcomes*).
 
 #### 4.3 Consistency without a snapshot
 
@@ -758,8 +775,8 @@ M2 tests are not defined: M2 is a sketch (§6).
      - At the storage layer, T-S1 is "no entries".
      - T-S9 is, for every malformed value the location, `latest_height` and height-index
        reads can meet, an error that identifies a malformed value, distinct from the error
-       of a failed read (§4.2, *Four outcomes*). Never a panic, never `None`, and never the
-       value of an absent counter.
+       of a failed read (§4.2, *Read outcomes*). Never a panic, never `None`, and never the
+       0 of a missing counter.
    - Rollback: a new directory.
    - Tier 0: Core approval.
    - Activation is subject to the M1 condition (§6).
@@ -769,8 +786,8 @@ M2 tests are not defined: M2 is a sketch (§6).
      implementation in `backend.rs`, the RPC specification of the selected version,
      `test-vectors/rpc/transaction-location-v1.json`.
      - *(Amendment 0007-A1.)* Also `crates/mbongo-storage/src/{storage.rs, rocksdb.rs,
-       memory.rs}`, for the raw stored-block read and the corruption-safe decoding of steps
-       5 to 7 (§4.2).
+       memory.rs}`, for the raw stored-block read, which also supplies `B` for step 4, and the
+       corruption-safe decoding of steps 5 to 7 (§4.2).
    - Tests: T-R, and the lookup outcomes of T-S1, T-S9 and T-S10 *(Amendment 0007-A1)*.
    - Tier 0: Core approval *(Amendment 0007-A1)*. It adds a `Storage` read.
    - Depends on 4B1.
@@ -868,7 +885,7 @@ records its own proposal, review and acceptance here.
 | **Parent** | RFC 0007, Accepted — sole-maintainer, 2026-12-08 (#302) |
 | **Status** | **Proposed.** Not accepted. Until it is accepted, the text it replaces below is the normative text |
 | **Owner decision** | D5, of the frozen EXP-4B1 plan, retained by the owner on 2026-12-09 |
-| **Changes** | Assignment of work between EXP-4B1 and EXP-4B2: §4.2 (two passages), Rollout steps 2 and 3. From revision 2, three clarifications from its review: the exposure rule (§4.2, LOW-2), the count of new `Storage` reads (Scope, §3, LOW-3), and the distinct outcomes of a read (§4.2, Rollout 2, LOW-4) |
+| **Changes** | Assignment of work between EXP-4B1 and EXP-4B2: §4.2 (two passages), Rollout steps 2 and 3. From revision 2, three clarifications from its review: the exposure rule (§4.2, LOW-2), the count of new `Storage` reads (Scope, §3, LOW-3), and the distinct outcomes of a read (§4.2, Rollout 2, LOW-4). From revision 3, two corrections: which reads have a distinct missing outcome (§4.2, R2-1), and that the raw stored-block read supplies `B` for step 4 (Scope, §3, §4.2, Rollout 3, R2-2) |
 | **Does not change** | Any invariant, encoding, hash, signature, consensus rule, storage layout, RPC behaviour, error identifier, or Testing table entry. No requirement is relaxed |
 
 **Reason.** The focused review of the EXP-4B1 implementation (#303, head `cd12e8ed`)
@@ -885,7 +902,7 @@ call them.
 
 | EXP-4B1 | EXP-4B2 |
 |---|---|
-| `tx_locations` storage and its atomic write rule (§3) | The production raw stored-block read (§4.2 step 5) |
+| `tx_locations` storage and its atomic write rule (§3) | The production raw stored-block read: `B` and the stored bytes (§4.2 steps 4, 5) |
 | Schema 5, and the refusal of earlier directories (§6) | Corruption-safe decoding of the stored block's header and body (steps 6, 7) |
 | Length-checked reads of the location, `latest_height`, the height index and the commit path's metadata (steps 2 to 4) | Lookup-time verification of block integrity and location consistency (steps 3 to 8) |
 | L1–L5 and their tests; corruption and durability tests | `UNKNOWN`, `INDEX_CORRUPT`, `INDEX_INCONSISTENT`, `NOT_READY`, `STORAGE_UNAVAILABLE` (§4.2, §5.4) |
@@ -896,15 +913,16 @@ call them.
 
 | Where | Accepted text | Amended text |
 |---|---|---|
-| §4.2, *Corruption-safe decoding* | "EXP-4B1 adds length-checked reads for every value in steps 2 to 7, and none of these cases may panic." | No case of steps 2 to 7 may panic. EXP-4B1 adds the reads of steps 2 to 4 and of the commit path's metadata; EXP-4B2 adds those of steps 5 to 7. Followed by *Four outcomes* and *Exposure* (rows below) |
-| §4.2, *Four outcomes* (revision 2) | — (new) | Missing, valid, malformed and failed reads stay distinct; malformed and failed are distinct errors, never `None`, an absent value, an absent counter's 0, or `UNKNOWN`; the lookup's mapping is EXP-4B2's |
+| §4.2, *Corruption-safe decoding* | "EXP-4B1 adds length-checked reads for every value in steps 2 to 7, and none of these cases may panic." | No case of steps 2 to 7 may panic. EXP-4B1 adds the reads of steps 2 to 4 and of the commit path's metadata; EXP-4B2 adds those of steps 5 to 7. Its raw stored-block read also supplies `B` for step 4 (revision 3). Followed by *Read outcomes* and *Exposure* (rows below) |
+| §4.2, *Read outcomes* (revision 3) | — (new; revision 2 had *Four outcomes*, which required a distinct missing outcome of every read, counters included) | A read that can return an absent record keeps missing, valid, malformed and failed distinct. A counter read keeps valid, malformed and failed distinct; a missing counter is 0. Malformed and failed are distinct errors, never `None`, an absent value, a missing counter's 0, or `UNKNOWN`; the lookup's mapping is EXP-4B2's |
 | §4.2, *Exposure* (revision 2) | — (new; revision 1 had "The method is not exposed until steps 1 to 9 are all implemented.") | No production-facing interface returns a location from `tx_locations`, or data derived from one, except as the result of steps 1 to 9; `get_tx_location` has no production-facing caller before EXP-4B2; interfaces that do not read `tx_locations` are unaffected |
 | Scope (revision 2) | "one new batch operation, one new read, schema 5" | "one new batch operation, two new reads, schema 5": `get_tx_location` (EXP-4B1) and the raw stored-block read (EXP-4B2) |
-| §3, *Storage operations* (revision 2) | — (new item) | The raw stored-block read of §4.2 step 5, added by EXP-4B2; its signature is an EXP-4B2 design decision |
+| §3, *Storage operations* (revision 2; step 4 added in revision 3) | — (new item) | The raw stored-block read of §4.2 steps 4 and 5, added by EXP-4B2; its signature is an EXP-4B2 design decision |
 | §4.2, *New read* | "EXP-4B1 adds it." | EXP-4B2 adds it, with the lookup. EXP-4B1 adds no production read of stored block bytes; its tests use test-only diagnostics outside `Storage` |
+| §4.2, *The new read supplies `B`* (revision 3) | — (new) | The raw stored-block read yields the hash stored in the height index, `B`, with the stored bytes of `blocks[B]`. `B` is never computed from the block |
 | Rollout 2, files | "(including length-checked readers and the raw stored-block read, §4.2)" | "(including the length-checked readers of §4.2 that EXP-4B1 owns)" |
 | Rollout 2, tests | "Tests: T-S, T-M." | T-M, and T-S at the storage layer. The lookup outcomes of T-S1, T-S9 and T-S10 move to EXP-4B2. At the storage layer, T-S9 is an error that identifies a malformed value, distinct from a failed read (revision 2; revision 1 said "a typed storage error") |
-| Rollout 3 | files and "Tests: T-R." | Adds the storage files of the raw read; adds the lookup outcomes of T-S1, T-S9 and T-S10; Tier 0 (a `Storage` read) |
+| Rollout 3 | files and "Tests: T-R." | Adds the storage files of the raw read, which also supplies `B` (revision 3); adds the lookup outcomes of T-S1, T-S9 and T-S10; Tier 0 (a `Storage` read) |
 
 **Safety.**
 - No requirement is removed or weakened. Every step of §4.2, the fail-closed rules (§4.2,
@@ -913,8 +931,10 @@ call them.
   the method or any other, may return a location without all of them (§4.2, *Exposure*).
 - Before EXP-4B2, `get_tx_location` has no production-facing caller, so nothing is served
   unverified in between.
-- A malformed value and a failed read stay distinct errors at every layer (§4.2, *Four
+- A malformed value and a failed read stay distinct errors at every layer (§4.2, *Read
   outcomes*), so the lookup can keep `INDEX_CORRUPT` and `STORAGE_UNAVAILABLE` apart.
+- Step 5 still compares the stored bytes with a hash it did not compute from them (§4.2, *The
+  new read supplies `B`*).
 
 **Compatibility.**
 - None for nodes, data or clients: no wire, consensus, storage-encoding or RPC change.
@@ -939,8 +959,9 @@ The cooling period of RFC 0007 itself does not count for it.
 
 | Revision | Head | Content | Governance |
 |---|---|---|---|
-| 1 | `f8e14608` | The D5 allocation | `READY_FOR_REVIEW` 2026-12-09T02:07:15Z on #304. Written adversarial review: a self-review that found 4 LOW and no CRITICAL or HIGH findings. Owner disposition: LOW-1 at acceptance; LOW-2 to LOW-4 to be fixed before acceptance |
-| 2 | this revision | Revision 1, plus LOW-2 (*Exposure*), LOW-3 (two new reads) and LOW-4 (*Four outcomes*) | Pending. The review period that started for revision 1 is **superseded** and does not count toward acceptance. Revision 2 needs its own `READY_FOR_REVIEW` declaration, cooling period and written adversarial review |
+| 1 | `f8e14608` | The D5 allocation | `READY_FOR_REVIEW` 2026-12-09T02:07:15Z on #304. Written adversarial review: a self-review that found 4 LOW and no CRITICAL or HIGH findings. Owner disposition: LOW-1 at acceptance; LOW-2 to LOW-4 to be fixed before acceptance. Its review period is **superseded** |
+| 2 | `0867537a` | Revision 1, plus LOW-2 (*Exposure*), LOW-3 (two new reads) and LOW-4 (*Four outcomes*) | `READY_FOR_REVIEW` 2026-12-09T05:27:20Z on #304. A self-review on 2026-12-11 found R2-1 (MEDIUM) and R2-2 (LOW), and no CRITICAL or HIGH finding. The owner directed both to be fixed. Its review period is **superseded** |
+| 3 | this revision | Revision 2, with R2-1 corrected (*Read outcomes*) and R2-2 specified (*The new read supplies `B`*) | Needs its own `READY_FOR_REVIEW` declaration, cooling period and written adversarial review. No earlier period counts toward its acceptance |
 
 LOW-1 is not a text change. The *Status* row stays **Proposed** until a separately
 authorized acceptance commit, made before any merge.
