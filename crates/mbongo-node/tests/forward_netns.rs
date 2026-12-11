@@ -633,8 +633,12 @@ fn isolated_networks() {
         ),
     );
     let rules = format!(
-        "table inet lose {{ chain out {{ type filter hook output priority 0; \
-         tcp sport {FORWARD} ct original bytes > 3500 counter drop; }} }}"
+        "table inet lose {{\n\
+           chain out {{\n\
+             type filter hook output priority 0;\n\
+             tcp sport {FORWARD} ct original bytes > 3500 counter drop\n\
+           }}\n\
+         }}\n"
     );
     run("ip", &within(producer.namespace, &["nft", &rules]));
     let task = account.task();
