@@ -1524,8 +1524,8 @@ impl<S: Storage> NodeBackend<S> {
         let Some(forwarder) = &self.forwarder else {
             return Err(BackendError::submission(
                 SubmitFailure::NoRoute,
-                "this node is not the producer and has no route to it (--producer-rpc-url): the \
-                 transaction was neither sent nor kept",
+                "this node is not the producer and has no route to it (--producer-rpc-url or \
+                 --producer-endpoint): the transaction was neither sent nor kept",
             ));
         };
         forwarder.submit(tx, &hash).await

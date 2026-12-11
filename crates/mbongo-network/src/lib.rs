@@ -55,7 +55,10 @@ pub use crate::rpc::{
     BackendError, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcError, RpcErrorCode,
     SubmitFailure, FORWARDED_HEADER,
 };
-pub use crate::server::{router, serve_on_addr};
+pub use crate::server::{
+    forward_router, router, serve_on_addr, ForwardAccess, FORWARD_METHODS,
+    MAX_FORWARD_REQUEST_BYTES,
+};
 
 #[cfg(test)]
 mod tests {

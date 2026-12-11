@@ -66,8 +66,16 @@ anyhow = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 
-# HTTP client (for devnet harness)
-reqwest = { workspace = true }
+# HTTP client: devnet harness, and forwarding, where `rustls-tls-manual-roots`
+# lets the forwarder bring its own TLS configuration.
+reqwest = { workspace = true, features = ["rustls-tls-manual-roots"] }
+
+# Authenticated forwarding between hosts: the producer's listener, and the TLS
+# configuration of both sides. Each was in the lock before, at that version.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 
 [[bin]]
 name = "devnet_harness"

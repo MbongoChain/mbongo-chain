@@ -120,6 +120,7 @@ minor revision of `rpc_v0.4` under `RFC_PROCESS.md`.
 | `already_included` | The producer holds this exact transaction in storage, and refuses it as a duplicate | Yes, included earlier | None: it succeeded |
 | `producer_error` | The producer failed, for example on storage | Yes, not admitted | Retry |
 | `misrouted` | The target is not a producer | No admission | Operator fixes the URL |
+| `not_authorized` | The producer's forward listener knows the follower's certificate, and does not accept the node (§14) | Yes, not admitted | Operators act. A retry changes nothing |
 | `bad_response` | Not JSON-RPC, too large, a redirect, or a hash other than the one computed locally | Unknown | Same as `outcome_unknown` |
 
 The producer sets `kind` on its own errors, and the follower passes it through. A response
@@ -520,7 +521,7 @@ that text changes before acceptance, 12.2 and 12.3 follow it. The release needs 
 
 ## 13. PR 3 as implemented: forwarding
 
-**Status: implemented, awaiting merge authorization.** Sections 2 and 3 hold, with the
+**Status: merged on 2026-12-11 (#307), with no independent review.** Sections 2 and 3 hold, with the
 differences below. Where they disagree, this section describes the code.
 
 ### 13.1 Loopback only
@@ -532,8 +533,8 @@ anything.
 The reason is decision D-2 of [`S1_IMPLEMENTATION_PLAN.md`](S1_IMPLEMENTATION_PLAN.md) §3a: the
 producer's RPC has no authentication and serves `produce_block`, so relay must not cross
 machines before an authenticated RPC profile exists. The node enforces it, rather than
-leaving it to a firewall. **So forwarding works today between nodes on one host.** Several
-hosts need that profile, which is separate work. A local proxy that authenticates to the
+leaving it to a firewall. **So this route works between nodes on one host.** Several hosts
+use the one of section 14. A local proxy that authenticates to the
 producer's host could listen on loopback and need no change here. That has not been tried.
 
 ### 13.2 What else differs from sections 2 and 3
@@ -566,3 +567,54 @@ header are additive. They are written into `rpc_v0.4.md` when it is cut at G4.
 that lags, end to end. Its parts are: a lost answer is `outcome_unknown`, and a stored
 duplicate is `already_included`, passed on as such. Nothing was run across hosts.
 `devnet_harness` still submits to the producer directly.
+
+## 14. Forwarding between hosts, as implemented
+
+**Status: implemented. It needs an independent, security-focused review before it merges.** The
+design is [`S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`](S3_AUTHENTICATED_FORWARDING_PROPOSAL.md), accepted on
+2026-12-11. Operators follow
+[`AUTHENTICATED_FORWARDING.md`](../runbooks/AUTHENTICATED_FORWARDING.md). Where this section and the
+proposal differ, this section describes the code.
+
+### 14.1 What was reused
+
+| Need | Reused |
+|---|---|
+| Classes, one hop, no retry, `chain_id` check, 32 in flight, answer limits | The forwarder of section 13. Only its HTTP client differs |
+| Admission | `submit_forwarded_transaction`, unchanged |
+| JSON-RPC handling of the two methods | The ordinary server's, after the listener's own method check |
+| Limit on new connections | `RateLimiter` of the P2P layer, with other values |
+| TLS | The `rustls` settings of the P3-C provider client: `ring`, TLS 1.3, only the anchors of the file |
+| Key file permissions | The check of the producer key file |
+
+New: the two configuration files, the accept loop with its counts of open connections, and the
+authorization step. `mbongo-node` names four crates directly that it already had in its tree. No crate or
+version is added to `Cargo.lock`.
+
+### 14.2 What differs from the proposal
+
+| Point | Here |
+|---|---|
+| "16 handshakes at once" | **Left out.** A single source that opens 16 connections and says nothing would hold it against every follower. The limit is on open connections per source address, which does the same for the producer without that effect |
+| 128 connections, 32 per follower | 128 in all, 48 per source address, 40 per follower. A follower sends 32 at once, and needs room for those that are closing |
+| Session resumption | Off on both sides. A resumed session would not verify the certificate again |
+| A chain key used as the TLS key | Refused, for the network's authority and the node's own P2P identity. An account key cannot be recognised |
+| A certificate that the other side could not accept (dates, use) | Refused at start |
+| Too many connections of one follower | `not_delivered` before a transaction, `producer_error` for one. Nothing is admitted either way |
+| Test certificates | Files in `crates/mbongo-node/tests/forward-tls`, made by `openssl`, with public keys for tests only. So the node's tests need no certificate crate |
+
+### 14.3 Tests
+
+Numbers are those of section 9 of the proposal.
+
+| Cases | Where |
+|---|---|
+| T2 to T5, T7, T8, T12 (connection limits), T14 | `crates/mbongo-node/src/forward_listener_tests.rs`: real TLS and a real producer, in one process |
+| T4 (dates, use, keys), T13, T14 | `crates/mbongo-node/src/forward_config_tests.rs` |
+| T6, T14, the ordinary RPC of a producer | `crates/mbongo-node/src/main.rs` |
+| T2, T3, T4 (revocation), T7, T9, T10, T13 | `crates/mbongo-node/tests/tx_forwarding.rs`: three real nodes on one host, over each route |
+
+**Not covered yet:** T1, and every case marked **N** in separate network namespaces, which come in their
+own pull request. **T8 for a `ComputeTask` and an `AnchorReceipt`** (F4b) is not run over this route either.
+**H, separate machines, has not been done,** and stays a requirement of S4. Nothing here is evidence
+about several hosts.

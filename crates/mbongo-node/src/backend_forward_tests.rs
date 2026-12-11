@@ -38,7 +38,7 @@ fn follower<S: Storage>(storage: S) -> NodeBackend<S> {
 async fn watched_route() -> (Forwarder, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/rpc", listener.local_addr().unwrap());
-    let route = Forwarder::new(&url, Duration::from_secs(5), Genesis::dev().chain_id).unwrap();
+    let route = Forwarder::loopback(&url, Duration::from_secs(5), Genesis::dev().chain_id).unwrap();
     (route, listener)
 }
 

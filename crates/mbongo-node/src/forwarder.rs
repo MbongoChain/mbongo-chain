@@ -7,10 +7,14 @@
 //! the client's decision, and for an unknown outcome the client has to look at
 //! the chain first.
 //!
-//! **Loopback only.** The producer's RPC has no authentication and serves
-//! `produce_block`, so it must not be reachable from another host before an
-//! authenticated RPC profile exists (S1 plan, decision D-2). Until then the
-//! target has to be a loopback address, and anything else is refused at start.
+//! There are two routes, and neither ever stands in for the other (S1 plan,
+//! decision D-2):
+//!
+//! - [`Forwarder::loopback`]: plain HTTP to the producer's ordinary RPC, on
+//!   this host. That RPC has no authentication and serves `produce_block`, so
+//!   any other address is refused at start;
+//! - [`Forwarder::secure`]: TLS 1.3 to the producer's forward listener, with a
+//!   certificate on each side (`forward_config`).
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,9 +80,36 @@ impl Forwarder {
     ///
     /// If `url` is not `http://<loopback address>[:port]/rpc`, with no
     /// credentials, query or fragment.
-    pub fn new(url: &str, timeout: Duration, chain_id: ChainId) -> Result<Self, String> {
+    pub fn loopback(url: &str, timeout: Duration, chain_id: ChainId) -> Result<Self, String> {
         let url = loopback_rpc_url(url)?;
-        let http = reqwest::Client::builder()
+        Self::build(reqwest::Client::builder(), url, timeout, chain_id)
+    }
+
+    /// A route to the producer's forward listener at `url`, for a node of the
+    /// network `chain_id`. `tls` carries this node's certificate and whom it
+    /// trusts (`forward_config::ProducerEndpoint`). Nothing is sent before the
+    /// first submission, and nothing ever without TLS.
+    ///
+    /// # Errors
+    ///
+    /// If the HTTP client cannot be built.
+    pub fn secure(
+        url: reqwest::Url,
+        tls: rustls::ClientConfig,
+        timeout: Duration,
+        chain_id: ChainId,
+    ) -> Result<Self, String> {
+        let builder = reqwest::Client::builder().use_preconfigured_tls(tls).https_only(true);
+        Self::build(builder, url, timeout, chain_id)
+    }
+
+    fn build(
+        builder: reqwest::ClientBuilder,
+        url: reqwest::Url,
+        timeout: Duration,
+        chain_id: ChainId,
+    ) -> Result<Self, String> {
+        let http = builder
             .connect_timeout(CONNECT_TIMEOUT.min(timeout / 2))
             .redirect(Policy::none())
             .no_proxy()
@@ -153,8 +184,18 @@ impl Forwarder {
             }
             Err(NoAnswer::Bad(why)) => return Err(misrouted(format!("is not a node: {why}"))),
         };
-        let Answer::Result(info) = answer else {
-            return Err(misrouted("does not say which network it runs".to_string()));
+        let info = match answer {
+            Answer::Result(info) => info,
+            Answer::Error { kind, message } => {
+                return Err(match kind.as_deref() {
+                    Some("not_authorized") => not_authorized(),
+                    Some("producer_error") => BackendError::submission(
+                        SubmitFailure::NotDelivered,
+                        format!("the producer did not take it: {}", shorten(&message)),
+                    ),
+                    _ => misrouted("does not say which network it runs".to_string()),
+                })
+            }
         };
         let ours = format!("0x{}", self.chain_id);
         match info.get("chain_id").and_then(Value::as_str) {
@@ -190,6 +231,10 @@ impl Forwarder {
             .send()
             .await
             .map_err(|e| {
+                if let Some(why) = tls_reason(&e) {
+                    // For the operator, who alone can act on it.
+                    log::warn!("TLS with the producer failed: {why}");
+                }
                 if e.is_connect() {
                     NoAnswer::NotSent("no connection".to_string())
                 } else if e.is_timeout() {
@@ -283,11 +328,11 @@ fn read_submission(outcome: Result<Answer, NoAnswer>, hash: &Hash) -> Result<Str
                 Some("already_included") => SubmitFailure::AlreadyIncluded,
                 Some("producer_error") => SubmitFailure::ProducerError,
                 Some("misrouted") => SubmitFailure::Misrouted,
+                Some("not_authorized") => return Err(not_authorized()),
                 // A producer gives no other class, so this proves nothing.
                 Some(_) => SubmitFailure::BadResponse,
             };
-            let message = message.strip_prefix(ERROR_PREFIX).unwrap_or(&message);
-            (failure, message.chars().take(MAX_MESSAGE_CHARS).collect())
+            (failure, shorten(&message))
         }
         Err(NoAnswer::NotSent(why)) => (
             SubmitFailure::NotDelivered,
@@ -303,6 +348,37 @@ fn read_submission(outcome: Result<Answer, NoAnswer>, hash: &Hash) -> Result<Str
         ),
     };
     Err(BackendError::submission(failure, message))
+}
+
+/// The producer's message, bounded, and without the prefix this node adds.
+fn shorten(message: &str) -> String {
+    let message = message.strip_prefix(ERROR_PREFIX).unwrap_or(message);
+    message.chars().take(MAX_MESSAGE_CHARS).collect()
+}
+
+fn not_authorized() -> BackendError {
+    BackendError::submission(
+        SubmitFailure::NotAuthorized,
+        "the producer does not accept this node: the transaction was not admitted, and an \
+         operator has to act",
+    )
+}
+
+/// What TLS says about a failed request, if TLS is why it failed. It can name
+/// certificates, and never holds a key.
+fn tls_reason(error: &reqwest::Error) -> Option<String> {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+            return Some(tls.to_string());
+        }
+        // An I/O error skips the error it wraps, and gives that one's source.
+        next = match error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        };
+    }
+    None
 }
 
 #[cfg(test)]

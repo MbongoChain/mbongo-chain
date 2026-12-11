@@ -279,6 +279,39 @@ jobs:
       - name: Containment harness
         run: sudo env "PATH=$PATH" target/debug/provider_harness --contained
 
+  # Forwarding between nodes that each have their own network namespace. One
+  # machine: it is not evidence about several hosts, which S4 requires.
+  forward-isolated:
+    name: Mbongo Forwarding, isolated networks (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.94.0
+        uses: dtolnay/rust-toolchain@1.94.0
+
+      - name: Cache cargo registry + build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install the network tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 nftables tcpdump curl openssl
+          uname -r
+          openssl version
+
+      - name: Build
+        run: cargo test -p mbongo-node --test forward_netns --locked --no-run
+
+      # Built above without root. Here cargo only starts what it built.
+      - name: Isolated networks
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p mbongo-node --test forward_netns --locked -- \
+            --ignored --exact isolated_networks --nocapture
+
   # The provider service must keep working on Windows. No isolation is claimed
   # there: `required` refuses to start, and a test proves it.
   provider-windows:

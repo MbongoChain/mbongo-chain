@@ -163,7 +163,7 @@ fn transaction() -> (Transaction, Hash) {
 }
 
 fn forwarder(url: &str, timeout_ms: u64) -> Forwarder {
-    Forwarder::new(
+    Forwarder::loopback(
         url,
         Duration::from_millis(timeout_ms),
         Genesis::dev().chain_id,

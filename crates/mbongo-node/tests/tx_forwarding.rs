@@ -1,5 +1,8 @@
 //! Transactions submitted to a follower, with real `mbongo-node` processes
-//! (S3 PR 3; AC4 as revised on 2026-12-11; design §8: F1, F2, F3, F6, F9, F14).
+//! (S3 PR 3; AC4 as revised on 2026-12-11; design §8: F1, F2, F3, F6, F9, F14),
+//! over each of the two routes: plain HTTP on loopback, and TLS with a
+//! certificate on each side (proposal §9: T2, T3, T4, T7, T9, T10, T13). One
+//! machine, so nothing here is evidence about several hosts.
 //!
 //! A producer, a follower that forwards to it, and a third node whose route is
 //! missing, then wrong. The transfers are signed with the public dev identity.
@@ -12,6 +15,9 @@
 //!   their own error, and none of those transactions is ever in a block.
 //! - After a restart of the producer, and then of the follower, forwarding
 //!   works again with no other action.
+//! - Over TLS, a node taken off the producer's list is refused at once, and
+//!   accepted again when it is put back, with no restart. No log of any node
+//!   holds a private key or a transaction's signature.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,6 +29,8 @@ use mbongo_core::{
 };
 use parity_scale_codec::Encode;
 use reqwest::Client;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, Instant};
@@ -37,6 +45,10 @@ const FOLLOWER_P2P: u16 = 20334;
 const THIRD_RPC: u16 = 20946;
 const THIRD_REST: u16 = 20082;
 const THIRD_P2P: u16 = 20335;
+const FORWARD_RPC: u16 = 20947;
+
+/// The two tests use the same ports.
+static PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const WAIT: Duration = Duration::from_secs(90);
 const RECEIVER: Address = Address([0x5E; 32]);
@@ -49,6 +61,16 @@ struct Node {
 }
 
 impl Node {
+    /// Everything this node writes, over all its runs.
+    fn log_path(&self) -> PathBuf {
+        self.data.with_extension("log")
+    }
+
+    fn log(&self) -> Stdio {
+        let path = self.log_path();
+        std::fs::File::options().create(true).append(true).open(path).unwrap().into()
+    }
+
     /// Starts this node, and waits until its RPC answers.
     async fn start(&self, client: &Client, extra: &[&str]) -> Child {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mbongo-node"))
@@ -59,8 +81,9 @@ impl Node {
             .args(["--p2p-host", "127.0.0.1", "--no-mdns", "--data-dir"])
             .arg(&self.data)
             .args(extra)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .env("RUST_LOG", "debug")
+            .stdout(self.log())
+            .stderr(self.log())
             .kill_on_drop(true)
             .spawn()
             .expect("spawn mbongo-node");
@@ -221,22 +244,115 @@ fn node(dir: &Path, name: &str, rpc: u16, rest: u16, p2p: u16) -> Node {
     }
 }
 
+// ── certificates ─────────────────────────────────────────────────────
+
+/// TEST ONLY keys, public, from `tests/forward-tls`.
+fn tls_file(name: &str) -> Vec<u8> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/forward-tls");
+    std::fs::read(Path::new(dir).join(name)).unwrap()
+}
+
+/// What the operators of the three nodes would prepare.
+struct Certificates(PathBuf);
+
+impl Certificates {
+    fn new(dir: &Path) -> Self {
+        let dir = dir.join("tls");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["producer", "follower-a", "follower-b"]
+            .iter()
+            .flat_map(|n| [format!("{n}.pem"), format!("{n}.key")])
+            .chain(["followers.pem".to_string()]);
+        for name in files {
+            let path = dir.join(&name);
+            std::fs::write(&path, tls_file(&name)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, file: &Value) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, file.to_string()).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// The listener file, accepting one follower.
+    fn list(&self, follower: &str) -> String {
+        let pem = tls_file(&format!("{follower}.pem"));
+        let certificate = CertificateDer::from_pem_slice(&pem).unwrap();
+        let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+        let sha256 = suite.tls13().unwrap().common.hash_provider.hash(&certificate);
+        self.write(
+            "listener.json",
+            &json!({
+                "schema": "mbongo-forward-listener-v1",
+                "listen": format!("127.0.0.1:{FORWARD_RPC}"),
+                "certificate": "producer.pem",
+                "key": "producer.key",
+                "client_anchors": "followers.pem",
+                "followers": [{"name": follower, "certificate_sha256": hex::encode(sha256)}],
+            }),
+        )
+    }
+
+    fn endpoint(&self, follower: &str) -> String {
+        self.write(
+            &format!("{follower}.json"),
+            &json!({
+                "schema": "mbongo-producer-endpoint-v1",
+                "url": format!("https://127.0.0.1:{FORWARD_RPC}"),
+                "trust_anchors": "producer.pem",
+                "certificate": format!("{follower}.pem"),
+                "key": format!("{follower}.key"),
+            }),
+        )
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::too_many_lines)]
 async fn a_follower_takes_transactions_to_the_producer() {
-    let dir = std::env::temp_dir().join(format!("mbongo-s3-forward-{}", std::process::id()));
+    scenario(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_takes_transactions_to_the_producer_over_tls() {
+    scenario(true).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn scenario(tls: bool) {
+    let _ports = PORTS.lock().await;
+    let dir = std::env::temp_dir().join(format!("mbongo-s3-forward-{tls}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let certificates = Certificates::new(&dir);
     let producer = node(&dir, "producer", PRODUCER_RPC, PRODUCER_REST, PRODUCER_P2P);
     let follower = node(&dir, "follower", FOLLOWER_RPC, FOLLOWER_REST, FOLLOWER_P2P);
     let third = node(&dir, "third", THIRD_RPC, THIRD_REST, THIRD_P2P);
     let client = Client::new();
 
     let boot = format!("/ip4/127.0.0.1/tcp/{PRODUCER_P2P}");
-    let producer_args = ["--producer", "--block-time", "1"];
-    let to_producer = format!("http://127.0.0.1:{PRODUCER_RPC}/rpc");
-    let follower_args = ["--bootnodes", &boot, "--producer-rpc-url", &to_producer];
-    let to_follower = format!("http://127.0.0.1:{FOLLOWER_RPC}/rpc");
+    let listener = certificates.list("follower-a");
+    let mut producer_args = vec!["--producer", "--block-time", "1"];
+    // The follower's route, and a wrong one for the third node: a node that is
+    // not the producer, or a certificate that is not on the producer's list.
+    let (flag, right, wrong) = if tls {
+        producer_args.extend(["--forward-listener", &listener]);
+        let (a, b) = (
+            certificates.endpoint("follower-a"),
+            certificates.endpoint("follower-b"),
+        );
+        ("--producer-endpoint", a, b)
+    } else {
+        let at = |port| format!("http://127.0.0.1:{port}/rpc");
+        ("--producer-rpc-url", at(PRODUCER_RPC), at(FOLLOWER_RPC))
+    };
+    let follower_args = ["--bootnodes", &boot, flag, &right];
 
     let producer_run = producer.start(&client, &producer_args).await;
     let follower_run = follower.start(&client, &follower_args).await;
@@ -293,13 +409,22 @@ async fn a_follower_takes_transactions_to_the_producer() {
     assert_eq!(kind, "rejected", "{message}");
     assert_eq!(message, "internal backend error: invalid nonce: expected 2");
 
-    // ── A route to a node that is not the producer: one hop (F9) ────────
+    // ── A route that leads nowhere: one hop (F9), or not listed (T3) ────
     stop(third_run).await;
-    let third_args = ["--bootnodes", &boot, "--producer-rpc-url", &to_follower];
+    let third_args = ["--bootnodes", &boot, flag, &wrong];
     let third_run = third.start(&client, &third_args).await;
     let third_tx = transfer(3, 2, &dev);
     let (kind, message) = refused(&client, THIRD_RPC, &third_tx).await;
-    assert_eq!(kind, "misrouted", "{message}");
+    let expected = if tls { "not_authorized" } else { "misrouted" };
+    assert_eq!(kind, expected, "{message}");
+
+    // ── Taken off the list, and put back, with no restart (T4) ──────────
+    if tls {
+        certificates.list("follower-b");
+        let (kind, message) = refused(&client, FOLLOWER_RPC, &third_tx).await;
+        assert_eq!(kind, "not_authorized", "{message}");
+        certificates.list("follower-a");
+    }
 
     // ── The producer is down: not delivered, and not queued (F3) ────────
     stop(producer_run).await;
@@ -343,5 +468,19 @@ async fn a_follower_takes_transactions_to_the_producer() {
     stop(third_run).await;
     stop(follower_run).await;
     stop(producer_run).await;
+
+    // ── Nothing secret in what the nodes wrote (T13) ────────────────────
+    let keys = ["producer.key", "follower-a.key", "follower-b.key"].map(|name| {
+        let text = String::from_utf8(tls_file(name)).unwrap();
+        text.lines().nth(1).unwrap().to_string()
+    });
+    let signatures = expected.map(|tx| hex::encode(tx.signature));
+    for n in all {
+        let log = std::fs::read_to_string(n.log_path()).unwrap();
+        assert!(log.contains("DEBUG"), "the log was not written");
+        for secret in keys.iter().chain(&signatures) {
+            assert!(!log.contains(secret.as_str()), "{} shows {secret}", n.rpc);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
