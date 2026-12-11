@@ -1,0 +1,15 @@
+C13: a follower may open the listener
+
+diff --git a/crates/mbongo-node/src/main.rs b/crates/mbongo-node/src/main.rs
+index 83782ae..8a50d77 100644
+--- a/crates/mbongo-node/src/main.rs
++++ b/crates/mbongo-node/src/main.rs
+@@ -270,7 +270,7 @@ fn forward_listener_config(
+     let Some(file) = &args.forward_listener else {
+         return Ok(None);
+     };
+-    if !args.producer {
++    if !args.producer && args.no_mdns {
+         return Err("--forward-listener is only used with --producer".to_string());
+     }
+     ListenerConfig::load(file, chain_keys)

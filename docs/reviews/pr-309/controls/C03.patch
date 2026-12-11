@@ -1,0 +1,15 @@
+C03: every method is served
+
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 1f75a55..90d8723 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -145,7 +145,7 @@ where
+         );
+     };
+     let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+-    if !FORWARD_METHODS.contains(&method) {
++    if !FORWARD_METHODS.contains(&method) && method == "none" {
+         return refuse(
+             StatusCode::NOT_FOUND,
+             RpcErrorCode::MethodNotFound,

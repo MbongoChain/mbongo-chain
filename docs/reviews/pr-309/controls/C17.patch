@@ -1,0 +1,15 @@
+C17: the producer keeps reading requests
+
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c..ec63730 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -214,7 +214,7 @@ async fn serve<B: RpcBackend>(
+         async move { listed(&shared, fingerprint).await.is_some() }
+     };
+     let connection = http1::Builder::new()
+-        .keep_alive(false)
++        .keep_alive(true)
+         .timer(TokioTimer::new())
+         .header_read_timeout(shared.limits.handshake)
+         .max_buf_size(16 * 1024)

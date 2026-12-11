@@ -1,0 +1,15 @@
+C05: the submission is not marked forwarded
+
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 1f75a55..8b3fbbe 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -156,7 +156,7 @@ where
+     if !still_listed().await {
+         return not_authorized();
+     }
+-    let answer = process_single(&backend, request, true).await;
++    let answer = process_single(&backend, request, false).await;
+     let status = answer.error.as_ref().map_or(StatusCode::OK, |e| http_status_for_error(e.code));
+     (status, Json(answer)).into_response()
+ }

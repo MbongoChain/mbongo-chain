@@ -1,0 +1,15 @@
+C14: new connections are not rate limited
+
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c..ab3a0e8 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -161,7 +161,7 @@ pub async fn run<B: RpcBackend>(
+         // A connection dropped here has seen no handshake, so the follower
+         // knows that nothing was sent.
+         let from = peer.ip();
+-        if rate.try_admit(from, Instant::now()).is_err() {
++        if rate.try_admit(from, Instant::now()).is_err() && limits.connections == 0 {
+             shared.notes.warn(
+                 "forwarding: too many new connections",
+                 &format!("from {from}"),

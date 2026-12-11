@@ -1,0 +1,15 @@
+C21: a broken answer is called not delivered
+
+diff --git a/crates/mbongo-node/src/forwarder.rs b/crates/mbongo-node/src/forwarder.rs
+index fdb9af4..a8bf784 100644
+--- a/crates/mbongo-node/src/forwarder.rs
++++ b/crates/mbongo-node/src/forwarder.rs
+@@ -270,7 +270,7 @@ impl Forwarder {
+                 } else if e.is_timeout() {
+                     NoAnswer::Unknown("timed out".to_string())
+                 } else {
+-                    NoAnswer::Unknown("connection lost".to_string())
++                    NoAnswer::NotSent("connection lost".to_string())
+                 }
+             })?;
+         if response.status().is_redirection() {

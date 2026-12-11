@@ -1,0 +1,15 @@
+C09: no limit per source address
+
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c..8473c0e 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -144,7 +144,7 @@ pub async fn run<B: RpcBackend>(
+         limits,
+         backend,
+         total: Slots::new(limits.connections),
+-        sources: Slots::new(limits.per_source),
++        sources: Slots::new(limits.per_source * 1000),
+         followers: Slots::new(limits.per_follower),
+         notes: Notes::default(),
+     });

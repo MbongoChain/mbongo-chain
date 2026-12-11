@@ -1,0 +1,15 @@
+C08: a chain key is accepted as a TLS key
+
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0..a37dd42 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -355,7 +355,7 @@ impl Identity {
+         // The certificate holds the public key, which rustls matches with the
+         // private key later.
+         let uses = |key: &[u8; 32]| chain[0].as_ref().windows(32).any(|part| part == key);
+-        if chain_keys.iter().any(uses) {
++        if chain_keys.iter().any(uses) && chain_keys.len() > 9 {
+             return Err(shown(
+                 &path,
+                 "its key is the network's authority or this node's P2P identity: make a key \

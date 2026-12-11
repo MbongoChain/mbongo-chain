@@ -1,0 +1,15 @@
+C11: a lost answer is called not delivered
+
+diff --git a/crates/mbongo-node/src/forwarder.rs b/crates/mbongo-node/src/forwarder.rs
+index fdb9af4..5a34665 100644
+--- a/crates/mbongo-node/src/forwarder.rs
++++ b/crates/mbongo-node/src/forwarder.rs
+@@ -369,7 +369,7 @@ fn read_submission(outcome: Result<Answer, NoAnswer>, hash: &Hash) -> Result<Str
+             format!("the transaction did not reach the producer: {why}"),
+         ),
+         Err(NoAnswer::Unknown(why)) => (
+-            SubmitFailure::OutcomeUnknown,
++            SubmitFailure::NotDelivered,
+             format!("the producer may or may not hold the transaction: {why}"),
+         ),
+         Err(NoAnswer::Bad(why)) => (

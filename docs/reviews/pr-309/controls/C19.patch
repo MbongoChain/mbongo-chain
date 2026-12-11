@@ -1,0 +1,15 @@
+C19: the list is not read again when the request is complete
+
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 1f75a55..81dde49 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -153,7 +153,7 @@ where
+             None,
+         );
+     }
+-    if !still_listed().await {
++    if !still_listed().await && method.is_empty() {
+         return not_authorized();
+     }
+     let answer = process_single(&backend, request, true).await;

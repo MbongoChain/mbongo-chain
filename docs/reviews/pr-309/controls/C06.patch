@@ -1,0 +1,15 @@
+C06: TLS 1.2 is accepted by the listener
+
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0..1849cf8 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -181,7 +181,7 @@ impl ListenerConfig {
+             .map_err(|e| format!("client_anchors: {e}"))?;
+         let fingerprint = own.fingerprint();
+         let mut tls = ServerConfig::builder_with_provider(provider)
+-            .with_protocol_versions(&[&rustls::version::TLS13])
++            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+             .map_err(|e| e.to_string())?
+             .with_client_cert_verifier(verifier)
+             .with_single_cert(own.chain, own.key)

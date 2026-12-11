@@ -1,0 +1,15 @@
+C12: a producer may expose its ordinary RPC
+
+diff --git a/crates/mbongo-node/src/main.rs b/crates/mbongo-node/src/main.rs
+index 83782ae..18f7ab8 100644
+--- a/crates/mbongo-node/src/main.rs
++++ b/crates/mbongo-node/src/main.rs
+@@ -217,7 +217,7 @@ fn resolve_bind_addr(host: &str, port: u16, flag: &str) -> Result<SocketAddr, St
+ /// Outside --dev, a producer keeps its ordinary RPC on this host: that RPC has
+ /// no authentication, and serves `produce_block`.
+ fn check_producer_rpc(args: &Args, rpc: SocketAddr) -> Result<(), String> {
+-    if args.producer && !args.genesis.dev && !rpc.ip().is_loopback() {
++    if args.producer && args.genesis.dev && !rpc.ip().is_loopback() && false {
+         return Err(
+             "--producer needs a loopback --rpc-host outside --dev: its RPC has no authentication \
+              and can produce blocks. Followers use --forward-listener"

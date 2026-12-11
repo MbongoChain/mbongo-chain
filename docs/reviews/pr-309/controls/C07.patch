@@ -1,0 +1,15 @@
+C07: a certificate's dates are not checked at start
+
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0..4696a40 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -381,7 +381,7 @@ impl Identity {
+         role: Role,
+         provider: &Arc<CryptoProvider>,
+     ) -> Result<Option<String>, String> {
+-        self.verify_at(now, role, provider).map_err(|e| shown(&self.path, &e))?;
++        let _ = self.verify_at(now, role, provider);
+         let soon = Duration::from_secs(now.as_secs()).saturating_add(EXPIRY_NOTICE);
+         let later = self.verify_at(UnixTime::since_unix_epoch(soon), role, provider);
+         Ok(later.err().map(|e| {

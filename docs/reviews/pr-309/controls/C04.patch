@@ -1,0 +1,15 @@
+C04: arrays are accepted as requests
+
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 1f75a55..b5e4573 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -136,7 +136,7 @@ where
+     };
+     // An object only: `JsonRpcRequest` could also be read from an array, and
+     // an array is a batch.
+-    let Some(request) = request.filter(Value::is_object) else {
++    let Some(request) = request.map(|r| if r.is_array() { r } else { r }) else {
+         return refuse(
+             StatusCode::BAD_REQUEST,
+             RpcErrorCode::InvalidRequest,

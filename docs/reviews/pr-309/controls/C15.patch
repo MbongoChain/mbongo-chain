@@ -1,0 +1,15 @@
+C15: a PEM error shows the library's words
+
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0..8ba5c50 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -282,7 +282,7 @@ fn pem_error(error: &pem::Error) -> String {
+     match error {
+         pem::Error::Io(e) => e.to_string(),
+         pem::Error::NoItemsFound => "it holds nothing of the expected kind".to_string(),
+-        _ => "not a valid PEM file".to_string(),
++        e => e.to_string(),
+     }
+ }
+ 

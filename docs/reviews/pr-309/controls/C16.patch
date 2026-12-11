@@ -1,0 +1,15 @@
+C16: admission does not look again once it holds the writer
+
+diff --git a/crates/mbongo-node/src/backend.rs b/crates/mbongo-node/src/backend.rs
+index 39e92ac..104e75e 100644
+--- a/crates/mbongo-node/src/backend.rs
++++ b/crates/mbongo-node/src/backend.rs
+@@ -1666,7 +1666,7 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
+             // Again, now that no block can commit. The wait above may have
+             // been for the block that holds this very transaction, and the
+             // nonce rules would then refuse one that is included.
+-            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
++            if tx.nonce == u64::MAX && storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                 return stored_submission(&tx, &tx_hash);
+             }
+ 

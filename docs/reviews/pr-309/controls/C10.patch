@@ -1,0 +1,15 @@
+C10: a request may stay open for ever
+
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c..1b144f3 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -222,7 +222,7 @@ async fn serve<B: RpcBackend>(
+             TokioIo::new(tls),
+             TowerToHyperService::new(forward_router(access, still_listed)),
+         );
+-    if timeout(time, connection).await.is_err() {
++    if timeout(time * 1000, connection).await.is_err() {
+         notes.warn("forwarding: a request took too long", &from.to_string());
+     }
+ }

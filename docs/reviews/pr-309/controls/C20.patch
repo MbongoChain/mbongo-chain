@@ -1,0 +1,15 @@
+C20: the listener gives tickets for resumption
+
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1b220f0..796d867 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -187,8 +187,6 @@ impl ListenerConfig {
+             .with_single_cert(own.chain, own.key)
+             .map_err(|e| format!("certificate and key: {e}"))?;
+         tls.max_early_data_size = 0;
+-        tls.send_tls13_tickets = 0;
+-        tls.session_storage = Arc::new(NoServerSessionStorage {});
+         Ok(Self {
+             path: path.to_path_buf(),
+             listen: file.listen,

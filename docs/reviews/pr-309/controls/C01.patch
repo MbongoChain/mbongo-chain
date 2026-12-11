@@ -1,0 +1,15 @@
+C01: any trusted certificate is authorized
+
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 3a9240c..5e01e5f 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -238,7 +238,7 @@ async fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) ->
+         Err(_) => Err("reading it took too long".to_string()),
+     };
+     match list {
+-        Ok(list) => list.name_of(certificate).map(str::to_owned),
++        Ok(list) => list.name_of(certificate).or(Some("anyone")).map(str::to_owned),
+         Err(e) => {
+             let kind = "forwarding: NO NODE IS ACCEPTED, the list cannot be read";
+             shared.notes.warn(kind, &e);
