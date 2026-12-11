@@ -70,6 +70,8 @@ impl Attempts {
 
 #[derive(Default)]
 struct Record {
+    /// How long a transaction is remembered.
+    keep: Duration,
     fates: HashMap<Hash, (Fate, Instant)>,
     /// The same hashes, oldest first.
     order: VecDeque<Hash>,
@@ -86,8 +88,6 @@ pub(crate) struct Activity {
     record: Mutex<Record>,
     /// The height and hash of the last tip that was asked for.
     tip: Mutex<Option<(u64, Hash)>>,
-    /// How long a transaction is remembered.
-    keep: Duration,
 }
 
 impl Activity {
@@ -95,9 +95,11 @@ impl Activity {
     /// more: after that, the producer cannot still hold it.
     pub(crate) fn new(mempool_ttl: Duration) -> Self {
         Self {
-            record: Mutex::default(),
+            record: Mutex::new(Record {
+                keep: mempool_ttl.saturating_add(GRACE),
+                ..Record::default()
+            }),
             tip: Mutex::default(),
-            keep: mempool_ttl.saturating_add(GRACE),
         }
     }
 
@@ -146,7 +148,7 @@ impl Activity {
     fn known(&self, hash: &Hash, now: Instant) -> Option<Known> {
         let record = self.record();
         let (fate, at) = record.fates.get(hash)?;
-        if now.saturating_duration_since(*at) > self.keep {
+        if now.saturating_duration_since(*at) > record.keep {
             return None;
         }
         match fate {
@@ -227,12 +229,18 @@ impl Record {
     /// Changes what is remembered of the attempts to forward `hash`.
     fn attempts(&mut self, hash: Hash, now: Instant, change: impl FnOnce(&mut Attempts)) {
         let (mut attempts, at) = match self.fates.get(&hash) {
+            // Too old to be told, so too old to stand in the way of what is new.
+            Some((Fate::Sent(old), at)) if now.saturating_duration_since(*at) > self.keep => {
+                let running = old.running;
+                let nothing = Attempts::default();
+                (Attempts { running, ..nothing }, now)
+            }
             Some((Fate::Sent(attempts), at)) => (*attempts, *at),
             _ => (Attempts::default(), now),
         };
         let before = attempts.accepted_at;
         change(&mut attempts);
-        // Once accepted, only another acceptance makes the memory last longer.
+        // Once accepted, a failure does not make the memory last longer.
         let renewed = before.is_none() || attempts.accepted_at != before;
         let at = if renewed { now } else { at };
         self.remember(hash, Fate::Sent(attempts), at);

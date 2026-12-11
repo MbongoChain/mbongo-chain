@@ -290,6 +290,18 @@ fn an_accepted_forward_is_not_undone_by_a_later_failure_and_expires() {
     assert_eq!(activity.known(&hash(2), t), Some(Known::Forwarded(3_000)));
 }
 
+/// What has expired does not hide what came after it.
+#[test]
+fn a_new_doubt_is_told_after_an_old_acceptance_has_expired() {
+    let (activity, t) = (Activity::new(TTL), Instant::now());
+    attempt(&activity, 1, None, 1_000, t);
+    let later = t + TTL + GRACE + Duration::from_secs(1);
+    let running = activity.forwarding(hash(1), later);
+    assert_eq!(activity.known(&hash(1), later), Some(Known::OutcomeUnknown));
+    running.ended(&failed(SubmitFailure::OutcomeUnknown), 9_000, later);
+    assert_eq!(activity.known(&hash(1), later), Some(Known::OutcomeUnknown));
+}
+
 #[test]
 fn the_memory_is_bounded_and_loses_the_oldest_first() {
     let activity = Activity::new(TTL);

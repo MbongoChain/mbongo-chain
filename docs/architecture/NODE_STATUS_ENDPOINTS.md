@@ -26,7 +26,7 @@ log first (RFC 0006 §3, Recovery).
 
 | Role | Ready when | Otherwise |
 |---|---|---|
-| Producer | It may produce (RFC 0006 §3). **Not checked: that a block can be written.** With a full disk it stays ready, and `height` stops | `catching_up` and `production_stopped` end by themselves. `operator_needed` does not: the log says why |
+| Producer | It may produce (RFC 0006 §3). **Not checked: that a block can be written.** With a full disk it stays ready, and `height` stops | `catching_up` ends once peers have answered, and lasts as long as none does. `production_stopped` ends once the missing block arrives. `operator_needed` never ends by itself: the log says why |
 | Follower | At least one peer is connected. **Any** peer, even one of another network, so it does not say that the producer is reachable. While a batch of blocks is applied, a lost peer can be counted for a little longer | `no_peers` |
 | Both | It can read its tip | `storage` |
 
@@ -88,7 +88,7 @@ seen, and forgotten; or on a node that has not caught up. A hash that is not one
 others come from a table in memory: 4096 transactions, the first seen out first, each kept for the mempool's
 time limit plus 10 minutes, and all lost on restart. There is no new index, and nothing is written to
 disk. Anyone who can submit enough valid signatures can push older entries out of the table, which
-only turns them into `unknown`.
+turns them into `unknown`, and forgets a doubt.
 
 **After `outcome_unknown`:** ask again after a few blocks. `included` settles it. Otherwise submit the
 **same** transaction again, as often as needed: it has one nonce, so it cannot be included twice. **Do not
