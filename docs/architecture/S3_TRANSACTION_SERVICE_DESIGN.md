@@ -613,8 +613,12 @@ Numbers are those of section 9 of the proposal.
 | T4 (dates, use, keys), T13, T14 | `crates/mbongo-node/src/forward_config_tests.rs` |
 | T6, T14, the ordinary RPC of a producer | `crates/mbongo-node/src/main.rs` |
 | T2, T3, T4 (revocation), T7, T9, T10, T13 | `crates/mbongo-node/tests/tx_forwarding.rs`: three real nodes on one host, over each route |
+| **N:** T1 to T4, T8 for a `ComputeTask` (F4b), T9, T10, T12 under a flood, T13, T14 on captured traffic | `crates/mbongo-node/tests/forward_netns.rs`: three nodes of a network with its own genesis, each in a Linux network namespace with its own address and firewall. A CI job of its own runs it |
 
-**Not covered yet:** T1, and every case marked **N** in separate network namespaces, which come in their
-own pull request. **T8 for a `ComputeTask` and an `AnchorReceipt`** (F4b) is not run over this route either.
-**H, separate machines, has not been done,** and stays a requirement of S4. Nothing here is evidence
-about several hosts.
+The proposal planned the **N** cases as a second pull request. They are in the same one, because CI runs only
+for pull requests against `dev`, so a second one could not have been tested before the first was merged.
+
+**Not covered:** F4b for an `AnchorReceipt`, which takes the same path as a `ComputeTask`. Limits are constants,
+and were not tuned under load. **H, separate machines, has not been done,** and stays a requirement of S4:
+network namespaces share one kernel, one clock and one disk, so nothing here is evidence about several
+hosts.
