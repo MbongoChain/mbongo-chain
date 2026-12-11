@@ -28,6 +28,7 @@ const HARNESSES = [
   { file: "crates/mbongo-network/tests/chain_binding.rs", pattern: CONST, count: 3 },
   { file: "crates/mbongo-node/tests/p2p_chain_binding.rs", pattern: CONST, count: 9 },
   { file: "crates/mbongo-node/tests/tx_forwarding.rs", pattern: CONST, count: 9 },
+  { file: "crates/mbongo-node/tests/node_status.rs", pattern: CONST, count: 6 },
 ];
 
 const ports = [];
