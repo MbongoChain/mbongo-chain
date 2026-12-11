@@ -1071,6 +1071,30 @@ async fn requests_on_one_connection_are_answered_in_order() {
     assert_eq!(s.producer.submissions(), 5);
 }
 
+/// A request whose body is still arriving when the follower is withdrawn is
+/// refused: closing the connection lets that request end, and its check, made
+/// once the body is complete, is the one that counts.
+#[tokio::test]
+async fn a_request_that_ends_after_a_withdrawal_is_refused() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let body = request("submit_transaction", &json!(transfer(1, 0).0)).to_string();
+    let (start, end) = body.split_at(body.len() / 2);
+    let head = format!(
+        "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all((head + start).as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    s.relist(&["follower-b"]).await;
+    stream.write_all(end.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let answer = read_answer(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(answer.contains("not_authorized"), "{answer}");
+    assert_eq!(s.producer.submissions(), 0);
+}
+
 // ── no other way ─────────────────────────────────────────────────────
 
 /// T14. The route is TLS or nothing: a plain server in the producer's place
