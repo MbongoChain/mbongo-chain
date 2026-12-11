@@ -50,6 +50,17 @@ pub trait RpcBackend: Clone + Send + Sync + 'static {
         tx: Transaction,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
+    /// A transaction another node forwarded, which carries
+    /// [`FORWARDED_HEADER`]. A producer treats it as any other submission,
+    /// which is the default here. A node that would have to forward it again
+    /// refuses it, so a wrong target fails instead of looping.
+    fn submit_forwarded_transaction(
+        &self,
+        tx: Transaction,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        self.submit_transaction(tx)
+    }
+
     /// Produces a new block containing all pending transactions.
     /// Returns the hex-encoded block hash.
     fn produce_block(&self) -> impl Future<Output = Result<String, BackendError>> + Send;
@@ -71,12 +82,89 @@ pub trait RpcBackend: Clone + Send + Sync + 'static {
     fn get_chain_info(&self) -> impl Future<Output = Result<ChainInfo, BackendError>> + Send;
 }
 
+/// The HTTP header a node sets on a transaction it forwards to the producer.
+pub const FORWARDED_HEADER: &str = "x-mbongo-forwarded";
+
+/// Why a submission gave no hash, and what the client can do about it.
+///
+/// Carried in the JSON-RPC `error.data` as `{"kind": "..."}`. The error code
+/// stays `-32603`, so a client that ignores `data` sees what it saw before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitFailure {
+    /// This node is not the producer, and has no route to it.
+    NoRoute,
+    /// Refused by this node's own checks. Never sent to the producer.
+    Invalid,
+    /// Never sent to the producer. Safe to retry.
+    NotDelivered,
+    /// Sent, with no answer: admitted or not, this node cannot tell.
+    OutcomeUnknown,
+    /// The producer refused it.
+    Rejected,
+    /// The producer holds this exact transaction in a block.
+    AlreadyIncluded,
+    /// The producer failed. The transaction was not admitted.
+    ProducerError,
+    /// The target is not the producer of this network.
+    Misrouted,
+    /// The answer proves nothing. Treat it as [`Self::OutcomeUnknown`].
+    BadResponse,
+}
+
+impl SubmitFailure {
+    /// The `kind` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoRoute => "no_route",
+            Self::Invalid => "invalid",
+            Self::NotDelivered => "not_delivered",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Rejected => "rejected",
+            Self::AlreadyIncluded => "already_included",
+            Self::ProducerError => "producer_error",
+            Self::Misrouted => "misrouted",
+            Self::BadResponse => "bad_response",
+        }
+    }
+}
+
 /// Errors returned by [`RpcBackend`] implementations.
 #[derive(Debug, Error)]
 pub enum BackendError {
-    /// An opaque internal error with a human-readable message.
+    /// An opaque internal error with a human-readable message. From
+    /// [`RpcBackend::submit_transaction`], it is a refusal.
     #[error("internal backend error: {0}")]
     Internal(String),
+    /// A submission that gave no hash, with its class.
+    #[error("internal backend error: {message}")]
+    Submission {
+        /// What happened to the transaction.
+        failure: SubmitFailure,
+        /// Human-readable, and not contract.
+        message: String,
+    },
+}
+
+impl BackendError {
+    /// A submission failure of this class.
+    #[must_use]
+    pub fn submission(failure: SubmitFailure, message: impl Into<String>) -> Self {
+        Self::Submission {
+            failure,
+            message: message.into(),
+        }
+    }
+
+    /// The class of a failed submission: [`SubmitFailure::Rejected`] unless
+    /// the backend named another one.
+    #[must_use]
+    pub const fn submit_failure(&self) -> SubmitFailure {
+        match self {
+            Self::Internal(_) => SubmitFailure::Rejected,
+            Self::Submission { failure, .. } => *failure,
+        }
+    }
 }
 
 /// A single JSON-RPC 2.0 request object.

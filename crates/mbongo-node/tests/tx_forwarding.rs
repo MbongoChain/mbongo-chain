@@ -1,0 +1,347 @@
+//! Transactions submitted to a follower, with real `mbongo-node` processes
+//! (S3 PR 3; AC4 as revised on 2026-12-11; design §8: F1, F2, F3, F6, F9, F14).
+//!
+//! A producer, a follower that forwards to it, and a third node whose route is
+//! missing, then wrong. The transfers are signed with the public dev identity.
+//!
+//! - A transfer submitted to the follower is in one block, the same on every
+//!   node, and so are the balances.
+//! - Two transfers in sequence are both admitted, though the follower has seen
+//!   neither in a block.
+//! - A refusal, a missing route, a wrong route and a stopped producer each give
+//!   their own error, and none of those transactions is ever in a block.
+//! - After a restart of the producer, and then of the follower, forwarding
+//!   works again with no other action.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use ed25519_dalek::{Signer, SigningKey};
+use mbongo_core::{
+    Address, Block, ChainId, Genesis, Hash, Transaction, TransactionPayload, TransactionType,
+};
+use parity_scale_codec::Encode;
+use reqwest::Client;
+use serde_json::{json, Value};
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, Instant};
+
+// Fixed, below the ephemeral range; `scripts/check-harness-ports.mjs` covers them.
+const PRODUCER_RPC: u16 = 20944;
+const PRODUCER_REST: u16 = 20080;
+const PRODUCER_P2P: u16 = 20333;
+const FOLLOWER_RPC: u16 = 20945;
+const FOLLOWER_REST: u16 = 20081;
+const FOLLOWER_P2P: u16 = 20334;
+const THIRD_RPC: u16 = 20946;
+const THIRD_REST: u16 = 20082;
+const THIRD_P2P: u16 = 20335;
+
+const WAIT: Duration = Duration::from_secs(90);
+const RECEIVER: Address = Address([0x5E; 32]);
+
+struct Node {
+    rpc: u16,
+    rest: u16,
+    p2p: u16,
+    data: PathBuf,
+}
+
+impl Node {
+    /// Starts this node, and waits until its RPC answers.
+    async fn start(&self, client: &Client, extra: &[&str]) -> Child {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mbongo-node"))
+            .arg("--dev")
+            .args(["--rpc-port", &self.rpc.to_string()])
+            .args(["--rest-port", &self.rest.to_string()])
+            .args(["--p2p-port", &self.p2p.to_string()])
+            .args(["--p2p-host", "127.0.0.1", "--no-mdns", "--data-dir"])
+            .arg(&self.data)
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn mbongo-node");
+        let deadline = Instant::now() + WAIT;
+        while call(client, self.rpc, "ping", None).await.is_err() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the node on {} exited: {status}", self.rpc);
+            }
+            assert!(Instant::now() < deadline, "RPC {} never came up", self.rpc);
+            sleep(Duration::from_millis(100)).await;
+        }
+        child
+    }
+}
+
+async fn stop(mut child: Child) {
+    child.kill().await.unwrap();
+}
+
+/// The result, or the whole JSON-RPC error object. `Null` if nothing answered.
+async fn call(
+    client: &Client,
+    port: u16,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, Value> {
+    let mut body = json!({ "jsonrpc": "2.0", "method": method, "id": 1 });
+    if let Some(params) = params {
+        body["params"] = params;
+    }
+    let sent = client
+        .post(format!("http://127.0.0.1:{port}/rpc"))
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send();
+    let Ok(response) = sent.await else {
+        return Err(Value::Null);
+    };
+    let mut answer: Value = response.json().await.map_err(|_| Value::Null)?;
+    match answer.get_mut("error") {
+        Some(error) => Err(error.take()),
+        None => Ok(answer["result"].take()),
+    }
+}
+
+async fn submit(client: &Client, port: u16, tx: &Transaction) -> Result<Value, Value> {
+    call(client, port, "submit_transaction", Some(json!(tx))).await
+}
+
+/// The `kind` and message of a submission that must fail.
+async fn refused(client: &Client, port: u16, tx: &Transaction) -> (String, String) {
+    let error = submit(client, port, tx).await.expect_err("it was accepted");
+    assert_eq!(error["code"], json!(-32603), "{error}");
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    (text(&error["data"]["kind"]), text(&error["message"]))
+}
+
+fn transfer(amount: u128, nonce: u64, chain: &ChainId) -> Transaction {
+    let key = SigningKey::from_bytes(&[0xAA; 32]);
+    let mut tx = Transaction {
+        tx_type: TransactionType::Transfer,
+        sender: Address(key.verifying_key().to_bytes()),
+        receiver: RECEIVER,
+        amount,
+        nonce,
+        payload: TransactionPayload::None,
+        signature: [0; 64],
+    };
+    tx.signature = key.sign(&tx.signing_payload(chain)).to_bytes();
+    tx
+}
+
+/// `BLAKE3(SCALE(transaction))`, derived here and not by the node.
+fn hash_of(tx: &Transaction) -> Hash {
+    Hash(*blake3::hash(&tx.encode()).as_bytes())
+}
+
+async fn height(client: &Client, port: u16) -> u64 {
+    call(client, port, "get_block_height", None).await.unwrap().as_u64().unwrap()
+}
+
+/// Every transaction in the blocks `0..=tip` of a node, with its height.
+async fn chain(client: &Client, port: u16, tip: u64) -> Vec<(u64, Hash)> {
+    let mut found = Vec::new();
+    for h in 0..=tip {
+        let params = Some(json!({ "height": h }));
+        let block = call(client, port, "get_block_by_height", params).await.unwrap();
+        let block: Block = serde_json::from_value(block).unwrap();
+        assert_eq!(block.header.height, h);
+        found.extend(block.body.transactions.iter().map(|tx| (h, hash_of(tx))));
+    }
+    found
+}
+
+/// Balance and nonce, from the node's REST API. `None` without an account.
+async fn account(client: &Client, rest: u16, address: &Address) -> Option<(u128, u64)> {
+    let url = format!("http://127.0.0.1:{rest}/accounts/{address}");
+    let response = client.get(url).send().await.unwrap();
+    if response.status().as_u16() == 404 {
+        return None;
+    }
+    let account: Value = response.json().await.unwrap();
+    let balance = account["balance"].as_str().unwrap().parse().unwrap();
+    Some((balance, account["nonce"].as_u64().unwrap()))
+}
+
+/// Waits until every node holds the same tip above `floor`, with exactly the
+/// `expected` transactions before it, each once and in this order. Returns the
+/// common height.
+async fn agreed(client: &Client, nodes: &[&Node], floor: u64, expected: &[&Transaction]) -> u64 {
+    let expected: Vec<Hash> = expected.iter().map(|tx| hash_of(tx)).collect();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let mut heights = Vec::new();
+        for node in nodes {
+            heights.push(height(client, node.rpc).await);
+        }
+        let common = *heights.iter().min().unwrap();
+        if common > floor {
+            let reference = chain(client, nodes[0].rpc, common).await;
+            let included: Vec<Hash> = reference.iter().map(|(_, hash)| *hash).collect();
+            if included == expected {
+                // One chain: the block at the common height commits to all the
+                // earlier ones, and to the state.
+                let params = || Some(json!({ "height": common }));
+                let tip = call(client, nodes[0].rpc, "get_block_by_height", params()).await;
+                for node in &nodes[1..] {
+                    assert_eq!(
+                        call(client, node.rpc, "get_block_by_height", params()).await,
+                        tip,
+                        "node {} is on another chain",
+                        node.rpc
+                    );
+                    assert_eq!(chain(client, node.rpc, common).await, reference);
+                }
+                return common;
+            }
+            assert!(
+                included.len() < expected.len(),
+                "unexpected transactions: {included:?}"
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no agreement above {floor} on {} transactions: {heights:?}",
+            expected.len()
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn node(dir: &Path, name: &str, rpc: u16, rest: u16, p2p: u16) -> Node {
+    Node {
+        rpc,
+        rest,
+        p2p,
+        data: dir.join(name),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_follower_takes_transactions_to_the_producer() {
+    let dir = std::env::temp_dir().join(format!("mbongo-s3-forward-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let producer = node(&dir, "producer", PRODUCER_RPC, PRODUCER_REST, PRODUCER_P2P);
+    let follower = node(&dir, "follower", FOLLOWER_RPC, FOLLOWER_REST, FOLLOWER_P2P);
+    let third = node(&dir, "third", THIRD_RPC, THIRD_REST, THIRD_P2P);
+    let client = Client::new();
+
+    let boot = format!("/ip4/127.0.0.1/tcp/{PRODUCER_P2P}");
+    let producer_args = ["--producer", "--block-time", "1"];
+    let to_producer = format!("http://127.0.0.1:{PRODUCER_RPC}/rpc");
+    let follower_args = ["--bootnodes", &boot, "--producer-rpc-url", &to_producer];
+    let to_follower = format!("http://127.0.0.1:{FOLLOWER_RPC}/rpc");
+
+    let producer_run = producer.start(&client, &producer_args).await;
+    let follower_run = follower.start(&client, &follower_args).await;
+    let third_run = third.start(&client, &["--bootnodes", &boot]).await;
+    let all = [&producer, &follower, &third];
+
+    let dev = Genesis::dev().chain_id;
+    let sender = transfer(0, 0, &dev).sender;
+    let funded = account(&client, PRODUCER_REST, &sender).await.unwrap().0;
+    assert_eq!(account(&client, PRODUCER_REST, &RECEIVER).await, None);
+
+    // ── No route: refused, and kept nowhere (F2) ────────────────────────
+    let first = transfer(100, 0, &dev);
+    let (kind, message) = refused(&client, THIRD_RPC, &first).await;
+    assert_eq!(kind, "no_route", "{message}");
+
+    // ── Through the follower, in sequence (F1, F6) ──────────────────────
+    let second = transfer(20, 1, &dev);
+    for tx in [&first, &second] {
+        let hash = submit(&client, FOLLOWER_RPC, tx).await.unwrap();
+        assert_eq!(hash, json!(hash_of(tx).to_string()));
+    }
+    let tip = agreed(&client, &all, 1, &[&first, &second]).await;
+    println!("two forwarded transfers agreed on three nodes at height {tip}");
+    for n in all {
+        assert_eq!(
+            account(&client, n.rest, &RECEIVER).await,
+            Some((120, 0)),
+            "{}",
+            n.rest
+        );
+        assert_eq!(
+            account(&client, n.rest, &sender).await,
+            Some((funded - 120, 2)),
+            "{}",
+            n.rest
+        );
+    }
+
+    // ── What the follower answers itself, and what the producer refuses ─
+    // An included transaction gives its hash, and is not included twice: the
+    // last agreement counts every transaction.
+    let again = submit(&client, FOLLOWER_RPC, &first).await.unwrap();
+    assert_eq!(again, json!(hash_of(&first).to_string()));
+    let mut forged = transfer(1, 2, &dev);
+    forged.amount = 1_000;
+    let foreign = transfer(1, 2, &ChainId([0x11; 32]));
+    for tx in [&forged, &foreign] {
+        let (kind, message) = refused(&client, FOLLOWER_RPC, tx).await;
+        assert_eq!(kind, "invalid", "{message}");
+    }
+    let gap = transfer(1, 9, &dev);
+    let (kind, message) = refused(&client, FOLLOWER_RPC, &gap).await;
+    assert_eq!(kind, "rejected", "{message}");
+    assert_eq!(message, "internal backend error: invalid nonce: expected 2");
+
+    // ── A route to a node that is not the producer: one hop (F9) ────────
+    stop(third_run).await;
+    let third_args = ["--bootnodes", &boot, "--producer-rpc-url", &to_follower];
+    let third_run = third.start(&client, &third_args).await;
+    let third_tx = transfer(3, 2, &dev);
+    let (kind, message) = refused(&client, THIRD_RPC, &third_tx).await;
+    assert_eq!(kind, "misrouted", "{message}");
+
+    // ── The producer is down: not delivered, and not queued (F3) ────────
+    stop(producer_run).await;
+    let lost = transfer(7, 2, &dev);
+    let (kind, message) = refused(&client, FOLLOWER_RPC, &lost).await;
+    assert_eq!(kind, "not_delivered", "{message}");
+
+    // ── It restarts: the same follower forwards again ───────────────────
+    let before = height(&client, FOLLOWER_RPC).await;
+    let producer_run = producer.start(&client, &producer_args).await;
+    let hash = submit(&client, FOLLOWER_RPC, &third_tx).await.unwrap();
+    assert_eq!(hash, json!(hash_of(&third_tx).to_string()));
+    let tip = agreed(&client, &all, before + 1, &[&first, &second, &third_tx]).await;
+    println!("the producer restarted: agreed at height {tip}");
+
+    // ── The follower restarts: so does its route ────────────────────────
+    stop(follower_run).await;
+    let follower_run = follower.start(&client, &follower_args).await;
+    let last = transfer(4, 3, &dev);
+    submit(&client, FOLLOWER_RPC, &last).await.unwrap();
+    // Past two more blocks, so that a transaction kept by mistake would show.
+    let floor = height(&client, PRODUCER_RPC).await + 2;
+    let expected = [&first, &second, &third_tx, &last];
+    let tip = agreed(&client, &all, floor, &expected).await;
+    println!("the follower restarted: agreed at height {tip}, 4 transactions");
+    for n in all {
+        assert_eq!(
+            account(&client, n.rest, &RECEIVER).await,
+            Some((127, 0)),
+            "{}",
+            n.rest
+        );
+        assert_eq!(
+            account(&client, n.rest, &sender).await,
+            Some((funded - 127, 4)),
+            "{}",
+            n.rest
+        );
+    }
+
+    stop(third_run).await;
+    stop(follower_run).await;
+    stop(producer_run).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

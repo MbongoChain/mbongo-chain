@@ -53,6 +53,7 @@ pub use crate::p2p_protocol::{
 pub use crate::resource_guard::{GuardMode, GuardSnapshot, P2pResourceGuard};
 pub use crate::rpc::{
     BackendError, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcError, RpcErrorCode,
+    SubmitFailure, FORWARDED_HEADER,
 };
 pub use crate::server::{router, serve_on_addr};
 

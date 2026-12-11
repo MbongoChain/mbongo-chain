@@ -1,6 +1,6 @@
 use axum::{
     extract::State,
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::IntoResponse,
     routing::post,
     Json, Router,
@@ -10,6 +10,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::rpc::{
     http_status_for_error, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcErrorCode,
+    FORWARDED_HEADER,
 };
 
 /// Shared application state holding the backend implementation.
@@ -48,12 +49,14 @@ pub async fn serve_on_addr<B: RpcBackend>(
 
 async fn handle_rpc<B: RpcBackend>(
     State(state): State<AppState<B>>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let forwarded = headers.contains_key(FORWARDED_HEADER);
     let response = if let Some(arr) = body.as_array() {
         let mut responses = Vec::new();
         for item in arr {
-            responses.push(process_single(&state.backend, item.clone()).await);
+            responses.push(process_single(&state.backend, item.clone(), forwarded).await);
         }
         Json(Value::Array(
             responses
@@ -84,7 +87,7 @@ async fn handle_rpc<B: RpcBackend>(
         ))
         .into_response()
     } else {
-        let resp = process_single(&state.backend, body).await;
+        let resp = process_single(&state.backend, body, forwarded).await;
         let status = if let Some(err) = &resp.error {
             http_status_for_error(err.code)
         } else {
@@ -97,7 +100,11 @@ async fn handle_rpc<B: RpcBackend>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn process_single<B: RpcBackend>(backend: &B, raw: Value) -> JsonRpcResponse {
+async fn process_single<B: RpcBackend>(
+    backend: &B,
+    raw: Value,
+    forwarded: bool,
+) -> JsonRpcResponse {
     let req: JsonRpcRequest = match serde_json::from_value(raw.clone()) {
         Ok(r) => r,
         Err(err) => {
@@ -159,13 +166,18 @@ async fn process_single<B: RpcBackend>(backend: &B, raw: Value) -> JsonRpcRespon
                     )
                 }
             };
-            match backend.submit_transaction(tx).await {
+            let submitted = if forwarded {
+                backend.submit_forwarded_transaction(tx).await
+            } else {
+                backend.submit_transaction(tx).await
+            };
+            match submitted {
                 Ok(hash) => JsonRpcResponse::success(req.id.clone(), json!(hash)),
                 Err(e) => JsonRpcResponse::error(
                     req.id.clone(),
                     RpcErrorCode::InternalError,
                     e.to_string(),
-                    None,
+                    Some(json!({ "kind": e.submit_failure().as_str() })),
                 ),
             }
         }
