@@ -56,7 +56,7 @@ mbongo-node --genesis network.json --producer --producer-key-file authority.key 
 ```
 
 - `authority.key` holds the authority's 32-byte Ed25519 seed as 64 hex characters. On Unix the node refuses
-  it if its group or others have any permission on it, write included: use `chmod 600`. **On Windows nothing checks: restrict it yourself.**
+  it if its group or others have any permission on it, write included: use `chmod 600`. **On Windows nothing checks:** see section 3.5.
 - The node refuses to start if that key is not the genesis authority.
 - **At start it waits** until peers have answered and it has caught up (RFC 0006 §3). A producer with no peer, the
   first node of a new network or one restarted alone, starts with `--producer-start-alone <height>`, where the
@@ -99,6 +99,36 @@ refuses that outside `--dev` comes with #309, which is not merged.
 - mDNS discovery is on by default and advertises the node on every interface. On a network you do not fully
   control, pass `--no-mdns` and use `--bootnodes`.
 - A firewall should let in, on the P2P port, the other nodes of the network and nothing else.
+
+### 3.5 Windows: file permissions are required, and yours to check
+
+The node checks no permission on Windows: Rust's standard library reads no Windows access list, and checking
+would need a new dependency. **Before the first start, and after every copy or restore,** verify that only
+the node's account can read, and only administrators can change:
+
+- the producer key file (`--producer-key-file`);
+- on a release with forwarding (section 11), the TLS `.key` files, the listener and endpoint files, and the
+  list of followers, whose writer decides who may forward;
+- the data directory, and any directory that holds these files.
+
+Run the node under an account of its own, not an administrator's. Put the files in one directory first, then,
+in PowerShell, with that account in place of `<account>`:
+
+```powershell
+icacls C:\mbongo\keys /inheritance:r /grant:r "<account>:(OI)(CI)(R)" "*S-1-5-32-544:(OI)(CI)(F)"
+```
+
+`*S-1-5-32-544` is the Administrators group, named so that the command works in any language. Then check
+each file:
+
+```powershell
+Get-ChildItem C:\mbongo\keys | ForEach-Object { $_.Name; (Get-Acl $_.FullName).Access |
+  Format-Table IdentityReference, FileSystemRights, AccessControlType, IsInherited -AutoSize }
+```
+
+Expect the node's account with `Read`, administrators, and `SYSTEM` at most. `Users`, `Everyone` or any other
+account means a key others can read, or a file others can change. The data directory needs the node's account
+to write; give it `(M)` there instead of `(R)`. These commands were tried on test files only.
 
 ## 4. Start and stop
 
@@ -243,8 +273,8 @@ What it would change for an operator:
 | Connections of a follower | One for each transaction | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
 | Before authentication | 128 places, 48 for one source address | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it |
 | After authentication | Shared with the above | **80 places of their own, 8 for one follower** |
-| A follower withdrawn | Refused at its next request | The list is read every 250 ms; its idle connections then close, and a request already running may finish, within 15 s |
-| A connection's life | One request | Idle at most 60 s, and renewed after 10 minutes, so an expired certificate is noticed |
+| A follower withdrawn | Refused at its next request | The list is read every 250 ms. Then its new requests are refused, one still waiting for admission is stopped with nothing admitted, and its connections close. A list not read for 1 s accepts no one |
+| A connection's life | One request | Idle at most 60 s, renewed after 10 minutes. A certificate's dates are checked at each request |
 
 **Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
 was sent. **Followers behind one address share its 4 places,** so two that connect at the same moment can be refused
