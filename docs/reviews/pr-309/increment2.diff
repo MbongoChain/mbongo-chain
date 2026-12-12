@@ -1,0 +1,826 @@
+diff --git a/crates/mbongo-network/src/server.rs b/crates/mbongo-network/src/server.rs
+index 555f49782322bb4abcb173bf4456e1cba2f5b5c4..4a53d14a1f2cd3a2b32337a302beaf7965e4271e 100644
+--- a/crates/mbongo-network/src/server.rs
++++ b/crates/mbongo-network/src/server.rs
+@@ -82,6 +82,13 @@ pub enum ForwardAccess<B> {
+ /// backend is. The connection may have been open for a while by then, and the
+ /// node withdrawn meanwhile. A refusal of that kind also ends the connection.
+ ///
++/// `withdrawn` ends when the node stops being authorized. A request still
++/// waiting for the backend then gets the same refusal, and the backend's work is
++/// dropped. That is only true to say because the producer's admission can be
++/// dropped at its lock waits alone, and does the rest without a pause: dropped,
++/// it admitted nothing. A request that the backend has finished is answered as
++/// it went. Nothing admitted is taken back.
++///
+ /// A connection can carry several requests. Each has `request_time`, from its
+ /// headers to its answer. A request past that has no answer: `abort` is
+ /// notified, and the caller ends the connection. An answer of failure would be
+@@ -91,9 +98,10 @@ pub enum ForwardAccess<B> {
+ /// opens a new connection for its next request. Closing a connection without
+ /// that word could cross a request already on its way, whose outcome would be
+ /// unknown.
+-pub fn forward_router<B, F, L>(
++pub fn forward_router<B, F, L, W, M>(
+     access: ForwardAccess<B>,
+     still_listed: F,
++    withdrawn: W,
+     request_time: std::time::Duration,
+     abort: std::sync::Arc<tokio::sync::Notify>,
+     last: std::sync::Arc<std::sync::atomic::AtomicBool>,
+@@ -102,12 +110,15 @@ where
+     B: RpcBackend,
+     F: Fn() -> L + Clone + Send + Sync + 'static,
+     L: Future<Output = bool> + Send + 'static,
++    W: Fn() -> M + Clone + Send + Sync + 'static,
++    M: Future<Output = ()> + Send + 'static,
+ {
+     Router::new()
+-        .route("/rpc", post(handle_forward::<B, F, L>))
++        .route("/rpc", post(handle_forward::<B, F, L, W, M>))
+         .with_state(ForwardState {
+             access,
+             still_listed,
++            withdrawn,
+             request_time,
+             abort,
+             last,
+@@ -116,19 +127,25 @@ where
+ 
+ /// What [`forward_router`] gives each request.
+ #[derive(Clone)]
+-struct ForwardState<B, F> {
++struct ForwardState<B, F, W> {
+     access: ForwardAccess<B>,
+     still_listed: F,
++    withdrawn: W,
+     request_time: std::time::Duration,
+     abort: std::sync::Arc<tokio::sync::Notify>,
+     last: std::sync::Arc<std::sync::atomic::AtomicBool>,
+ }
+ 
+-async fn handle_forward<B, F, L>(State(state): State<ForwardState<B, F>>, body: Body) -> Response
++async fn handle_forward<B, F, L, W, M>(
++    State(state): State<ForwardState<B, F, W>>,
++    body: Body,
++) -> Response
+ where
+     B: RpcBackend,
+     F: Fn() -> L + Clone + Send + Sync + 'static,
+     L: Future<Output = bool> + Send + 'static,
++    W: Fn() -> M + Clone + Send + Sync + 'static,
++    M: Future<Output = ()> + Send + 'static,
+ {
+     let abort = std::sync::Arc::clone(&state.abort);
+     let last = std::sync::Arc::clone(&state.last);
+@@ -144,17 +161,20 @@ where
+     std::future::pending().await
+ }
+ 
+-async fn answer_forward<B, F, L>(state: ForwardState<B, F>, body: Body) -> Response
++async fn answer_forward<B, F, L, W, M>(state: ForwardState<B, F, W>, body: Body) -> Response
+ where
+     B: RpcBackend,
+     F: Fn() -> L + Clone + Send + Sync + 'static,
+     L: Future<Output = bool> + Send + 'static,
++    W: Fn() -> M + Clone + Send + Sync + 'static,
++    M: Future<Output = ()> + Send + 'static,
+ {
+     // The body is read before anything is answered, and bounded. An answer
+     // sent over an unread body can be lost when the connection closes.
+     let ForwardState {
+         access,
+         still_listed,
++        withdrawn,
+         ..
+     } = state;
+     let body = to_bytes(body, MAX_FORWARD_REQUEST_BYTES).await;
+@@ -213,10 +233,17 @@ where
+             None,
+         );
+     }
++    // Made before the last check: it checks again as it starts.
++    let withdrawn = withdrawn();
+     if !still_listed().await {
+         return not_authorized();
+     }
+-    let answer = process_single(&backend, request, true).await;
++    // Finished work wins a tie: its answer is the truth.
++    let answer = tokio::select! {
++        biased;
++        answer = process_single(&backend, request, true) => answer,
++        () = withdrawn => return not_authorized(),
++    };
+     let status = answer.error.as_ref().map_or(StatusCode::OK, |e| http_status_for_error(e.code));
+     (status, Json(answer)).into_response()
+ }
+diff --git a/crates/mbongo-node/src/backend.rs b/crates/mbongo-node/src/backend.rs
+index 39e92ac6c6686780747bb110dfa7077de01b38fe..3bf8b107529637eaa908caf4178799f07e584eaa 100644
+--- a/crates/mbongo-node/src/backend.rs
++++ b/crates/mbongo-node/src/backend.rs
+@@ -359,6 +359,12 @@ impl<S: Storage> NodeBackend<S> {
+         self.gate = Arc::new(gate);
+     }
+ 
++    /// Holds the single writer, for a test that needs admission to wait.
++    #[cfg(test)]
++    pub(crate) async fn hold_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
++        Arc::clone(&self.writer).lock_owned().await
++    }
++
+     /// Waits for the single writer.
+     async fn lock_writer(&self) -> Writer<'_> {
+         Writer {
+diff --git a/crates/mbongo-node/src/forward_config.rs b/crates/mbongo-node/src/forward_config.rs
+index 1a5dc987a22da2ea7d8c82f092f3f5872a2518ac..4e025328190bf4a2767e3803af39a9e4a23baad9 100644
+--- a/crates/mbongo-node/src/forward_config.rs
++++ b/crates/mbongo-node/src/forward_config.rs
+@@ -146,6 +146,9 @@ pub struct ListenerConfig {
+     pub listen: SocketAddr,
+     /// TLS 1.3, with a verified certificate from the client.
+     pub tls: Arc<ServerConfig>,
++    /// The check of a client's certificate that `tls` makes, kept to make it
++    /// again at each request.
++    pub verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+     /// The fingerprint of this listener's own certificate.
+     pub fingerprint: Fingerprint,
+     /// How many nodes the list accepts at start.
+@@ -183,7 +186,7 @@ impl ListenerConfig {
+         let mut tls = ServerConfig::builder_with_provider(provider)
+             .with_protocol_versions(&[&rustls::version::TLS13])
+             .map_err(|e| e.to_string())?
+-            .with_client_cert_verifier(verifier)
++            .with_client_cert_verifier(Arc::clone(&verifier))
+             .with_single_cert(own.chain, own.key)
+             .map_err(|e| format!("certificate and key: {e}"))?;
+         tls.max_early_data_size = 0;
+@@ -193,6 +196,7 @@ impl ListenerConfig {
+             path: path.to_path_buf(),
+             listen: file.listen,
+             tls: Arc::new(tls),
++            verifier,
+             fingerprint,
+             followers,
+             notice,
+@@ -286,8 +290,23 @@ fn pem_error(error: &pem::Error) -> String {
+     }
+ }
+ 
++/// The most a configuration file may hold. The listener's list is read again
++/// while the node runs, so its size bounds that work.
++const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
++
+ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
+-    let bytes = std::fs::read(path).map_err(|e| shown(path, &e.to_string()))?;
++    use std::io::Read;
++    let file = std::fs::File::open(path).map_err(|e| shown(path, &e.to_string()))?;
++    let mut bytes = Vec::new();
++    file.take(MAX_CONFIG_BYTES + 1)
++        .read_to_end(&mut bytes)
++        .map_err(|e| shown(path, &e.to_string()))?;
++    if bytes.len() as u64 > MAX_CONFIG_BYTES {
++        return Err(shown(
++            path,
++            &format!("larger than {MAX_CONFIG_BYTES} bytes"),
++        ));
++    }
+     serde_json::from_slice(&bytes).map_err(|e| shown(path, &e.to_string()))
+ }
+ 
+diff --git a/crates/mbongo-node/src/forward_config_tests.rs b/crates/mbongo-node/src/forward_config_tests.rs
+index b1ccf61c982c72c91970db321cf1fa166ba5d114..47aa8248be74e8a17e8b970305a91da9bff1b476 100644
+--- a/crates/mbongo-node/src/forward_config_tests.rs
++++ b/crates/mbongo-node/src/forward_config_tests.rs
+@@ -248,3 +248,17 @@ fn a_key_that_others_can_read_is_refused() {
+     };
+     assert!(err.contains("expected mode 600"), "{err}");
+ }
++
++/// The list is read again while the node runs: its size bounds that work. A
++/// file past 1 MiB is refused unread, and the listener then accepts no one.
++#[test]
++fn a_list_past_one_mebibyte_is_refused() {
++    let files = Files::new();
++    let mut file = files.listener(&["follower-a"]);
++    let path = files.write("listener.json", &file.to_string());
++    assert!(Followers::read(&path).is_ok());
++    file["padding"] = Value::String("x".repeat(1024 * 1024));
++    let path = files.write("listener.json", &file.to_string());
++    let err = Followers::read(&path).unwrap_err();
++    assert!(err.contains("larger than 1048576 bytes"), "{err}");
++}
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index 1e6d39203277c14fb4e9e90ec1b5828b1c2f7795..610223ee75ee0a4e918f7cfdea488a69c686b119 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -49,6 +49,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
+ use hyper_util::service::TowerToHyperService;
+ use mbongo_network::rate_limit::{source_key, InboundRateConfig, RateLimiter, SourceKey};
+ use mbongo_network::{forward_router, ForwardAccess, RpcBackend};
++use rustls::pki_types::CertificateDer;
++use rustls::server::danger::ClientCertVerifier;
++use rustls::time_provider::TimeProvider;
+ use tokio::net::{TcpListener, TcpStream};
+ use tokio::sync::watch;
+ use tokio::time::{sleep, timeout, timeout_at};
+@@ -84,12 +87,17 @@ pub struct Limits {
+     /// Longest wait for the next request on an established connection.
+     pub idle: Duration,
+     /// Age at which an established connection is told to end, at its next
+-    /// answer. A new one shows its certificate again, so an expiry takes effect
+-    /// within this time, and the idle limit after it.
++    /// answer. A new one goes through a full handshake again. The certificate's
++    /// dates are also checked at each request, so an expiry does not wait for
++    /// this.
+     pub max_age: Duration,
+     /// How often the list file is read. A withdrawal takes effect within this
+-    /// time.
++    /// time, and the time the read takes.
+     pub list_poll: Duration,
++    /// Age past which the list last read is not trusted: no node is accepted
++    /// until a read completes. A stalled disk then stops forwarding rather
++    /// than keep a withdrawn node in.
++    pub list_stale: Duration,
+ }
+ 
+ impl Default for Limits {
+@@ -112,6 +120,7 @@ impl Default for Limits {
+             idle: Duration::from_secs(60),
+             max_age: Duration::from_secs(600),
+             list_poll: Duration::from_millis(250),
++            list_stale: Duration::from_secs(1),
+         }
+     }
+ }
+@@ -179,6 +188,11 @@ struct Shared<B> {
+     followers: Slots<Fingerprint>,
+     /// The list, as the file last held it, or why it could not be read.
+     list: watch::Receiver<Arc<Result<Followers, String>>>,
++    /// When the last read of the list ended, well or not.
++    read_at: Arc<Mutex<Instant>>,
++    /// Judges a certificate again at each request, with the handshake's clock.
++    verifier: Arc<dyn ClientCertVerifier>,
++    clock: Arc<dyn TimeProvider>,
+     notes: Notes,
+ }
+ 
+@@ -193,8 +207,14 @@ pub async fn run<B: RpcBackend>(
+     let path = config.path.clone();
+     let mut rate = RateLimiter::new(limits.rate, Instant::now());
+     let first = read_list(path.clone()).await;
++    let read_at = Arc::new(Mutex::new(Instant::now()));
+     let (changes, list) = watch::channel(Arc::new(first));
+-    tokio::spawn(watch_list(path, limits.list_poll, changes));
++    tokio::spawn(watch_list(
++        path,
++        limits.list_poll,
++        changes,
++        Arc::clone(&read_at),
++    ));
+     let shared = Arc::new(Shared {
+         limits,
+         backend,
+@@ -203,6 +223,9 @@ pub async fn run<B: RpcBackend>(
+         established: Slots::new(limits.established),
+         followers: Slots::new(limits.per_follower),
+         list,
++        read_at,
++        verifier: Arc::clone(&config.verifier),
++        clock: Arc::clone(&config.tls.time_provider),
+         notes: Notes::default(),
+     });
+     loop {
+@@ -249,16 +272,19 @@ async fn read_list(path: std::path::PathBuf) -> Result<Followers, String> {
+ }
+ 
+ /// Reads the list at `path` every `poll`, and publishes it when it changes.
+-/// Nothing waits on the file but this task, so a slow disk delays a
+-/// withdrawal, and never makes a listed follower look unlisted.
++/// Nothing waits on the file but this task, and it reads once at a time, so
++/// one read is the most work a slow disk can hold. Past `list_stale` without a
++/// read, no node is accepted: see [`listed`].
+ async fn watch_list(
+     path: std::path::PathBuf,
+     poll: Duration,
+     changes: watch::Sender<Arc<Result<Followers, String>>>,
++    read_at: Arc<Mutex<Instant>>,
+ ) {
+     while !changes.is_closed() {
+         sleep(poll).await;
+         let now = read_list(path.clone()).await;
++        *read_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+         changes.send_if_modified(|list| {
+             let changed = **list != now;
+             if changed {
+@@ -301,10 +327,29 @@ async fn serve<B: RpcBackend>(
+         return notes.warn("forwarding: no certificate", &from.to_string());
+     };
+     let fingerprint = Fingerprint::of(certificate);
+-    let again = Arc::clone(shared);
++    let chain: Arc<[CertificateDer<'static>]> = tls.get_ref().1.peer_certificates().map_or_else(
++        || Arc::from([]),
++        |all| all.iter().map(|c| c.clone().into_owned()).collect(),
++    );
++    let (again, chain_again) = (Arc::clone(shared), Arc::clone(&chain));
+     let still_listed = move || {
+-        let shared = Arc::clone(&again);
+-        async move { listed(&shared, fingerprint).is_some() }
++        let (shared, chain) = (Arc::clone(&again), Arc::clone(&chain_again));
++        async move { authorized(&shared, fingerprint, &chain) }
++    };
++    let (again, chain_again) = (Arc::clone(shared), Arc::clone(&chain));
++    let withdrawn = move || {
++        let (shared, chain) = (Arc::clone(&again), Arc::clone(&chain_again));
++        let mut changes = shared.list.clone();
++        changes.borrow_and_update();
++        async move {
++            // A change wakes it at once; staleness and expiry, at the poll.
++            while authorized(&shared, fingerprint, &chain) {
++                tokio::select! {
++                    changed = changes.changed() => if changed.is_err() { return },
++                    () = sleep(shared.limits.list_poll) => {}
++                }
++            }
++        }
+     };
+     let (access, established) = authorize(shared, fingerprint, from);
+     let mut builder = http1::Builder::new();
+@@ -313,7 +358,14 @@ async fn serve<B: RpcBackend>(
+         // Refused: one answer, on the pending budget, and the connection ends.
+         builder.keep_alive(false).header_read_timeout(limits.handshake);
+         let last = Arc::new(std::sync::atomic::AtomicBool::new(true));
+-        let router = forward_router(access, still_listed, limits.handshake, Arc::default(), last);
++        let router = forward_router(
++            access,
++            still_listed,
++            withdrawn,
++            limits.handshake,
++            Arc::default(),
++            last,
++        );
+         let connection =
+             builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+         let _ = timeout(limits.handshake, connection).await;
+@@ -329,6 +381,7 @@ async fn serve<B: RpcBackend>(
+     let router = forward_router(
+         access,
+         still_listed,
++        withdrawn,
+         limits.request,
+         Arc::clone(&abort),
+         Arc::clone(&last),
+@@ -367,9 +420,43 @@ async fn serve<B: RpcBackend>(
+     }
+ }
+ 
++/// Whether a request from this certificate may go to the producer now: it is
++/// on the list as last read, and its dates are valid by the handshake's clock.
++/// The handshake checked the rest of the certificate, and nothing else changes
++/// while the node runs.
++fn authorized<B: RpcBackend>(
++    shared: &Shared<B>,
++    certificate: Fingerprint,
++    chain: &[CertificateDer<'static>],
++) -> bool {
++    let Some((leaf, rest)) = chain.split_first() else {
++        return false;
++    };
++    let Some(now) = shared.clock.current_time() else {
++        return false;
++    };
++    if let Err(e) = shared.verifier.verify_client_cert(leaf, rest, now) {
++        shared.notes.warn(
++            "forwarding: a certificate is no longer valid",
++            &e.to_string(),
++        );
++        return false;
++    }
++    listed(shared, certificate).is_some()
++}
++
+ /// The name of the node that holds this certificate, by the list as it was
+-/// last read. An unreadable list names no one.
++/// last read. An unreadable list, or one not read in time, names no one.
+ fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
++    let read_at = *shared.read_at.lock().unwrap_or_else(PoisonError::into_inner);
++    if read_at.elapsed() > shared.limits.list_stale {
++        let kind = "forwarding: NO NODE IS ACCEPTED, the list has not been read in time";
++        shared.notes.warn(
++            kind,
++            &format!("{:?} since the last read", read_at.elapsed()),
++        );
++        return None;
++    }
+     let list = Arc::clone(&shared.list.borrow());
+     match &*list {
+         Ok(list) => list.name_of(certificate).map(str::to_owned),
+diff --git a/crates/mbongo-node/src/forward_listener_tests.rs b/crates/mbongo-node/src/forward_listener_tests.rs
+index 71678c6427e580d7086f602d777d89c93c698400..12d98ac41b16e135335af1747fd5ae3e7875b9fd 100644
+--- a/crates/mbongo-node/src/forward_listener_tests.rs
++++ b/crates/mbongo-node/src/forward_listener_tests.rs
+@@ -594,9 +594,9 @@ impl rustls::time_provider::TimeProvider for Clock {
+     }
+ }
+ 
+-/// A certificate is judged once, in the handshake. If it expires while the
+-/// connection is open, that connection can still carry its one request, within
+-/// the time limit of an exchange. The next connection is refused.
++/// A certificate's dates are checked at each request, by the handshake's clock:
++/// one that expires while its connection is open is refused at its next
++/// request there, and at the next handshake.
+ #[tokio::test]
+ async fn a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next() {
+     let end = 4_922_899_199; // 2125-12-31T23:59:59Z, when the certificates end
+@@ -613,9 +613,12 @@ async fn a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next
+     let s = start(files, config, Limits::default()).await;
+     let mut kept = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+     tokio::time::sleep(Duration::from_millis(300)).await;
+-    clock.0.store(end + 60, Ordering::SeqCst);
+     let answer = send_on(&mut kept, &transfer(1, 0)).await;
+     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    clock.0.store(end + 60, Ordering::SeqCst);
++    let answer = send_on(&mut kept, &transfer(1, 1)).await;
++    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
++    assert!(answer.contains("not_authorized"), "{answer}");
+     let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 1)).await;
+     assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+     assert_eq!(s.producer.submissions(), 1);
+@@ -1482,7 +1485,10 @@ async fn an_idle_connection_ends_and_the_follower_reconnects() {
+ /// A connection reaches `max_age` while a follower sends all the time: its next
+ /// answer says that it ends, and the next request uses a new connection. No
+ /// request crosses the closing, so none is reported in doubt.
+-#[tokio::test]
++// Many handshakes, client and listener in one process: on one thread, the
++// list's reader can fall behind and the listener then refuses everyone, as it
++// should. The node runs on several threads.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn a_connection_that_reaches_its_age_ends_between_requests() {
+     let limits = Limits {
+         max_age: Duration::from_millis(500),
+@@ -1693,3 +1699,91 @@ async fn a_refused_connection_ends_after_its_answer() {
+     assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
+     assert_eq!(s.producer.submissions(), 0);
+ }
++
++/// A list that has not been read for `list_stale` is not trusted: a stalled
++/// disk stops forwarding, rather than keep a withdrawn node in. A read that
++/// completes brings it back.
++#[tokio::test]
++async fn a_list_not_read_in_time_accepts_no_one() {
++    let limits = Limits {
++        list_poll: Duration::from_millis(1_500),
++        list_stale: Duration::from_millis(600),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
++    let answer = send_on(&mut stream, &transfer(1, 0)).await;
++    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    // No read since the start: past 600 ms, nothing is trusted.
++    tokio::time::sleep(Duration::from_millis(800)).await;
++    let answer = send_on(&mut stream, &transfer(1, 1)).await;
++    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
++    assert!(answer.contains("not_authorized"), "{answer}");
++    // The read at 1.5 s trusts the list again.
++    let route = s.follower("follower-a");
++    let again = std::time::Instant::now();
++    while route.submit(&transfer(1, 1).0, &transfer(1, 1).1).await.is_err() {
++        assert!(
++            again.elapsed() < Duration::from_secs(5),
++            "never trusted again"
++        );
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++    assert_eq!(
++        s.producer.next_block().await,
++        vec![transfer(1, 0).1, transfer(1, 1).1]
++    );
++}
++
++/// MB-309-02. A request already checked, waiting for the producer's admission,
++/// is stopped when its node is withdrawn: it is refused, and nothing is
++/// admitted. One that the producer has finished is answered as it went.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_request_waiting_for_admission_is_stopped_by_a_withdrawal() {
++    let s = setup(&["follower-a", "follower-b"], Limits::default()).await;
++    let route = s.follower("follower-a");
++    admitted(&route, &transfer(1, 0)).await;
++    // The producer's writer is held: admission waits for it.
++    let writer = s.producer.node.hold_writer().await;
++    let waiting = {
++        let route = Arc::new(route);
++        tokio::spawn(async move { route.submit(&transfer(1, 1).0, &transfer(1, 1).1).await })
++    };
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    assert_eq!(s.producer.submissions(), 2, "it reached the producer");
++    let changed = std::time::Instant::now();
++    s.relist(&["follower-b"]).await;
++    let refused = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
++    let waited = changed.elapsed();
++    drop(writer);
++    let err = refused.unwrap_err();
++    assert_eq!(err.submit_failure(), SubmitFailure::NotAuthorized, "{err}");
++    assert!(waited < Duration::from_secs(1), "stopped after {waited:?}");
++    // Only the first was admitted.
++    assert_eq!(s.producer.next_block().await, vec![transfer(1, 0).1]);
++}
++
++/// Past its age, a connection is not closed under the follower: its next
++/// answer says it ends, so no request crosses the closing.
++#[tokio::test]
++async fn a_connection_past_its_age_says_so_in_its_next_answer() {
++    let limits = Limits {
++        max_age: Duration::from_millis(300),
++        ..Limits::default()
++    };
++    let s = setup(&["follower-a"], limits).await;
++    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
++    let answer = send_on(&mut stream, &transfer(1, 0)).await;
++    assert!(
++        !answer.to_ascii_lowercase().contains("connection: close"),
++        "{answer}"
++    );
++    tokio::time::sleep(Duration::from_millis(600)).await;
++    let answer = send_on(&mut stream, &transfer(1, 1)).await;
++    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
++    assert!(
++        answer.to_ascii_lowercase().contains("connection: close"),
++        "{answer}"
++    );
++    assert_eq!(s.producer.submissions(), 2);
++}
+diff --git a/crates/mbongo-node/tests/forward_netns.rs b/crates/mbongo-node/tests/forward_netns.rs
+index 77e7a7735e0cae0454f558913e2b258e5833d325..46c6b0bd2cdded1f70a1f12c0b7dda3b4f7c9ed0 100644
+--- a/crates/mbongo-node/tests/forward_netns.rs
++++ b/crates/mbongo-node/tests/forward_netns.rs
+@@ -1059,7 +1059,9 @@ struct Sample {
+     failures: std::collections::BTreeMap<String, usize>,
+     /// The first message of each kind of failure.
+     examples: std::collections::BTreeMap<String, String>,
+-    started: Vec<(Instant, bool)>,
++    /// Each submission: when it was sent, whether it was admitted, and how long
++    /// its answer took, in seconds.
++    started: Vec<(Instant, bool, f64)>,
+ }
+ 
+ impl Sample {
+@@ -1149,6 +1151,17 @@ impl Machine {
+ 
+ /// One transfer every 100 ms: `warm` seconds not counted, then `secs`.
+ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sample {
++    traffic_every(node, account, warm, secs, Duration::from_millis(100))
++}
++
++/// One transfer every `every`, or one after another if it is zero.
++fn traffic_every(
++    node: &Machine,
++    account: &mut Account,
++    warm: u64,
++    secs: u64,
++    every: Duration,
++) -> Sample {
+     let mut sample = Sample::default();
+     let start = Instant::now();
+     let begin = start + Duration::from_secs(warm);
+@@ -1159,7 +1172,7 @@ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sampl
+         if now < next {
+             std::thread::sleep(next - now);
+         }
+-        next += Duration::from_millis(100);
++        next += every;
+         let sent = Instant::now();
+         let tx = account.transfer();
+         let (answer, time) = node.timed_submit(&tx);
+@@ -1167,7 +1180,7 @@ fn traffic(node: &Machine, account: &mut Account, warm: u64, secs: u64) -> Sampl
+             account.nonce += 1;
+         }
+         if sent >= begin {
+-            sample.started.push((sent, answer.is_ok()));
++            sample.started.push((sent, answer.is_ok(), time));
+             match answer {
+                 Ok(()) => sample.latencies.push(time),
+                 Err((kind, message)) => {
+@@ -1597,11 +1610,22 @@ fn sec01_acceptance() {
+         format!("it held at most {held} connections | {}", sample.line()),
+     );
+ 
+-    // ── V9: withdrawal during traffic, with and without an attack ──────
+-    for k in [0usize, 6] {
++    // ── V9: withdrawal during traffic, with and without an attack, and
++    // with the other followers sending one transaction after another ──────
++    for (k, busy) in [(0usize, false), (6, false), (0, true)] {
+         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
+         let mut changed_at = None;
++        let mut load = String::new();
++        let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
+         let sample = std::thread::scope(|scope| {
++            let others = busy.then(|| {
++                let (for_a, for_c) = (&mut for_a, &mut for_c);
++                let (a, c) = (&a, &c);
++                (
++                    scope.spawn(move || traffic_every(a, for_a, 0, 20, Duration::ZERO)),
++                    scope.spawn(move || traffic_every(c, for_c, 0, 20, Duration::ZERO)),
++                )
++            });
+             let sender = scope.spawn(|| traffic(&b, &mut for_b, 0, 20));
+             std::thread::sleep(Duration::from_secs(8));
+             let without_b: Vec<(&str, &String)> =
+@@ -1610,22 +1634,54 @@ fn sec01_acceptance() {
+             changed_at = Some(Instant::now());
+             std::thread::sleep(Duration::from_secs(1));
+             let left = established_from(&producer, &address(2));
+-            (sender.join().unwrap(), left)
++            let sample = sender.join().unwrap();
++            if let Some((a, c)) = others {
++                let (a, c) = (a.join().unwrap(), c.join().unwrap());
++                let secs = started.elapsed().as_secs_f64();
++                load = format!(
++                    " | the others sent {} and had {} admitted, {:.0} a second, the producer at {:.2} cores and {:.1} blocks a minute; a {} | c {}",
++                    a.n() + c.n(),
++                    a.admitted() + c.admitted(),
++                    (a.n() + c.n()) as f64 / secs,
++                    (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
++                    (producer.height() - height) as f64 / secs * 60.0,
++                    a.line(),
++                    c.line()
++                );
++            }
++            (sample, left)
+         });
+         let (sample, left) = sample;
+         let changed_at = changed_at.unwrap();
+-        let late: Vec<f64> = sample
++        // Admission comes before the answer: the answer's time bounds it.
++        let after: Vec<f64> = sample
+             .started
+             .iter()
+-            .filter(|(sent, ok)| *ok && *sent > changed_at + Duration::from_secs(1))
+-            .map(|(sent, _)| (*sent - changed_at).as_secs_f64())
++            .filter(|(_, ok, _)| *ok)
++            .map(|(sent, _, took)| {
++                (*sent + Duration::from_secs_f64(*took)).saturating_duration_since(changed_at)
++            })
++            .filter(|d| !d.is_zero())
++            .map(|d| d.as_secs_f64())
+             .collect();
++        let window = after.iter().copied().fold(0.0, f64::max);
++        let late: Vec<f64> = after.iter().copied().filter(|d| *d > 1.0).collect();
+         list(&dir, &listed);
+         let flood = attack.map(Attack::report).unwrap_or_default();
++        let name = if busy {
++            "A5 with the other followers busy".to_string()
++        } else {
++            format!("A5 at {k} sources")
++        };
+         verdict(
+-            &format!("A5 at {k} sources"),
++            &name,
+             late.is_empty() && left == 0,
+-            format!("admitted later than 1 s after: {late:?}, connections left after 1 s: {left} | {flood}"),
++            format!(
++                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left}; b {}{load} | {flood}",
++                after.len(),
++                window * 1000.0,
++                sample.line()
++            ),
+         );
+         std::thread::sleep(Duration::from_secs(1));
+     }
+diff --git a/docs/runbooks/AUTHENTICATED_FORWARDING.md b/docs/runbooks/AUTHENTICATED_FORWARDING.md
+index 13061178bc33076e954e6dd475aa9b7e131e14c0..3dd6caf13fa594d589781a6517d5dad9a3a5ce47 100644
+--- a/docs/runbooks/AUTHENTICATED_FORWARDING.md
++++ b/docs/runbooks/AUTHENTICATED_FORWARDING.md
+@@ -64,9 +64,32 @@ Then exchange the two `.pem` files, and check the SHA-256 with the other operato
+ channel**, such as a call. The security of the link rests on that check. A `.pem` file is public; a
+ `.key` file is not.
+ 
+-On Unix, a node refuses a key file that others can read. **On Windows it does not check:** restrict
+-the file yourself. On both, nothing checks who can **write** `listener.json`, and whoever can write it
+-decides who may forward. Keep it writable by the node's operator only.
++On Unix, a node refuses a key file that others can read. **On Windows it does not check,** and cannot
++without a new dependency: Rust's standard library reads no Windows access list. On both, nothing checks
++who can **write** `listener.json` or the certificates, and whoever can write them decides who may forward.
++
++### 2.1 Windows: permissions are the operator's
++
++Run the node under its own account, not an administrator's. Keep the `.key` files, the configuration files
++and `listener.json` in one directory of their own. Put the files in first: afterwards only an administrator can
++write there. Then, in PowerShell, with the node's account in place of `<account>`:
++
++```powershell
++icacls C:\mbongo\forward /inheritance:r /grant:r "<account>:(OI)(CI)(R)" "*S-1-5-32-544:(OI)(CI)(F)"
++```
++
++This removes what the directory inherited, lets the node's account read, and lets the Administrators group,
++named by its SID so that the command works in any language, change the files. Then check, file by file, that
++no one else is left:
++
++```powershell
++Get-ChildItem C:\mbongo\forward | ForEach-Object { $_.Name; (Get-Acl $_.FullName).Access |
++  Format-Table IdentityReference, FileSystemRights, AccessControlType, IsInherited -AutoSize }
++```
++
++Expect the node's account with `Read`, administrators, and `SYSTEM` at most. Any other entry, such as
++`Users` or `Everyone`, is a key others can read, or a list others can change. Check again after every
++copy or restore: a file copied in takes the permissions of where it lands. The node checks none of this.
+ 
+ ## 3. Configure
+ 
+@@ -107,9 +130,9 @@ Start with `--producer-endpoint endpoint.json`.
+ Both nodes print the SHA-256 of their own certificate. Any error in a file stops the node before it
+ opens its data. Nothing is ignored and nothing falls back.
+ 
+-**Network:** let the followers' addresses reach the producer's forward port, and no others. The
+-listener has limits for strangers, and a firewall rule is still the better protection: a handshake
+-costs the producer some CPU before it knows who is there.
++**Network: required.** Let the followers' addresses reach the producer's forward port, and no others.
++The node does not check this. Without it, hostile sources can fill the places kept for connections that
++have not yet authenticated, and a follower that must connect then is refused (section 8).
+ 
+ **The producer's ordinary RPC stays on loopback.** Outside `--dev`, a producer refuses another
+ `--rpc-host`.
+@@ -138,18 +161,29 @@ Remove its line from `followers`, and replace the file in one step:
+ mv listener.json.new listener.json
+ ```
+ 
+-**It takes effect at once, with no restart:**
++**It takes effect with no restart.** The producer reads the list every 250 ms, in one task. What follows
++counts from the read that sees the change:
+ 
+ | Moment | Effect |
+ |---|---|
+-| A new connection after the change | Refused, `not_authorized` |
+-| A connection that was open, whose request is not complete yet | Refused, `not_authorized`. The list is read again when the request is complete |
+-| A request that had passed that last check | Goes on to admission. This is a matter of milliseconds |
+-| A transaction the producer had admitted | Stays. Withdrawing a node does not undo what it sent |
++| A new connection | Refused, `not_authorized` |
++| A request whose body is still arriving | Refused, `not_authorized`, when it is complete: each request is checked then |
++| A request checked, and still waiting for the producer's admission | Stopped, and refused, `not_authorized`. Nothing of it was admitted |
++| A request the producer has admitted | Answered as it went. Withdrawing a node does not undo what it sent |
++| An open connection | Closed: idle at once, and once its request in progress is answered |
++
++So a withdrawn follower can have a transaction admitted only before the producer read the change: within
++250 ms of it, and the time the read takes. **If the list has not been read for 1 s,** because the disk is
++stalled for instance, no follower is accepted until a read completes: a withdrawal is never held back
++longer than that. Measured on isolated networks, with and without load, in pull request #316.
++
++This bound rests on one property of the producer: its admission can only pause while it waits for its
++locks, and does the rest at once. Stopping it while it waits therefore admits nothing. A change to admission
++that pauses after taking its locks would void it.
+ 
+-A connection carries one request, and no TLS session is ever resumed, so nothing else of an earlier
+-authorization is left. While the file cannot be read or is not valid, no follower is accepted, so write
+-the new one aside and move it.
++Two changes within 250 ms can be seen as one: a follower removed and listed again in that time may never
++be refused. No TLS session is ever resumed. While the file cannot be read or is not valid, or is larger
++than 1 MiB, no follower is accepted, so write the new one aside and move it.
+ 
+ Then remove its certificate from `followers.pem`, at the next restart. Until then its handshake still
+ succeeds, and it is refused at the second step.
+@@ -199,8 +233,8 @@ calendar:
+ openssl x509 -in follower.pem -noout -enddate
+ ```
+ 
+-The certificate is judged once for each connection, in the handshake. One that expires while a connection
+-is open can still carry that connection's one request, for 20 seconds at most.
++The certificate is judged in full in each handshake, and its dates again at each request, by the
++producer's clock. One that expires while a connection is open is refused at its next request.
+ 
+ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
+ 
+@@ -208,18 +242,24 @@ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
+ 
+ | Limit | Value |
+ |---|---|
+-| Connections to the listener, in all | 128 |
+-| From one source: an IPv4 address, or an IPv6 /64 network | 48 open, and 64 new per second after a burst of 128 |
+-| Of one follower | 40 |
+-| New connections in all | 256 per second after a burst of 512 |
+-| Handshake | 5 s |
+-| Request and answer | 15 s |
++| Connections before authorization, in all | 48 |
++| Of those, from one source: an IPv4 address, or an IPv6 /64 network | 4 |
++| Connections of listed followers, in all | 80 |
++| Of those, with one certificate | 8. A follower uses about 4: 2 requests at once, and 2 kept idle |
++| In all | 128, the two budgets never lent to each other |
++| New connections | 64 per second from one source after a burst of 128; 256 in all after a burst of 512 |
++| First byte of the handshake / its end | 1 s / 3 s, from the connection |
++| Request and answer | 15 s. Past that the connection is dropped with no answer: `outcome_unknown` |
++| Idle connection | 60 s (the follower closes its own after 30 s) |
++| Connection age | 10 minutes, then the next answer says it ends |
++| The list file | 1 MiB, read every 250 ms; not trusted after 1 s without a read |
+ | Request size | 64 KiB, about three times the largest transaction |
+ 
+-They are constants, set for a few followers. A refused connection is closed before the handshake, so
+-the follower reports `not_delivered`. **Followers behind one source share its limits,** and on IPv6 so do
+-all the machines of one /64 network. Someone who controls three sources that the firewall lets through
+-can fill the listener, and stop forwarding for as long as they keep at it. Block production and the
+-ordinary RPC are not behind it.
++They are constants, set for a few followers. A connection refused before its handshake is closed unread,
++so the follower reports `not_delivered`. **A follower that is already connected does not compete for the
++first budget.** One that must connect while it is full is refused: hostile sources that the firewall lets
++through can keep a follower from coming back after a restart, or from starting. **Followers behind one
++source share its 4 places,** and on IPv6 so do all the machines of one /64 network. The firewall
++allow-list is required. Block production and the ordinary RPC are not behind the listener.
+ 
+ The log shows each kind of refusal at most once every 10 seconds, with a count of those not shown.
