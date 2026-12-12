@@ -9,7 +9,7 @@ each, and checked.
 | **Applies to** | The pinned review candidate `4f249bd99304c0fe6f9905e767abd24c9cb39e7d` too. The two differ in `.github/workflows/ci.yml` and `crates/mbongo-node/tests/forward_netns.rs` only, and no control patches or runs either |
 | **Tests run** | `cargo test -p mbongo-node --bin mbongo-node -- forward producer listener resend`, on Windows, Rust stable |
 | **Count** | 40 distinct controls: the 21 of the #309 package, 11 for SEC-01 (C22–C32), 4 replacements (C2b, C5b, C10b, C14b) and 4 for the review remediation (C33–C36). Plus C17c, a combination, and two repeats (C19, C28) that agree. 43 runs |
-| **Result** | 39 of the 40 caught alone. 5 originals no longer apply to this code, and each has a replacement that is caught. C17 alone is not caught; C17c is |
+| **Result** | **34 caught**: 15 originals, 11 SEC-01, 4 replacements, 4 remediation. **5 invalid**: originals that no longer apply to this code, each with a replacement among the 34. **1 not caught alone**: C17; C17c, which combines it with two others, is caught |
 
 ## C17, exactly
 
