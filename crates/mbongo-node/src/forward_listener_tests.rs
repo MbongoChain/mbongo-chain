@@ -1762,3 +1762,28 @@ async fn a_request_waiting_for_admission_is_stopped_by_a_withdrawal() {
     // Only the first was admitted.
     assert_eq!(s.producer.next_block().await, vec![transfer(1, 0).1]);
 }
+
+/// Past its age, a connection is not closed under the follower: its next
+/// answer says it ends, so no request crosses the closing.
+#[tokio::test]
+async fn a_connection_past_its_age_says_so_in_its_next_answer() {
+    let limits = Limits {
+        max_age: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut stream, &transfer(1, 0)).await;
+    assert!(
+        !answer.to_ascii_lowercase().contains("connection: close"),
+        "{answer}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let answer = send_on(&mut stream, &transfer(1, 1)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        answer.to_ascii_lowercase().contains("connection: close"),
+        "{answer}"
+    );
+    assert_eq!(s.producer.submissions(), 2);
+}
