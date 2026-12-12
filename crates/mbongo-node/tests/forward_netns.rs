@@ -1615,13 +1615,17 @@ fn sec01_acceptance() {
     for (k, busy) in [(0usize, false), (6, false), (0, true)] {
         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
         let mut changed_at = None;
+        let mut load = String::new();
+        let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
         let sample = std::thread::scope(|scope| {
-            if busy {
+            let others = busy.then(|| {
                 let (for_a, for_c) = (&mut for_a, &mut for_c);
                 let (a, c) = (&a, &c);
-                scope.spawn(move || traffic_every(a, for_a, 0, 20, Duration::ZERO));
-                scope.spawn(move || traffic_every(c, for_c, 0, 20, Duration::ZERO));
-            }
+                (
+                    scope.spawn(move || traffic_every(a, for_a, 0, 20, Duration::ZERO)),
+                    scope.spawn(move || traffic_every(c, for_c, 0, 20, Duration::ZERO)),
+                )
+            });
             let sender = scope.spawn(|| traffic(&b, &mut for_b, 0, 20));
             std::thread::sleep(Duration::from_secs(8));
             let without_b: Vec<(&str, &String)> =
@@ -1630,7 +1634,22 @@ fn sec01_acceptance() {
             changed_at = Some(Instant::now());
             std::thread::sleep(Duration::from_secs(1));
             let left = established_from(&producer, &address(2));
-            (sender.join().unwrap(), left)
+            let sample = sender.join().unwrap();
+            if let Some((a, c)) = others {
+                let (a, c) = (a.join().unwrap(), c.join().unwrap());
+                let secs = started.elapsed().as_secs_f64();
+                load = format!(
+                    " | the others sent {} and had {} admitted, {:.0} a second, the producer at {:.2} cores and {:.1} blocks a minute; a {} | c {}",
+                    a.n() + c.n(),
+                    a.admitted() + c.admitted(),
+                    (a.n() + c.n()) as f64 / secs,
+                    (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs,
+                    (producer.height() - height) as f64 / secs * 60.0,
+                    a.line(),
+                    c.line()
+                );
+            }
+            (sample, left)
         });
         let (sample, left) = sample;
         let changed_at = changed_at.unwrap();
@@ -1658,9 +1677,10 @@ fn sec01_acceptance() {
             &name,
             late.is_empty() && left == 0,
             format!(
-                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left} | {flood}",
+                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left}; b {}{load} | {flood}",
                 after.len(),
-                window * 1000.0
+                window * 1000.0,
+                sample.line()
             ),
         );
         std::thread::sleep(Duration::from_secs(1));
