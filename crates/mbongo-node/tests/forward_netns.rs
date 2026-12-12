@@ -1610,7 +1610,11 @@ fn sec01_acceptance() {
     no_firewall();
 
     // ── V5 at 64: hostile sources inside the allow-list, on purpose ─────
+    // V8: connected followers. The steps before left a idle for longer than
+    // its client keeps a connection, so it connects first.
     firewall(&sources(64));
+    let connected = time_to_forward(&a, &mut for_a, Duration::from_secs(10));
+    assert!(connected.is_some(), "a forwards before the attack");
     let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 80);
     let (sample, load) = measured(&producer, &a, &mut for_a);
     let peak = producer.peak_kib();
@@ -1625,7 +1629,7 @@ fn sec01_acceptance() {
     no_firewall();
 
     // ── Allowed hosts that turn hostile: how many it takes ─────────────
-    for k in [1usize, 6, 12] {
+    for k in [1usize, 6, 12, 64] {
         firewall(&sources(k));
         let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 40);
         c.stop();
