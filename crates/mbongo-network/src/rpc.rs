@@ -109,6 +109,9 @@ pub enum SubmitFailure {
     Misrouted,
     /// The answer proves nothing. Treat it as [`Self::OutcomeUnknown`].
     BadResponse,
+    /// The producer knows this node's certificate, and does not accept the
+    /// node. The transaction was not admitted, and an operator has to act.
+    NotAuthorized,
 }
 
 impl SubmitFailure {
@@ -125,6 +128,7 @@ impl SubmitFailure {
             Self::ProducerError => "producer_error",
             Self::Misrouted => "misrouted",
             Self::BadResponse => "bad_response",
+            Self::NotAuthorized => "not_authorized",
         }
     }
 }

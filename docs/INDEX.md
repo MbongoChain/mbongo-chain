@@ -74,6 +74,7 @@ document disagrees with one of these, this table wins.
 | Running a devnet locally | [`development/devnet.md`](development/devnet.md) | CURRENT |
 | Devnet operations for protocol v0.4 and the first Compute vertical: profile, activation and reset, bootstrap, the full flow, restarts, failure runbook | [`runbooks/DEVNET_V0.4_OPERATIONS.md`](runbooks/DEVNET_V0.4_OPERATIONS.md) | CURRENT |
 | Devnet operations, v0.3 PowerShell persistent deployment | [`runbooks/DEVNET_V0.3_OPERATIONS.md`](runbooks/DEVNET_V0.3_OPERATIONS.md) | SUPERSEDED for Compute; still the v0.3-pinned deployment's own runbook |
+| How a follower forwards transactions to a producer on another host: certificates, configuration, replacement and withdrawal (S3) | [`runbooks/AUTHENTICATED_FORWARDING.md`](runbooks/AUTHENTICATED_FORWARDING.md) | NORMATIVE (operations, non-consensus). Not validated on separate machines |
 | How the SDK is released | [`runbooks/RELEASE.md`](runbooks/RELEASE.md) | NORMATIVE |
 | TypeScript SDK | [`../sdk/typescript/README.md`](../sdk/typescript/README.md) | CURRENT |
 
