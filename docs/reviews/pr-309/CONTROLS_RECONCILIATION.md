@@ -1,0 +1,86 @@
+# Negative controls: reconciliation
+
+Each control breaks one rule in the source, runs the tests, and must make at least one fail. The tree is restored after
+each, and checked.
+
+| | |
+|---|---|
+| **Run on** | `4f70489b3289adc27a903c4ca050f250e6d1113d`, PR #317 |
+| **Applies to** | The pinned review candidate `4f249bd99304c0fe6f9905e767abd24c9cb39e7d` too. The two differ in `.github/workflows/ci.yml` and `crates/mbongo-node/tests/forward_netns.rs` only, and no control patches or runs either |
+| **Tests run** | `cargo test -p mbongo-node --bin mbongo-node -- forward producer listener resend`, on Windows, Rust stable |
+| **Count** | 40 distinct controls: the 21 of the #309 package, 11 for SEC-01 (C22–C32), 4 replacements (C2b, C5b, C10b, C14b) and 4 for the review remediation (C33–C36). Plus C17c, a combination, and two repeats (C19, C28) that agree. 43 runs |
+| **Result** | 39 of the 40 caught alone. 5 originals no longer apply to this code, and each has a replacement that is caught. C17 alone is not caught; C17c is |
+
+## C17, exactly
+
+C17 makes the producer keep a refused connection open (`keep_alive(true)` on the refusal path). No test fails, because
+two other safeguards still close it: the refusal answer carries `Connection: close`, and the refusal path marks its
+answer as the last. C17c removes all three together, and three tests fail, among them
+`a_refused_connection_ends_after_its_answer`.
+
+**This proves that at least one of the three is needed. It does not prove that each one is.** Any one of them alone
+may be enough. Nothing here tells which.
+
+## The five that no longer apply
+
+C2, C5, C9, C10 and C14 patch text that SEC-01 or the remediation removed or moved: "0 places match", or a patch
+that no longer compiles. **Such a result is invalid, not passed.** Each rule still exists elsewhere, and its
+replacement is caught:
+
+| Original | Replacement |
+|---|---|
+| C2 | C2b |
+| C5 | C5b |
+| C9 | C22 |
+| C10 | C10b |
+| C14 | C14b |
+
+## Every run
+
+| Control | Status | Invariant | Result on `4f70489b` | Failing tests |
+|---|---|---|---|---|
+| C1 | original | Only a certificate on the list is authorized; trust by the anchors alone is not enough | CAUGHT (109 passed, 10 failed) | `a_node_removed_after_the_check_is_told_so_and_nothing_is_admitted`, `a_refused_connection_ends_after_its_answer`, `a_request_that_ends_after_a_withdrawal_is_refused`, `a_trusted_certificate_that_is_not_listed_is_not_authorized`, `a_refused_connection_keeps_its_pending_place`, `an_open_connection_does_not_outlive_the_withdrawal`, `a_request_waiting_for_admission_is_stopped_by_a_withdrawal`, `nothing_is_admitted_after_a_withdrawal_under_load`, `the_list_is_read_for_each_connection`, `a_withdrawal_closes_open_connections` |
+| C2 | original, superseded by C2b | An unreadable list accepts no one (the per-request read it patched is gone) | INVALID (, 0 places match) | `` |
+| C3 | original | The listener serves two methods only | CAUGHT (118 passed, 1 failed) | `an_authorized_node_reaches_two_methods_only` |
+| C4 | original | A JSON array (batch) is refused | CAUGHT (118 passed, 1 failed) | `an_authorized_node_reaches_two_methods_only` |
+| C5 | original, superseded by C5b | A submission through the listener is marked forwarded (one hop) | INVALID (, 0 places match) | `` |
+| C6 | original | TLS 1.2 is refused: TLS 1.3 only | CAUGHT (118 passed, 1 failed) | `a_certificate_that_does_not_verify_is_refused_in_the_handshake` |
+| C7 | original | A node's own certificate dates are checked at start | CAUGHT (116 passed, 3 failed) | `a_certificate_about_to_expire_gives_a_notice`, `a_wrong_endpoint_file_is_refused`, `a_wrong_listener_file_is_refused` |
+| C8 | original | A chain key is refused as a TLS key | CAUGHT (118 passed, 1 failed) | `a_chain_key_is_refused_as_a_connection_key` |
+| C9 | original, superseded by C22 | Connections are bounded per source address before authorization | INVALID (, 0 places match) | `` |
+| C10 | original, superseded by C10b | A request has a time limit | INVALID (, 0 places match) | `` |
+| C11 | original | A lost answer is reported as an unknown outcome, never as not delivered | CAUGHT (113 passed, 6 failed) | `a_lost_answer_is_an_unknown_outcome_and_is_never_retried`, `a_certificate_refused_after_the_check_is_unknown_once_and_then_not_delivered`, `a_producer_that_dies_after_admission_leaves_an_unknown_outcome`, `a_request_that_hangs_is_cut_and_its_outcome_is_unknown`, `an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless`, `wherever_the_connection_breaks_no_admission_is_denied` |
+| C12 | original | A producer outside --dev keeps its ordinary RPC on loopback | CAUGHT (118 passed, 1 failed) | `a_producer_keeps_its_rpc_on_loopback_outside_dev` |
+| C13 | original | A follower cannot open a forward listener | CAUGHT (118 passed, 1 failed) | `the_secure_route_and_the_listener_each_have_their_node` |
+| C14 | original, superseded by C14b | New connections are rate limited before any cryptography | INVALID (, the tests did not run: error[E0615]: attempted to take value of method `connections` on type `Limits`) | `` |
+| C15 | original | A PEM error never shows the library's words, which could hold key material | CAUGHT (118 passed, 1 failed) | `a_wrong_listener_file_is_refused` |
+| C16 | original | Admission checks storage again once it holds the writer | CAUGHT (118 passed, 1 failed) | `a_resend_that_waits_for_its_own_block_is_told_that_it_is_included` |
+| C17 | original | A refused connection ends after its one answer | NOT CAUGHT (119 passed, 0 failed) | `` |
+| C18 | original | Forwarding never logs the transaction | CAUGHT (1 passed, 2 failed) | `a_follower_takes_transactions_to_the_producer_over_tls`, `a_follower_takes_transactions_to_the_producer` |
+| C19 | original | Each request is checked against the list once its body is complete | CAUGHT (116 passed, 3 failed) | `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next`, `a_list_not_read_in_time_accepts_no_one`, `a_request_that_ends_after_a_withdrawal_is_refused` |
+| C20 | original | The listener gives no session tickets: no resumption | CAUGHT (117 passed, 2 failed) | `a_listener_file_gives_tls_without_early_data_or_resumption`, `a_session_is_never_resumed` |
+| C21 | original | A broken answer is reported as an unknown outcome | CAUGHT (113 passed, 6 failed) | `a_lost_answer_is_an_unknown_outcome_and_is_never_retried`, `a_certificate_refused_after_the_check_is_unknown_once_and_then_not_delivered`, `a_producer_that_dies_after_admission_leaves_an_unknown_outcome`, `a_request_that_hangs_is_cut_and_its_outcome_is_unknown`, `an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless`, `wherever_the_connection_breaks_no_admission_is_denied` |
+| C22 | SEC-01 | 4 pending places per source | CAUGHT (115 passed, 4 failed) | `a_full_source_is_refused_before_anything_is_sent_and_then_recovers`, `a_refused_connection_keeps_its_pending_place`, `an_idle_source_does_not_stop_a_follower`, `one_source_has_four_pending_places` |
+| C23 | SEC-01 | 48 pending places in all | CAUGHT (118 passed, 1 failed) | `a_full_pending_budget_spares_connected_followers` |
+| C24 | SEC-01 | 8 established places per certificate | CAUGHT (117 passed, 2 failed) | `established_places_are_bounded_per_follower_and_in_all`, `one_follower_is_limited_after_its_handshake` |
+| C25 | SEC-01 | 80 established places in all | CAUGHT (118 passed, 1 failed) | `established_places_are_bounded_per_follower_and_in_all` |
+| C26 | SEC-01 | An idle connection ends at 60 s | CAUGHT (117 passed, 2 failed) | `a_certificate_refused_after_the_check_is_unknown_once_and_then_not_delivered`, `an_idle_connection_ends_and_the_follower_reconnects` |
+| C27 | SEC-01 | A withdrawal closes open connections | CAUGHT (118 passed, 1 failed) | `a_withdrawal_closes_open_connections` |
+| C28 | SEC-01 | At its age a connection announces its end in its next answer, never closes under a request | CAUGHT (118 passed, 1 failed) | `a_connection_past_its_age_says_so_in_its_next_answer` |
+| C29 | SEC-01 | A request past its time limit is dropped with no answer, never refused | CAUGHT (117 passed, 2 failed) | `a_request_that_hangs_is_cut_and_its_outcome_is_unknown`, `an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless` |
+| C30 | SEC-01 | An unreadable list replaces the last good one: no one is accepted | CAUGHT (116 passed, 3 failed) | `an_open_connection_does_not_outlive_the_withdrawal`, `the_list_is_followed_as_the_file_changes`, `the_list_is_read_for_each_connection` |
+| C31 | SEC-01 | A follower bounds its requests at once to the producer | CAUGHT (117 passed, 2 failed) | `a_follower_reuses_a_few_connections`, `one_transaction_sent_many_times_at_once_is_included_once` |
+| C32 | SEC-01 | A refused connection keeps its pending place until it ends | CAUGHT (118 passed, 1 failed) | `a_refused_connection_keeps_its_pending_place` |
+| C2b | replacement of C2 | An unreadable list accepts no one (snapshot code) | CAUGHT (116 passed, 3 failed) | `an_open_connection_does_not_outlive_the_withdrawal`, `the_list_is_followed_as_the_file_changes`, `the_list_is_read_for_each_connection` |
+| C10b | replacement of C10 | A request has a time limit (per-request limit) | CAUGHT (118 passed, 1 failed) | `an_unfinished_request_is_dropped` |
+| C14b | replacement of C14 | New connections are rate limited before any cryptography | CAUGHT (117 passed, 2 failed) | `a_spent_rate_spares_connected_followers`, `new_connections_are_limited_by_rate` |
+| C19 | original | Each request is checked against the list once its body is complete | CAUGHT (116 passed, 3 failed) | `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next`, `a_list_not_read_in_time_accepts_no_one`, `a_request_that_ends_after_a_withdrawal_is_refused` |
+| C33 | review remediation, MB-309-02 | A request waiting for admission is stopped when its node is withdrawn | CAUGHT (118 passed, 1 failed) | `a_request_waiting_for_admission_is_stopped_by_a_withdrawal` |
+| C34 | review remediation, MB-309-03 | A list not read for 1 s accepts no one | CAUGHT (118 passed, 1 failed) | `a_list_not_read_in_time_accepts_no_one` |
+| C35 | review remediation, MB-309-02 | A certificate's dates are checked at each request | CAUGHT (118 passed, 1 failed) | `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next` |
+| C36 | review remediation, MB-309-03 | A list or configuration file over 1 MiB is refused | CAUGHT (118 passed, 1 failed) | `a_list_past_one_mebibyte_is_refused` |
+| C28 | SEC-01 | At its age a connection announces its end in its next answer, never closes under a request | CAUGHT (118 passed, 1 failed) | `a_connection_past_its_age_says_so_in_its_next_answer` |
+| C5b | replacement of C5 | A submission through the listener is marked forwarded (dispatch moved into select) | CAUGHT (92 passed, 27 failed) | `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next`, `a_connection_past_its_age_says_so_in_its_next_answer`, `a_certificate_refused_after_the_check_is_unknown_once_and_then_not_delivered`, `a_full_pending_budget_spares_connected_followers`, `a_producer_that_dies_after_admission_leaves_an_unknown_outcome`, `a_listed_follower_forwards_whatever_its_certificate_is`, `a_connection_that_reaches_its_age_ends_between_requests`, `a_node_removed_after_the_check_is_told_so_and_nothing_is_admitted`, `a_request_that_hangs_is_cut_and_its_outcome_is_unknown`, `a_kept_connection_survives_nothing_but_a_restart_is_recovered`, `a_request_waiting_for_admission_is_stopped_by_a_withdrawal`, `an_answer_lost_after_admission_is_unknown_and_a_retry_is_harmless`, `a_withdrawal_closes_open_connections`, `a_spent_rate_spares_connected_followers`, `an_idle_source_does_not_stop_a_follower`, `established_places_are_bounded_per_follower_and_in_all`, `an_idle_connection_ends_and_the_follower_reconnects`, `an_open_connection_does_not_outlive_the_withdrawal`, `nothing_is_admitted_after_a_withdrawal_under_load`, `one_follower_is_limited_after_its_handshake`, `requests_on_one_connection_are_answered_in_order`, `one_transaction_sent_many_times_at_once_is_included_once`, `new_connections_are_limited_by_rate`, `wherever_the_connection_breaks_no_admission_is_denied`, `the_forwarding_header_changes_nothing`, `the_list_is_followed_as_the_file_changes`, `the_list_is_read_for_each_connection` |
+| C17c | combination of C17 with two others | A refused connection ends after its answer, by any of three safeguards (keep-alive off; Connection: close on refusal; the refusal path marked last) | CAUGHT (116 passed, 3 failed) | `a_refused_connection_ends_after_its_answer`, `the_list_is_followed_as_the_file_changes`, `the_list_is_read_for_each_connection` |
+
+43 runs.
