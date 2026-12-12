@@ -1,0 +1,15 @@
+# C42 a refused connection gets the handshake time again
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..06bbd41106d65c4fa03a1524a3c23cdb08a0393f 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -451,7 +451,7 @@ async fn serve<B: RpcBackend>(
+         let connection =
+             builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+         // Within the same time as the handshake, counted from acceptance.
+-        let _ = timeout_at(deadline, connection).await;
++        let _ = timeout(limits.handshake, connection).await;
+         drop(pending);
+         return;
+     };

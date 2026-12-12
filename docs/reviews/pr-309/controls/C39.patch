@@ -1,0 +1,14 @@
+# C39 a fresh time is published with the old list
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..0655dc2a14c5f73dd0ff2039398a77e3d543c95a 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -333,6 +333,7 @@ fn publish(
+ ) -> bool {
+     let changed = changes.send_if_modified(|last| {
+         let changed = last.list != list;
++        let list = if changed { last.list.clone() } else { list };
+         *last = Arc::new(ListSnapshot { list, read_at });
+         changed
+     });

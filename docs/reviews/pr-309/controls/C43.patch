@@ -1,0 +1,15 @@
+# C43 a connection has no longest life
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..2e1da2d074be648c932b04aef7951e8b46622068 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -474,7 +474,7 @@ async fn serve<B: RpcBackend>(
+     tokio::pin!(connection);
+     let age = sleep(limits.max_age);
+     tokio::pin!(age);
+-    let end = sleep(limits.lifetime());
++    let end = sleep(limits.lifetime() * 1000);
+     tokio::pin!(end);
+     let mut list_changed = shared.list.clone();
+     list_changed.borrow_and_update();

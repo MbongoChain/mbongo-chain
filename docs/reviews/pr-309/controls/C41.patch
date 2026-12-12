@@ -1,0 +1,15 @@
+# C41 an open connection is not checked between changes
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..ee87cecc387410656da1f3c6e74ef02f9569c365 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -504,7 +504,7 @@ async fn serve<B: RpcBackend>(
+             changed = list_changed.changed(), if closing.is_none() => {
+                 changed.is_err() || !authorized(shared, fingerprint, &chain)
+             }
+-            _ = check.tick(), if closing.is_none() => !authorized(shared, fingerprint, &chain),
++            _ = check.tick(), if closing.is_none() => false,
+             // Whatever its answers are doing: the follower learns nothing more.
+             () = tokio::time::sleep_until(grace), if closing.is_some() => {
+                 log::debug!("forwarding: dropped a connection of a node no longer authorized, at {} ms since the Unix epoch", epoch_ms());

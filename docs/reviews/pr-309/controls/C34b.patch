@@ -1,0 +1,15 @@
+# C34b a stale list is trusted
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..1ed630655ea995d95ccc3d8e36499814b1162b88 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -647,7 +647,7 @@ fn authorized<B: RpcBackend>(
+ fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
+     let snapshot = Arc::clone(&shared.list.borrow());
+     let since = snapshot.read_at.elapsed();
+-    if since > shared.limits.list_stale {
++    if since > shared.limits.list_stale * 1000 {
+         let kind = "forwarding: NO NODE IS ACCEPTED, the list has not been read in time";
+         shared.notes.warn(kind, &format!("{since:?} since the last read"));
+         return None;

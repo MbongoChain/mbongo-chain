@@ -1,0 +1,14 @@
+# C30b an unreadable list keeps the last good one
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..b505dffafb791543cc90d0fd3b3ad307f282bafd 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -332,6 +332,7 @@ fn publish(
+     read_at: Instant,
+ ) -> bool {
+     let changed = changes.send_if_modified(|last| {
++        if list.is_err() { return false; }
+         let changed = last.list != list;
+         *last = Arc::new(ListSnapshot { list, read_at });
+         changed

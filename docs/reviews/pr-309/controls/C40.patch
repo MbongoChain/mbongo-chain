@@ -1,0 +1,15 @@
+# C40 a revoked connection waits for its answers to drain
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..b9b45d56c67d7be7fe2d59194527520ffe4abb7d 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -514,7 +514,7 @@ async fn serve<B: RpcBackend>(
+         if revoked {
+             log::debug!("forwarding: closing a connection of a node no longer authorized, at {} ms since the Unix epoch", epoch_ms());
+             connection.as_mut().graceful_shutdown();
+-            closing = Some(tokio::time::Instant::now() + limits.close_grace);
++            closing = Some(tokio::time::Instant::now() + limits.request);
+         }
+     }
+ }

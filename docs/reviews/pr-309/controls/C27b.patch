@@ -1,0 +1,15 @@
+# C27b a changed list does not close connections
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..5f4227a48cb84bc966e854c30e7cf39bb4126210 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -502,7 +502,7 @@ async fn serve<B: RpcBackend>(
+             // A withdrawal wakes this at once. A stale list and an expired
+             // certificate are seen at the next check.
+             changed = list_changed.changed(), if closing.is_none() => {
+-                changed.is_err() || !authorized(shared, fingerprint, &chain)
++                changed.is_err()
+             }
+             _ = check.tick(), if closing.is_none() => !authorized(shared, fingerprint, &chain),
+             // Whatever its answers are doing: the follower learns nothing more.

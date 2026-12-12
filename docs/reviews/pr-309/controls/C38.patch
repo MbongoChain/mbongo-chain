@@ -1,0 +1,15 @@
+# C38 a stalled write never ends the connection
+# Applies to 2b38c691560b35eb25894e9901ca314084428b19
+diff --git a/crates/mbongo-node/src/forward_listener.rs b/crates/mbongo-node/src/forward_listener.rs
+index e2a2e2f60cb4d3ac4d44f3a34c61e5a71f480a87..5b7fbf5ad4353d84240b2d38fea6d3dd39125f76 100644
+--- a/crates/mbongo-node/src/forward_listener.rs
++++ b/crates/mbongo-node/src/forward_listener.rs
+@@ -552,7 +552,7 @@ impl<T> Stalled<T> {
+     ) -> std::task::Poll<std::io::Result<R>> {
+         use std::future::Future;
+         let stall = self.stall;
+-        let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(stall)));
++        let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(stall * 1000)));
+         match waiting.as_mut().poll(cx) {
+             std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                 std::io::ErrorKind::TimedOut,
