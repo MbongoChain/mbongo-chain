@@ -1342,6 +1342,12 @@ fn sec01_acceptance() {
     let keys: Vec<SigningKey> = (0x61..0x64).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
     let mut funded: Vec<String> =
         keys.iter().map(|k| hex::encode(k.verifying_key().to_bytes())).collect();
+    // A7's compute client and executor.
+    for seed in [COMPUTE_CLIENT, COMPUTE_EXECUTOR] {
+        funded.push(hex::encode(
+            SigningKey::from_bytes(&seed).verifying_key().to_bytes(),
+        ));
+    }
     funded.sort();
     let allocations: Vec<String> = funded
         .iter()
@@ -1563,32 +1569,72 @@ fn sec01_acceptance() {
         );
     }
 
-    // ── E: the firewall lets in only the followers ─────────────────────
-    let followers_only = format!(
-        "table inet allow {{\n chain input {{\n type filter hook input priority 0;\n \
-         tcp dport {FORWARD} ip saddr != {{ {}, {}, {} }} drop\n }}\n}}\n",
-        address(1),
-        address(2),
-        address(4)
-    );
-    run("ip", &within(producer.namespace, &["nft", &followers_only]));
+    // ── E: the firewall lets in the followers, and `extra` ─────────────
+    let firewall = |extra: &[String]| {
+        let mut allowed = vec![address(1), address(2), address(4)];
+        allowed.extend(extra.iter().cloned());
+        let rule = format!(
+            "table inet allow {{\n chain input {{\n type filter hook input priority 0;\n \
+             tcp dport {FORWARD} ip saddr != {{ {} }} drop\n }}\n}}\n",
+            allowed.join(", ")
+        );
+        run("ip", &within(producer.namespace, &["nft", &rule]));
+    };
+    let no_firewall = || {
+        let delete = ["nft", "delete", "table", "inet", "allow"];
+        run("ip", &within(producer.namespace, &delete));
+    };
+    firewall(&[]);
     let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 40);
     a.stop();
     a.start(&route(0));
     let back = time_to_forward(&a, &mut for_a, Duration::from_secs(30));
     let flood = attack.report();
-    run(
-        "ip",
-        &within(
-            producer.namespace,
-            &["nft", "delete", "table", "inet", "allow"],
-        ),
-    );
     verdict(
         "A3 with the firewall, 64 sources",
         back.is_some_and(|t| t <= Duration::from_secs(10)),
         format!("back in {back:?} | {flood}"),
     );
+    // MB-309-01's closure: a follower that starts while the firewall stops
+    // the attack, judged by A3's 10 s.
+    let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 40);
+    c.stop();
+    c.start(&route(2));
+    let first = time_to_forward(&c, &mut for_c, Duration::from_secs(30));
+    let flood = attack.report();
+    verdict(
+        "start of a follower with the firewall, 64 sources (A3's 10 s)",
+        first.is_some_and(|t| t <= Duration::from_secs(10)),
+        format!("first forward in {first:?} | {flood}"),
+    );
+    no_firewall();
+
+    // ── V5 at 64: hostile sources inside the allow-list, on purpose ─────
+    firewall(&sources(64));
+    let attack = Attack::start(&dir, &stranger, &sources(64), "hold", 80);
+    let (sample, load) = measured(&producer, &a, &mut for_a);
+    let peak = producer.peak_kib();
+    let flood = attack.report();
+    a6 &= judge_load(&load, peak);
+    println!(
+        "RECORD V5 64 sources inside the allow-list, a connected follower: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
+        sample.line(),
+        load.blocks_a_minute,
+        load.cores
+    );
+    no_firewall();
+
+    // ── Allowed hosts that turn hostile: how many it takes ─────────────
+    for k in [1usize, 6, 12] {
+        firewall(&sources(k));
+        let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 40);
+        c.stop();
+        c.start(&route(2));
+        let first = time_to_forward(&c, &mut for_c, Duration::from_secs(30));
+        let flood = attack.report();
+        no_firewall();
+        println!("ENVELOPE {k} hostile hosts inside the allow-list: a follower's start, first forward in {first:?} | {flood}");
+    }
 
     // ── An authorized follower that turns hostile ──────────────────────
     let attack = Attack::start(&dir, &stranger, &sources(1), "auth", 80);
@@ -1686,6 +1732,85 @@ fn sec01_acceptance() {
         std::thread::sleep(Duration::from_secs(1));
     }
 
+    // ── V10: compute flows on the producer, without and during V4 ──────
+    // Fixed before any run: 5 flows one after another, each from submission
+    // to its receipt read back, while follower a sends V1's traffic; then the
+    // same during V4, 6 hostile sources. A7 passes if all 10 complete with a
+    // bound receipt and the median during V4 is within 20 % of the median
+    // without it.
+    let this = std::env::current_exe().unwrap().display().to_string();
+    let compute = |tag: u8| -> (Vec<f64>, Vec<String>) {
+        let child = [
+            this.as_str(),
+            "--ignored",
+            "--exact",
+            "compute_flows",
+            "--nocapture",
+        ];
+        let out = Command::new("ip")
+            .args(within(producer.namespace, &child))
+            .env("MBONGO_COMPUTE_GENESIS", dir.join("genesis.json"))
+            .env("MBONGO_COMPUTE_FLOWS", "5")
+            .env("MBONGO_COMPUTE_TAG", tag.to_string())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let lines: Vec<String> =
+            text.lines().filter(|l| l.starts_with("COMPUTE")).map(str::to_owned).collect();
+        let times = lines
+            .iter()
+            .filter(|l| l.starts_with("COMPUTE ok"))
+            .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("secs=")))
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        (times, lines)
+    };
+    let median = |all: &[f64]| {
+        let mut all = all.to_vec();
+        all.sort_by(f64::total_cmp);
+        all.get(all.len() / 2).copied().unwrap_or(f64::INFINITY)
+    };
+    let mut runs = Vec::new();
+    for during_v4 in [false, true] {
+        let attack = during_v4.then(|| Attack::start(&dir, &stranger, &sources(6), "hold", 90));
+        let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
+        let ((times, lines), sample) = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| traffic(&a, &mut for_a, 0, 45));
+            let flows = compute(if during_v4 { 2 } else { 1 });
+            (flows, sender.join().unwrap())
+        });
+        let secs = started.elapsed().as_secs_f64();
+        let blocks = (producer.height() - height) as f64 / secs * 60.0;
+        let cores = (producer.cpu_ticks() - cpu) as f64 / 100.0 / secs;
+        let peak = producer.peak_kib();
+        let flood = attack.map(Attack::report).unwrap_or_default();
+        let label = if during_v4 { "during V4" } else { "normal" };
+        for line in &lines {
+            println!("V10 {label}: {line}");
+        }
+        println!(
+            "V10 {label}: {} flows complete, median {:.3} s | a {} | {blocks:.1} blocks a minute, {cores:.2} cores, peak {peak} KiB | {flood}",
+            times.len(),
+            median(&times),
+            sample.line()
+        );
+        runs.push((times, lines.len()));
+    }
+    let (normal, during) = (&runs[0].0, &runs[1].0);
+    let ratio = median(during) / median(normal);
+    let worst = during.iter().copied().fold(0.0, f64::max) / median(normal);
+    verdict(
+        "A7",
+        normal.len() == 5 && during.len() == 5 && runs.iter().all(|r| r.1 == 6) && ratio <= 1.2,
+        format!(
+            "{} and {} of 5 flows with a bound receipt; median {:.3} s normal, {:.3} s during V4, ratio {ratio:.3}; slowest during V4 {worst:.3} of the normal median",
+            normal.len(),
+            during.len(),
+            median(normal),
+            median(during)
+        ),
+    );
+
     // ── V11: recovery ──────────────────────────────────────────────────
     let attack = Attack::start(&dir, &stranger, &sources(24), "hold", 20);
     let flood = attack.report();
@@ -1702,11 +1827,185 @@ fn sec01_acceptance() {
         "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5"
             .to_string(),
     );
-    println!("ACCEPT A7: NOT MEASURED | V10 needs a provider in the namespaces");
     println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
     println!("ACCEPT A10: see the negative controls of the pull request");
 
     let failed: Vec<&String> = results.iter().filter(|(_, ok, _)| !ok).map(|(n, _, _)| n).collect();
     let _ = (&mut b, &mut c);
     assert!(failed.is_empty(), "criteria not met: {failed:?}");
+}
+
+// ── A7: compute flows on the producer ───────────────────────────────────
+
+/// The compute client and executor of A7, funded at genesis. TEST KEYS ONLY.
+const COMPUTE_CLIENT: [u8; 32] = [0x64; 32];
+const COMPUTE_EXECUTOR: [u8; 32] = [0x65; 32];
+
+/// A7's compute flows, run inside the producer's namespace by
+/// `sec01_acceptance`. Each is the compute vertical's flow on the chain: a
+/// `ComputeTask` submitted to the producer, discovered with one confirmation
+/// by the reference control plane, executed by the reference worker, its
+/// receipt anchored, read back and checked. The client's transaction is built
+/// here, as the vertical's SDK builds it. It prints one line for each flow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by sec01_acceptance"]
+async fn compute_flows() {
+    use mbongo_compute::chain::{ChainClient, RpcChainClient};
+    use mbongo_compute::clock::{Clock, SystemClock};
+    use mbongo_compute::control_plane::{ControlPlane, ControlPlaneConfig};
+    use mbongo_compute::data_plane::{InMemoryDataPlane, LocalKey};
+    use mbongo_compute::identity::{ExecutorKey, IdSource};
+    let Ok(genesis) = std::env::var("MBONGO_COMPUTE_GENESIS") else {
+        return;
+    };
+    let flows: usize = std::env::var("MBONGO_COMPUTE_FLOWS").unwrap().parse().unwrap();
+    let tag: u8 = std::env::var("MBONGO_COMPUTE_TAG").unwrap().parse().unwrap();
+    let chain_id = Genesis::from_file_bytes(&std::fs::read(genesis).unwrap()).unwrap().chain_id;
+    let chain = RpcChainClient::new("http://127.0.0.1:9944/rpc", "http://127.0.0.1:8080");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut ids = IdSource::new([tag; 32]);
+    let client = LocalKey::from_seed(&COMPUTE_CLIENT);
+    let executor = ExecutorKey::from_seed(&COMPUTE_EXECUTOR);
+    let issuer = LocalKey::from_seed(&[0xC0; 32]);
+    let mut dp = InMemoryDataPlane::new(Arc::clone(&clock), IdSource::new(ids.next("dp")));
+    let mut cp = ControlPlane::new(
+        Arc::clone(&clock),
+        IdSource::new(ids.next("cp")),
+        issuer.clone(),
+        ControlPlaneConfig {
+            lease_secs: 5,
+            session_secs: 300,
+            confirmation_depth: 1,
+            capability_secs: 60,
+        },
+    );
+    // The scan of the blocks before is not part of a flow.
+    cp.observe(&chain).await.unwrap();
+    println!(
+        "COMPUTE start height={}",
+        chain.latest_height().await.unwrap()
+    );
+    for flow in 0..flows {
+        let started = Instant::now();
+        let keys = (&client, &executor, &issuer);
+        let result = compute_flow(&chain, &mut cp, &mut dp, &mut ids, keys, chain_id).await;
+        let secs = started.elapsed().as_secs_f64();
+        match result {
+            Ok(detail) => println!("COMPUTE ok flow={flow} secs={secs:.3} {detail}"),
+            Err(e) => println!("COMPUTE failed flow={flow} secs={secs:.3} {e}"),
+        }
+    }
+}
+
+type ComputeKeys<'a> = (
+    &'a mbongo_compute::data_plane::LocalKey,
+    &'a mbongo_compute::identity::ExecutorKey,
+    &'a mbongo_compute::data_plane::LocalKey,
+);
+
+async fn compute_flow(
+    chain: &mbongo_compute::chain::RpcChainClient,
+    cp: &mut mbongo_compute::control_plane::ControlPlane,
+    dp: &mut mbongo_compute::data_plane::InMemoryDataPlane,
+    ids: &mut mbongo_compute::identity::IdSource,
+    (client, executor, issuer): ComputeKeys<'_>,
+    chain_id: mbongo_core::ChainId,
+) -> Result<String, String> {
+    use mbongo_compute::chain::{find_receipt, scan_tasks, ChainClient};
+    use mbongo_compute::control_plane::TaskState;
+    use mbongo_compute::execution::{
+        reference_input_commitment, reference_output_commitment, ReverseBytesProfile,
+        REVERSE_BYTES_SPEC,
+    };
+    use mbongo_compute::worker::{AttemptOutcome, Worker};
+    let e = |e: &dyn std::fmt::Display| e.to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let late = |what: &str| {
+        if Instant::now() > deadline {
+            Err(format!("no {what} within 60 s"))
+        } else {
+            Ok(())
+        }
+    };
+    let input = format!("A7 private input {}", hex::encode(ids.next("input"))).into_bytes();
+    let mut expected = input.clone();
+    expected.reverse();
+    let input_commitment = reference_input_commitment(&input);
+    let task = ComputeTask {
+        version: mbongo_core::COMPUTE_TASK_VERSION,
+        submitter: client.address(),
+        executor: executor.address(),
+        salt: ids.next("salt"),
+        input_commitment,
+        execution_spec: REVERSE_BYTES_SPEC.to_vec(),
+    };
+    let task_id = task.task_id();
+    let object = dp.store_input(client, task_id, input_commitment, input, 3_600);
+    dp.register_task(client, task_id, executor.address()).map_err(|x| e(&x))?;
+    dp.delegate_issuer(client, task_id, issuer.address()).map_err(|x| e(&x))?;
+    let from = chain.latest_height().await.map_err(|x| e(&x))?;
+    let nonce = chain.account_nonce(&client.address()).await.map_err(|x| e(&x))?;
+    let mut tx = Transaction {
+        tx_type: TransactionType::ComputeTask,
+        sender: client.address(),
+        receiver: Address::zero(),
+        amount: 0,
+        nonce,
+        payload: TransactionPayload::ComputeTask(Box::new(task)),
+        signature: [0; 64],
+    };
+    tx.signature = client.sign(&tx.signing_payload(&chain_id));
+    chain.submit_transaction(&tx).await.map_err(|x| e(&x))?;
+    let task_height = loop {
+        let latest = chain.latest_height().await.map_err(|x| e(&x))?;
+        let seen = scan_tasks(chain, from, latest).await.map_err(|x| e(&x))?;
+        if let Some(t) = seen.iter().find(|t| t.task_id == task_id) {
+            break t.height;
+        }
+        late("block with the task")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    loop {
+        let latest = chain.latest_height().await.map_err(|x| e(&x))?;
+        cp.observe(chain).await.map_err(|x| e(&x))?;
+        let found = cp.task(task_id).is_some_and(|t| t.state == TaskState::Discovered);
+        if found && latest > task_height {
+            break;
+        }
+        late("discovery")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    cp.register_input(task_id, object).map_err(|x| e(&x))?;
+    let profile = Box::new(ReverseBytesProfile);
+    let mut worker = Worker::new(ids, executor.clone(), chain_id, profile);
+    let outcome = worker.run_once(cp, dp, chain).await.map_err(|x| e(&x))?;
+    let AttemptOutcome::Submitted { .. } = outcome else {
+        return Err(format!("the worker did not anchor: {outcome:?}"));
+    };
+    let result = dp.result_ref(task_id, executor.address()).ok_or("no result stored")?;
+    let (anchor_height, receipt) = loop {
+        let latest = chain.latest_height().await.map_err(|x| e(&x))?;
+        if let Some(found) =
+            find_receipt(chain, task_id, task_height, latest).await.map_err(|x| e(&x))?
+        {
+            break found;
+        }
+        late("anchored receipt")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let bound = receipt.executor == executor.address()
+        && receipt.input_commitment == input_commitment
+        && receipt.output_commitment == result.output_commitment
+        && result.output_commitment == reference_output_commitment(&expected)
+        && receipt.metadata.is_empty()
+        && anchor_height > task_height;
+    if !bound {
+        return Err(format!(
+            "the receipt at {anchor_height} is not the bound receipt"
+        ));
+    }
+    cp.observe(chain).await.map_err(|x| e(&x))?;
+    Ok(format!(
+        "task_height={task_height} anchor_height={anchor_height} receipt=bound"
+    ))
 }
