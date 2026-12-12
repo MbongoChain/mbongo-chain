@@ -226,7 +226,7 @@ const MEMPOOL_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_se
 const RPC_AUTHORITY: &str = "rpc_v0.3";
 /// The on-disk schema this binary writes (informational; the storage layer
 /// is the authority and stamps it itself).
-const STORAGE_SCHEMA: u32 = 4;
+const STORAGE_SCHEMA: u32 = 5;
 
 /// Diagnostic builds count every heap allocation (S3 A2.2a, `alloc-stats`).
 #[cfg(feature = "alloc-stats")]

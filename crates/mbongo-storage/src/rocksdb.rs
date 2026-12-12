@@ -1,21 +1,26 @@
 //! RocksDB-backed persistent storage for Mbongo Chain.
 //!
-//! # Storage schema 4 (RFC 0006)
+//! # Storage schema 5 (RFC 0007)
 //!
 //! Column families: `accounts`, `blocks`, `transactions`, `meta`,
-//! `height_index`, `tx_seq_index`, `receipts`, `tasks` (the layout of schema
-//! 3). `meta` holds:
+//! `height_index`, `tx_seq_index`, `receipts`, `tasks` (the layout of
+//! schemas 3 and 4), and `tx_locations`. `meta` holds:
 //!
 //! | Key | Value |
 //! |---|---|
-//! | `schema_version` | `4`, `u32` big-endian |
-//! | `chain_id` | the chain id, 32 raw bytes |
-//! | `genesis_hash` | the hash of block 0, 32 raw bytes |
-//! | `latest_height`, `tx_seq`, `last_included_tx_seq` | as in schema 3 |
+//! | `schema_version` | `5`, `u32` big-endian |
+//! | `chain_id` | the chain id, 32 raw bytes (since schema 4, RFC 0006) |
+//! | `genesis_hash` | the hash of block 0, 32 raw bytes (since schema 4) |
+//! | `latest_height`, `tx_seq`, `last_included_tx_seq` | `u64` big-endian, as in schema 3 |
 //!
 //! The two identity keys are written together, in the genesis batch, with
 //! block 0 and the allocations, and never again. They are the only record of
 //! the chain a directory belongs to.
+//!
+//! `tx_locations` maps a canonical transaction hash (32 bytes) to where it
+//! was applied: height `u64` big-endian, then position `u32` big-endian (12
+//! bytes). An entry is written only in the batch of the block that applies
+//! the transaction (RFC 0007 §3).
 //!
 //! # Opening a directory
 //!
@@ -28,18 +33,24 @@
 //!
 //! | Found | Result |
 //! |---|---|
-//! | no directory, or an empty one | new: created, stamped 4 |
+//! | no directory, or an empty one | new: created, stamped 5 |
 //! | files that are not a database | refused |
 //! | an unknown or a missing column family | refused |
-//! | no stamp, every column family present and empty | creation interrupted before its stamp: stamped 4, then as below |
-//! | stamp 1, 2 or 3, or no stamp with any data | refused |
-//! | stamp above 4, or malformed | refused |
-//! | stamp 4, no identity, nothing but the stamp | creation interrupted before the genesis: resumed |
-//! | stamp 4, no identity, anything else | refused |
-//! | stamp 4, partial or malformed identity | refused |
-//! | stamp 4, identity not matching its block 0 | refused |
-//! | stamp 4, identity of another chain | refused ([`RocksDbStorage::open_chain`]) |
-//! | stamp 4, identity of this chain | reopened |
+//! | no stamp, every column family present and empty | creation interrupted before its stamp: stamped 5, then as below |
+//! | no stamp, the column families of schema 4, any content | an earlier binary's interrupted creation: refused (RFC 0007 §6) |
+//! | stamp 1, 2, 3 or 4, or no stamp with any data | refused |
+//! | stamp above 5, or malformed | refused |
+//! | stamp 5, no identity, nothing but the stamp | creation interrupted before the genesis: resumed |
+//! | stamp 5, no identity, anything else | refused |
+//! | stamp 5, partial or malformed identity | refused |
+//! | stamp 5, identity not matching its block 0 | refused |
+//! | stamp 5, identity of another chain | refused ([`RocksDbStorage::open_chain`]) |
+//! | stamp 5, identity of this chain | reopened |
+//!
+//! A schema-4 directory is refused unchanged (RFC 0007 §6, M1). The binary
+//! is not to be run against an existing schema-4 directory whose data must be
+//! kept: that activation waits for the owner's decision on external schema-4
+//! data.
 //!
 //! After the read-write open, which takes RocksDB's exclusive `LOCK`, the same
 //! classification runs again on the locked database, and the open is refused
@@ -49,14 +60,16 @@ use std::path::Path;
 
 use parity_scale_codec::{Decode, Encode};
 use rocksdb::{
-    ColumnFamilyDescriptor, IteratorMode, Options, WriteBatchWithTransaction, WriteOptions, DB,
+    AsColumnFamilyRef, ColumnFamilyDescriptor, IteratorMode, Options, WriteBatchWithTransaction,
+    WriteOptions, DB,
 };
 
 use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
-    check_identity_write, hex_of, identity_from, BatchOp, ChainIdentity, Durability, Storage,
-    StorageError, CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    check_identity_write, decode_hash, decode_tx_location, encode_tx_location, hex_of,
+    identity_from, u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError,
+    CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// Column family name for account state.
@@ -76,18 +89,28 @@ const CF_RECEIPTS: &str = "receipts";
 /// Column family name for committed compute tasks (task id → opaque
 /// bytes), RFC 0005 §4.
 const CF_TASKS: &str = "tasks";
+/// Column family name for transaction locations (transaction hash →
+/// height `u64` big-endian ‖ position `u32` big-endian), RFC 0007 §3.
+const CF_TX_LOCATIONS: &str = "tx_locations";
 
 /// Meta key holding the on-disk schema version (`u32`, big-endian).
 const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
-/// Current on-disk schema version: 4 (RFC 0006). Versions 1 (v0.2, no
-/// `schema_version` key), 2 (v0.3) and 3 (v0.4) are refused, never
-/// migrated.
+/// Meta key of the highest indexed block height (`u64`, big-endian); absent
+/// before any block after the genesis.
+const LATEST_HEIGHT_KEY: &[u8] = b"latest_height";
+/// Meta key of the transaction sequence counter (`u64`, big-endian).
+const TX_SEQ_KEY: &[u8] = b"tx_seq";
+/// Meta key of the last sequence included in a block (`u64`, big-endian).
+const LAST_INCLUDED_TX_SEQ_KEY: &[u8] = b"last_included_tx_seq";
+/// Current on-disk schema version: 5 (RFC 0007). Versions 1 (v0.2, no
+/// `schema_version` key), 2 (v0.3), 3 (v0.4) and 4 (RFC 0006) are refused,
+/// never migrated.
 ///
 /// Crate-private: no production consumer outside this crate needs it.
-pub(crate) const SCHEMA_VERSION_CURRENT: u32 = 4;
+pub(crate) const SCHEMA_VERSION_CURRENT: u32 = 5;
 
-/// The column families of schema 4, `default` included: exactly these.
-const KNOWN_CFS: [&str; 9] = [
+/// The column families of schema 5, `default` included: exactly these.
+const KNOWN_CFS: [&str; 10] = [
     "default",
     CF_ACCOUNTS,
     CF_BLOCKS,
@@ -97,6 +120,7 @@ const KNOWN_CFS: [&str; 9] = [
     CF_TX_SEQ_INDEX,
     CF_RECEIPTS,
     CF_TASKS,
+    CF_TX_LOCATIONS,
 ];
 
 /// How [`RocksDbStorage::open_chain`] found the directory.
@@ -132,13 +156,13 @@ enum Found {
     Nothing,
     /// Every column family, all empty, no stamp.
     Unstamped,
-    /// Stamp 4 and nothing else.
+    /// The current stamp and nothing else.
     StampedEmpty,
-    /// Stamp 4 and a whole identity, consistent with block 0.
+    /// The current stamp and a whole identity, consistent with block 0.
     Chain(ChainIdentity),
 }
 
-/// Persistent storage backed by RocksDB, storage schema 4.
+/// Persistent storage backed by RocksDB, storage schema 5.
 pub struct RocksDbStorage {
     db: DB,
     /// The options the database was opened with. Kept so that a test store
@@ -278,6 +302,50 @@ impl RocksDbStorage {
     }
 }
 
+/// Test diagnostics (EXP-4B1, decisions D3 and D5). Not part of [`Storage`],
+/// and compiled only for tests or with the `test-diagnostics` feature.
+#[cfg(any(test, feature = "test-diagnostics"))]
+impl RocksDbStorage {
+    /// Every entry of the `tx_locations` column family, as stored: raw key
+    /// bytes to raw value bytes, ordered by key.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] on database failure.
+    pub fn tx_location_entries(
+        &self,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, StorageError> {
+        let cf = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
+        self.db
+            .iterator_cf(&cf, IteratorMode::Start)
+            .map(|entry| {
+                entry.map(|(k, v)| (k.to_vec(), v.to_vec())).map_err(|_| StorageError::Database)
+            })
+            .collect()
+    }
+
+    /// The bytes stored for the block `hash`, undecoded. The production read
+    /// of stored block bytes belongs to EXP-4B2 (RFC 0007 §4.2, step 5).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] on database failure.
+    pub fn raw_block_bytes(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StorageError> {
+        let cf = self.db.cf_handle(CF_BLOCKS).ok_or(StorageError::Database)?;
+        self.db.get_cf(&cf, hash.0).map_err(|_| StorageError::Database)
+    }
+}
+
+impl RocksDbStorage {
+    /// The `u64` counter of `meta` under `key`: absent is 0, present and 8
+    /// bytes is its value, anything else is [`StorageError::Serialization`]
+    /// (RFC 0007 review finding R-1).
+    fn meta_u64(&self, cf_meta: &impl AsColumnFamilyRef, key: &[u8]) -> Result<u64, StorageError> {
+        let value = self.db.get_pinned_cf(cf_meta, key).map_err(|_| StorageError::Database)?;
+        u64_or_zero(value.as_deref())
+    }
+}
+
 fn refuse_other_chain(
     stored: &ChainIdentity,
     expected: &ChainIdentity,
@@ -329,19 +397,35 @@ fn inspect(path: &Path) -> Result<Found, StorageError> {
     }
     let db = DB::open_cf_for_read_only(&Options::default(), path, &existing, false)
         .map_err(|_| StorageError::Database)?;
-    let missing = KNOWN_CFS.iter().find(|cf| !existing.iter().any(|e| e == *cf));
-    match (read_schema_version(&db)?, missing) {
-        // Interrupted before the stamp: the layout of schema 4, all empty.
+    let missing: Vec<&str> = KNOWN_CFS
+        .iter()
+        .copied()
+        .filter(|cf| !existing.iter().any(|e| e == cf))
+        .collect();
+    // Exactly the column families of schemas 3 and 4: every current one but
+    // `tx_locations`. Unknown ones were refused above.
+    let older_layout = missing == [CF_TX_LOCATIONS];
+    match (read_schema_version(&db)?, missing.first()) {
+        // Interrupted before the stamp: the layout of schema 5, all empty.
         (None, None) if only_stamp_or_nothing(&db, None)? => Ok(Found::Unstamped),
-        (None, _) => Err(StorageError::Schema(
-            "storage schema 1 (no schema_version): written by v0.2; schemas below 4 are \
-             refused, not migrated. Start from an empty directory; this one was not changed"
-                .to_string(),
-        )),
-        (Some(v), _) if v < SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
-            "storage schema {v}: written by an earlier version; schemas below \
+        // The layout of schema 4 with no stamp: a creation by an earlier
+        // binary, interrupted before its stamp (RFC 0007 §6, M1). Never
+        // taken for an empty schema-5 directory, whatever it holds.
+        (None, _) if older_layout => Err(StorageError::Schema(format!(
+            "the column families of storage schema 4 and no schema_version: a creation by an \
+             earlier binary, interrupted before its stamp. This binary writes storage schema \
+             {SCHEMA_VERSION_CURRENT} (RFC 0007); earlier schemas are refused, not migrated. \
+             Start from an empty directory; this one was not changed"
+        ))),
+        (None, _) => Err(StorageError::Schema(format!(
+            "storage schema 1 (no schema_version): written by v0.2; schemas below \
              {SCHEMA_VERSION_CURRENT} are refused, not migrated. Start from an empty directory; \
              this one was not changed"
+        ))),
+        (Some(v), _) if v < SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
+            "storage schema {v}: written by an earlier version. This binary writes storage \
+             schema {SCHEMA_VERSION_CURRENT} (RFC 0007); earlier schemas are refused, not \
+             migrated. Start from an empty directory; this one was not changed"
         ))),
         (Some(v), _) if v > SCHEMA_VERSION_CURRENT => Err(StorageError::Schema(format!(
             "storage schema {v} is newer than supported version {SCHEMA_VERSION_CURRENT}"
@@ -353,7 +437,7 @@ fn inspect(path: &Path) -> Result<Found, StorageError> {
     }
 }
 
-/// The decision on an open database of the schema-4 layout.
+/// The decision on an open database of the current layout.
 fn classify(db: &DB) -> Result<Found, StorageError> {
     match read_schema_version(db)? {
         None if only_stamp_or_nothing(db, None)? => Ok(Found::Unstamped),
@@ -369,9 +453,9 @@ fn classify(db: &DB) -> Result<Found, StorageError> {
                 Ok(Found::Chain(identity))
             }
         },
-        _ => Err(StorageError::Schema(
-            "the database is not a schema-4 database".to_string(),
-        )),
+        _ => Err(StorageError::Schema(format!(
+            "the database is not a schema-{SCHEMA_VERSION_CURRENT} database"
+        ))),
     }
 }
 
@@ -515,37 +599,28 @@ impl Storage for RocksDbStorage {
     fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, StorageError> {
         let cf = self.db.cf_handle(CF_HEIGHT_INDEX).ok_or(StorageError::Database)?;
         let key = height.to_be_bytes();
-        let hash_bytes = match self.db.get_cf(&cf, key).map_err(|_| StorageError::Database)? {
-            Some(b) => b,
-            None => return Ok(None),
+        let Some(hash_bytes) =
+            self.db.get_pinned_cf(&cf, key).map_err(|_| StorageError::Database)?
+        else {
+            return Ok(None);
         };
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&hash_bytes);
-        let hash = Hash(arr);
+        let hash = decode_hash(&hash_bytes)?;
         self.get_block(&hash)
     }
 
     fn put_block_height_index(&self, height: u64, hash: Hash) -> Result<(), StorageError> {
         let cf_idx = self.db.cf_handle(CF_HEIGHT_INDEX).ok_or(StorageError::Database)?;
+        let cf_meta = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
+        // Read first: a malformed latest_height fails before anything is
+        // written.
+        let current = self.meta_u64(&cf_meta, LATEST_HEIGHT_KEY)?;
         self.db
             .put_cf(&cf_idx, height.to_be_bytes(), hash.0)
             .map_err(|_| StorageError::Database)?;
-
         // Update latest height if this height is greater.
-        let cf_meta = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        let current = self
-            .db
-            .get_cf(&cf_meta, b"latest_height")
-            .map_err(|_| StorageError::Database)?
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
         if height > current {
             self.db
-                .put_cf(&cf_meta, b"latest_height", height.to_be_bytes())
+                .put_cf(&cf_meta, LATEST_HEIGHT_KEY, height.to_be_bytes())
                 .map_err(|_| StorageError::Database)?;
         }
         Ok(())
@@ -553,31 +628,15 @@ impl Storage for RocksDbStorage {
 
     fn get_latest_height(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        match self.db.get_cf(&cf, b"latest_height").map_err(|_| StorageError::Database)? {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        self.meta_u64(&cf, LATEST_HEIGHT_KEY)
     }
 
     fn next_tx_seq(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        let current = self
-            .db
-            .get_cf(&cf, b"tx_seq")
-            .map_err(|_| StorageError::Database)?
-            .map(|b| {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                u64::from_be_bytes(arr)
-            })
-            .unwrap_or(0);
+        let current = self.meta_u64(&cf, TX_SEQ_KEY)?;
         let next = current + 1;
         self.db
-            .put_cf(&cf, b"tx_seq", next.to_be_bytes())
+            .put_cf(&cf, TX_SEQ_KEY, next.to_be_bytes())
             .map_err(|_| StorageError::Database)?;
         Ok(next)
     }
@@ -591,36 +650,22 @@ impl Storage for RocksDbStorage {
 
     fn get_tx_hash_by_seq(&self, seq: u64) -> Result<Option<Hash>, StorageError> {
         let cf = self.db.cf_handle(CF_TX_SEQ_INDEX).ok_or(StorageError::Database)?;
-        match self.db.get_cf(&cf, seq.to_be_bytes()).map_err(|_| StorageError::Database)? {
-            Some(b) => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&b);
-                Ok(Some(Hash(arr)))
-            }
-            None => Ok(None),
-        }
+        self.db
+            .get_pinned_cf(&cf, seq.to_be_bytes())
+            .map_err(|_| StorageError::Database)?
+            .map(|bytes| decode_hash(&bytes))
+            .transpose()
     }
 
     fn get_last_included_tx_seq(&self) -> Result<u64, StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
-        match self
-            .db
-            .get_cf(&cf, b"last_included_tx_seq")
-            .map_err(|_| StorageError::Database)?
-        {
-            Some(b) => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                Ok(u64::from_be_bytes(arr))
-            }
-            None => Ok(0),
-        }
+        self.meta_u64(&cf, LAST_INCLUDED_TX_SEQ_KEY)
     }
 
     fn set_last_included_tx_seq(&self, seq: u64) -> Result<(), StorageError> {
         let cf = self.db.cf_handle(CF_META).ok_or(StorageError::Database)?;
         self.db
-            .put_cf(&cf, b"last_included_tx_seq", seq.to_be_bytes())
+            .put_cf(&cf, LAST_INCLUDED_TX_SEQ_KEY, seq.to_be_bytes())
             .map_err(|_| StorageError::Database)
     }
 
@@ -652,6 +697,15 @@ impl Storage for RocksDbStorage {
         self.db.get_cf(&cf, task_id).map_err(|_| StorageError::Database)
     }
 
+    fn get_tx_location(&self, hash: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
+        let cf = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
+        self.db
+            .get_pinned_cf(&cf, hash.0)
+            .map_err(|_| StorageError::Database)?
+            .map(|bytes| decode_tx_location(&bytes))
+            .transpose()
+    }
+
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         chain_identity_of(&self.db)
     }
@@ -679,6 +733,7 @@ impl Storage for RocksDbStorage {
         let cf_tx_seq_index = self.db.cf_handle(CF_TX_SEQ_INDEX).ok_or(StorageError::Database)?;
         let cf_receipts = self.db.cf_handle(CF_RECEIPTS).ok_or(StorageError::Database)?;
         let cf_tasks = self.db.cf_handle(CF_TASKS).ok_or(StorageError::Database)?;
+        let cf_tx_locations = self.db.cf_handle(CF_TX_LOCATIONS).ok_or(StorageError::Database)?;
 
         let mut batch = WriteBatchWithTransaction::<false>::default();
 
@@ -707,10 +762,10 @@ impl Storage for RocksDbStorage {
                     batch.put_cf(&cf_tx_seq_index, seq.to_be_bytes(), hash.0);
                 }
                 BatchOp::SetTxSeq(seq) => {
-                    batch.put_cf(&cf_meta, b"tx_seq", seq.to_be_bytes());
+                    batch.put_cf(&cf_meta, TX_SEQ_KEY, seq.to_be_bytes());
                 }
                 BatchOp::SetLastIncludedTxSeq(seq) => {
-                    batch.put_cf(&cf_meta, b"last_included_tx_seq", seq.to_be_bytes());
+                    batch.put_cf(&cf_meta, LAST_INCLUDED_TX_SEQ_KEY, seq.to_be_bytes());
                 }
                 BatchOp::PutReceipt(task_id, bytes) => {
                     batch.put_cf(&cf_receipts, task_id, bytes);
@@ -722,23 +777,25 @@ impl Storage for RocksDbStorage {
                     batch.put_cf(&cf_meta, CHAIN_ID_KEY, identity.chain_id.0);
                     batch.put_cf(&cf_meta, GENESIS_HASH_KEY, identity.genesis_hash.0);
                 }
+                BatchOp::PutTxLocation(hash, height, position) => {
+                    batch.put_cf(
+                        &cf_tx_locations,
+                        hash.0,
+                        encode_tx_location(height, position),
+                    );
+                }
             }
         }
 
-        // Update latest_height if any height index entries were written.
+        // Update latest_height if any height index entries were written:
+        // raised, never lowered. The read is outside the batch, which is
+        // sound only with one writer at a time (the node's writer lock; RFC
+        // 0007 review finding R-3). A malformed stored value fails the whole
+        // batch before anything is written.
         if let Some(height) = max_height {
-            let current = self
-                .db
-                .get_cf(&cf_meta, b"latest_height")
-                .map_err(|_| StorageError::Database)?
-                .map(|b| {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(&b);
-                    u64::from_be_bytes(arr)
-                })
-                .unwrap_or(0);
+            let current = self.meta_u64(&cf_meta, LATEST_HEIGHT_KEY)?;
             if height > current {
-                batch.put_cf(&cf_meta, b"latest_height", height.to_be_bytes());
+                batch.put_cf(&cf_meta, LATEST_HEIGHT_KEY, height.to_be_bytes());
             }
         }
 

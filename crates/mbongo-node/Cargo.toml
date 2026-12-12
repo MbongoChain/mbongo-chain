@@ -87,6 +87,9 @@ path = "src/bin/compute_vertical.rs"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Test diagnostics of the transaction location index (EXP-4B1, decision D3):
+# full-content parity between stores, in tests only.
+mbongo-storage = { path = "../mbongo-storage", features = ["test-diagnostics"] }
 reqwest = { workspace = true }
 # Writes a data directory in the block format before S1-7, to test that it
 # is refused (genesis_dir tests).
