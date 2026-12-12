@@ -278,7 +278,35 @@ What it would change for an operator:
 
 **Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
 was sent. **Followers behind one address share its 4 places,** so two that connect at the same moment can be refused
-once. The firewall remains the protection against hostile addresses. Its measured results will be in its pull request.
+once.
+
+**Measured in #316, isolated networks on one machine (not separate hosts):**
+
+| Situation | Result |
+|---|---|
+| A connected follower, 1 to 24 hostile sources | Forwarding goes on: every transaction admitted |
+| A follower that restarts, firewall rule in place, 64 hostile sources outside it | Back in milliseconds |
+| **No firewall rule, 24 hostile sources:** a follower that restarts | Back after 8 ms to 9.3 s, depending on the run |
+| **No firewall rule, 24 hostile sources:** a follower that starts | 3 s, 6 s, and **never within 30 s** in one run |
+
+**So the firewall decides whether a follower can come back.** Without the rule, or with a rule that lets the wrong
+addresses in, anyone who reaches the forward port can keep followers from starting or reconnecting, for as long as
+they keep at it. Followers already connected keep forwarding. Blocks go on either way. A host that the rule lets in
+and that turns hostile holds at most 4 places before authentication; the listener has 48.
+
+**Deployment check, before relying on it:**
+
+1. On the producer, the rule is there: `nft list ruleset` on Linux, or the Windows firewall rule for the forward
+   port. It lets in the followers' addresses only.
+2. From a machine that is not a follower, a connection to the forward port fails: `nc -vz -w 3 <producer> <port>`
+   must time out or be refused.
+3. From each follower, the same command connects, and `GET /status` on the follower shows `accepts_transactions`
+   true and forwards counted as `accepted` after a test transaction.
+4. On Windows, section 3.5's check of the key, configuration and list files.
+
+**Recovery:** a follower that cannot reconnect while the producer runs: check the rule first, then the list, then
+restart the follower. Transactions it reported as `not_delivered` were not admitted and can be sent again;
+`outcome_unknown` ones follow section 6.
 
 ## 12. Reporting a security problem
 
