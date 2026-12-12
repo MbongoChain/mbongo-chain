@@ -284,7 +284,7 @@ jobs:
   forward-isolated:
     name: Mbongo Forwarding, isolated networks (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 200
 
     steps:
       - name: Checkout repository
@@ -318,12 +318,29 @@ jobs:
       - name: Build for the acceptance measurements
         run: cargo test -p mbongo-node --test forward_netns --locked --release --no-run
 
+      # A1 compares V1 with the node before SEC-01: the #309 candidate.
+      - name: Build the node before SEC-01, for A1
+        run: |
+          git fetch --no-tags --depth=1 origin 1d3b9d01299dff7167f98d135a538ba7fc454b19
+          git worktree add "$RUNNER_TEMP/before-sec01" 1d3b9d01299dff7167f98d135a538ba7fc454b19
+          cargo build --release --locked -p mbongo-node \
+            --manifest-path "$RUNNER_TEMP/before-sec01/Cargo.toml" --target-dir "$RUNNER_TEMP/before-target"
+
       - name: SEC-01 acceptance
         run: |
           # 24 sources of 64 connections each need more than the default
           # 1024 open files.
-          # All three run, whatever the first gives: each is evidence.
+          # A1's baseline: V1 on the node before SEC-01, three times.
           failed=0
+          for run in 1 2 3; do
+            echo "=== A1 baseline, the node before SEC-01, run $run of 3 ==="
+            sudo -E env "PATH=$PATH" MBONGO_NODE_BIN="$RUNNER_TEMP/before-target/release/mbongo-node" \
+              MBONGO_A1_OUT="$RUNNER_TEMP/a1-baseline.jsonl" bash -c 'ulimit -n 65536 && exec cargo test \
+              -p mbongo-node --test forward_netns --locked --release -- --ignored --exact sec01_acceptance \
+              --nocapture' || { echo "=== A1 baseline run $run FAILED ==="; failed=1; }
+          done
+          export MBONGO_A1_BASELINE="$RUNNER_TEMP/a1-baseline.jsonl"
+          # All three run, whatever the first gives: each is evidence.
           for run in 1 2 3; do
             echo "=== SEC-01 acceptance, run $run of 3 ==="
             sudo -E env "PATH=$PATH" bash -c 'ulimit -n 65536 && exec cargo test -p mbongo-node \

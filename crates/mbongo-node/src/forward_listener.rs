@@ -41,6 +41,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,15 @@ pub struct Limits {
     /// until a read completes. A stalled disk then stops forwarding rather
     /// than keep a withdrawn node in.
     pub list_stale: Duration,
+    /// Once a node is seen to be no longer authorized, the longest its open
+    /// connections live: a request already answered may finish being sent in
+    /// that time. Past it the connection is dropped, and a follower whose
+    /// answer it held learns nothing, an unknown outcome.
+    pub close_grace: Duration,
+    /// Longest time a write to an established connection may make no
+    /// progress, a follower that does not read its answers for instance. The
+    /// connection is then dropped.
+    pub write_stall: Duration,
 }
 
 impl Default for Limits {
@@ -121,6 +131,8 @@ impl Default for Limits {
             max_age: Duration::from_secs(600),
             list_poll: Duration::from_millis(250),
             list_stale: Duration::from_secs(1),
+            close_grace: Duration::from_millis(250),
+            write_stall: Duration::from_secs(5),
         }
     }
 }
@@ -130,7 +142,18 @@ impl Limits {
     pub fn connections(&self) -> usize {
         self.pending + self.established
     }
+
+    /// The longest an established connection lives, whatever happens on it:
+    /// its age, then one request and one answer more.
+    pub fn lifetime(&self) -> Duration {
+        self.max_age + self.request + self.write_stall
+    }
 }
+
+/// A pending place is given back by `handshake` after its connection was
+/// accepted. The work it covers stops this much earlier, so that its release,
+/// which follows, is within that time (A4).
+const RELEASE_MARGIN: Duration = Duration::from_millis(50);
 
 /// How many of something each key holds, up to a limit. A key that holds
 /// nothing takes no room.
@@ -186,13 +209,14 @@ struct Shared<B> {
     pending_sources: Slots<SourceKey>,
     established: Slots<()>,
     followers: Slots<Fingerprint>,
-    /// The list, as the file last held it, or why it could not be read.
-    list: watch::Receiver<Arc<Result<Followers, String>>>,
-    /// When the last read of the list ended, well or not.
-    read_at: Arc<Mutex<Instant>>,
+    /// The list as last read, with the time of that read.
+    list: watch::Receiver<Arc<ListSnapshot>>,
     /// Judges a certificate again at each request, with the handshake's clock.
     verifier: Arc<dyn ClientCertVerifier>,
     clock: Arc<dyn TimeProvider>,
+    /// The longest a pending place was held since it was last reported, in
+    /// microseconds.
+    longest_pending: Arc<AtomicU64>,
     notes: Notes,
 }
 
@@ -206,15 +230,12 @@ pub async fn run<B: RpcBackend>(
     let acceptor = TlsAcceptor::from(Arc::clone(&config.tls));
     let path = config.path.clone();
     let mut rate = RateLimiter::new(limits.rate, Instant::now());
-    let first = read_list(path.clone()).await;
-    let read_at = Arc::new(Mutex::new(Instant::now()));
+    let first = ListSnapshot {
+        list: read_list(path.clone()).await,
+        read_at: Instant::now(),
+    };
     let (changes, list) = watch::channel(Arc::new(first));
-    tokio::spawn(watch_list(
-        path,
-        limits.list_poll,
-        changes,
-        Arc::clone(&read_at),
-    ));
+    tokio::spawn(watch_list(path, limits.list_poll, changes));
     let shared = Arc::new(Shared {
         limits,
         backend,
@@ -223,11 +244,12 @@ pub async fn run<B: RpcBackend>(
         established: Slots::new(limits.established),
         followers: Slots::new(limits.per_follower),
         list,
-        read_at,
         verifier: Arc::clone(&config.verifier),
         clock: Arc::clone(&config.tls.time_provider),
+        longest_pending: Arc::default(),
         notes: Notes::default(),
     });
+    tokio::spawn(report_pending(Arc::downgrade(&shared.longest_pending)));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -258,9 +280,14 @@ pub async fn run<B: RpcBackend>(
             );
             continue;
         };
+        let pending = PendingPlace {
+            _places: (all, one),
+            accepted,
+            longest: Arc::clone(&shared.longest_pending),
+        };
         let (shared, acceptor) = (Arc::clone(&shared), acceptor.clone());
         tokio::spawn(async move {
-            serve(&shared, &acceptor, stream, from, accepted, (all, one)).await;
+            serve(&shared, &acceptor, stream, from, accepted, pending).await;
         });
     }
 }
@@ -271,31 +298,85 @@ async fn read_list(path: std::path::PathBuf) -> Result<Followers, String> {
     read.unwrap_or_else(|e| Err(e.to_string()))
 }
 
-/// Reads the list at `path` every `poll`, and publishes it when it changes.
-/// Nothing waits on the file but this task, and it reads once at a time, so
-/// one read is the most work a slow disk can hold. Past `list_stale` without a
-/// read, no node is accepted: see [`listed`].
+/// The list as one read gave it, or why it gave none, and when that read
+/// ended. One value, replaced whole: a request never sees the time of one read
+/// with the list of another (MB-309-03).
+#[derive(Debug)]
+struct ListSnapshot {
+    list: Result<Followers, String>,
+    read_at: Instant,
+}
+
+/// Reads the list at `path` every `poll`. Nothing waits on the file but this
+/// task, and it reads once at a time, so one read is the most work a slow disk
+/// can hold. Past `list_stale` without a read, no node is accepted: see
+/// [`listed`].
 async fn watch_list(
     path: std::path::PathBuf,
     poll: Duration,
-    changes: watch::Sender<Arc<Result<Followers, String>>>,
-    read_at: Arc<Mutex<Instant>>,
+    changes: watch::Sender<Arc<ListSnapshot>>,
 ) {
     while !changes.is_closed() {
         sleep(poll).await;
         let now = read_list(path.clone()).await;
-        *read_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-        changes.send_if_modified(|list| {
-            let changed = **list != now;
-            if changed {
-                *list = Arc::new(now);
-            }
-            changed
-        });
+        publish(&changes, now, Instant::now());
     }
 }
 
-type Pending = (Slot<()>, Slot<SourceKey>);
+/// Publishes one read. The snapshot is always replaced, so that its time is
+/// fresh, and watchers are woken only when the list itself changed, a
+/// withdrawal for instance. Returns whether they were.
+fn publish(
+    changes: &watch::Sender<Arc<ListSnapshot>>,
+    list: Result<Followers, String>,
+    read_at: Instant,
+) -> bool {
+    let changed = changes.send_if_modified(|last| {
+        let changed = last.list != list;
+        *last = Arc::new(ListSnapshot { list, read_at });
+        changed
+    });
+    if changed {
+        log::debug!(
+            "forwarding: a changed list was read, at {} ms since the Unix epoch",
+            epoch_ms()
+        );
+    }
+    changed
+}
+
+/// A connection's places before authorization, in all and for its source.
+/// Dropped, it gives them back, and records how long it held them.
+struct PendingPlace {
+    _places: (Slot<()>, Slot<SourceKey>),
+    accepted: Instant,
+    longest: Arc<AtomicU64>,
+}
+
+impl Drop for PendingPlace {
+    fn drop(&mut self) {
+        let held = u64::try_from(self.accepted.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.longest.fetch_max(held, Ordering::Relaxed);
+    }
+}
+
+/// Every 10 s, at debug level, the longest a pending place was held in that
+/// time, as the producer measured it: the evidence for A4.
+async fn report_pending(longest: std::sync::Weak<AtomicU64>) {
+    loop {
+        sleep(Duration::from_secs(10)).await;
+        let Some(longest) = longest.upgrade() else {
+            return;
+        };
+        let held = longest.swap(0, Ordering::Relaxed);
+        if held > 0 {
+            log::debug!(
+                "forwarding: longest hold of a pending place in the last 10 s: {:.3} ms",
+                held as f64 / 1000.0
+            );
+        }
+    }
+}
 
 /// One connection, from its handshake to its end.
 async fn serve<B: RpcBackend>(
@@ -304,7 +385,7 @@ async fn serve<B: RpcBackend>(
     stream: TcpStream,
     from: IpAddr,
     accepted: Instant,
-    pending: Pending,
+    pending: PendingPlace,
 ) {
     let notes = &shared.notes;
     let limits = &shared.limits;
@@ -316,7 +397,8 @@ async fn serve<B: RpcBackend>(
     ) {
         return notes.warn("forwarding: no handshake began", &from.to_string());
     }
-    let deadline = tokio::time::Instant::from_std(accepted + limits.handshake);
+    let deadline =
+        tokio::time::Instant::from_std(accepted + limits.handshake.saturating_sub(RELEASE_MARGIN));
     let tls = match timeout_at(deadline, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => return notes.warn("forwarding: handshake refused", &format!("{from}: {e}")),
@@ -368,7 +450,8 @@ async fn serve<B: RpcBackend>(
         );
         let connection =
             builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
-        let _ = timeout(limits.handshake, connection).await;
+        // Within the same time as the handshake, counted from acceptance.
+        let _ = timeout_at(deadline, connection).await;
         drop(pending);
         return;
     };
@@ -386,16 +469,21 @@ async fn serve<B: RpcBackend>(
         Arc::clone(&abort),
         Arc::clone(&last),
     );
-    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+    let io = TokioIo::new(Stalled::new(tls, limits.write_stall));
+    let connection = builder.serve_connection(io, TowerToHyperService::new(router));
     tokio::pin!(connection);
     let age = sleep(limits.max_age);
     tokio::pin!(age);
+    let end = sleep(limits.lifetime());
+    tokio::pin!(end);
     let mut list_changed = shared.list.clone();
     list_changed.borrow_and_update();
+    let mut check = tokio::time::interval(limits.list_poll);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut closing: Option<tokio::time::Instant> = None;
     loop {
-        let grace = closing.unwrap_or_else(|| tokio::time::Instant::now() + limits.max_age);
-        tokio::select! {
+        let grace = closing.unwrap_or_else(|| tokio::time::Instant::now() + limits.lifetime());
+        let revoked = tokio::select! {
             _ = &mut connection => return,
             // A request took too long: the follower cannot be told what
             // happened, so it is told nothing.
@@ -406,17 +494,126 @@ async fn serve<B: RpcBackend>(
                 // Said in the next answer. Until then the connection serves as
                 // before, and the idle limit ends one that stays unused.
                 last.store(true, std::sync::atomic::Ordering::SeqCst);
+                false
             }
+            () = &mut end => {
+                return notes.warn("forwarding: a connection reached its longest life", &from.to_string());
+            }
+            // A withdrawal wakes this at once. A stale list and an expired
+            // certificate are seen at the next check.
             changed = list_changed.changed(), if closing.is_none() => {
-                if changed.is_err() || listed(shared, fingerprint).is_none() {
-                    connection.as_mut().graceful_shutdown();
-                    closing = Some(tokio::time::Instant::now() + limits.request);
-                }
+                changed.is_err() || !authorized(shared, fingerprint, &chain)
             }
+            _ = check.tick(), if closing.is_none() => !authorized(shared, fingerprint, &chain),
+            // Whatever its answers are doing: the follower learns nothing more.
             () = tokio::time::sleep_until(grace), if closing.is_some() => {
-                return notes.warn("forwarding: a request took too long", &from.to_string());
+                log::debug!("forwarding: dropped a connection of a node no longer authorized, at {} ms since the Unix epoch", epoch_ms());
+                return;
             }
+        };
+        if revoked {
+            log::debug!("forwarding: closing a connection of a node no longer authorized, at {} ms since the Unix epoch", epoch_ms());
+            connection.as_mut().graceful_shutdown();
+            closing = Some(tokio::time::Instant::now() + limits.close_grace);
         }
+    }
+}
+
+fn epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// An established connection's stream, whose writes must make progress within
+/// `stall` (MB-316-01). A follower that stops reading its answers cannot hold
+/// its place: the write fails, the connection ends, and a follower whose
+/// answer was lost learns nothing, an unknown outcome.
+struct Stalled<T> {
+    inner: T,
+    stall: Duration,
+    waiting: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> Stalled<T> {
+    fn new(inner: T, stall: Duration) -> Self {
+        Self {
+            inner,
+            stall,
+            waiting: None,
+        }
+    }
+
+    /// After a write that could not proceed: an error once it has waited
+    /// `stall`, else wait.
+    fn stalled<R>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<R>> {
+        use std::future::Future;
+        let stall = self.stall;
+        let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(stall)));
+        match waiting.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the follower did not read its answer in time",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn progress<R>(
+        &mut self,
+        polled: std::task::Poll<std::io::Result<R>>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<R>> {
+        match polled {
+            std::task::Poll::Ready(done) => {
+                self.waiting = None;
+                std::task::Poll::Ready(done)
+            }
+            std::task::Poll::Pending => self.stalled(cx),
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Stalled<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Stalled<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.progress(polled, cx)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        this.progress(polled, cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.progress(polled, cx)
     }
 }
 
@@ -448,17 +645,14 @@ fn authorized<B: RpcBackend>(
 /// The name of the node that holds this certificate, by the list as it was
 /// last read. An unreadable list, or one not read in time, names no one.
 fn listed<B: RpcBackend>(shared: &Shared<B>, certificate: Fingerprint) -> Option<String> {
-    let read_at = *shared.read_at.lock().unwrap_or_else(PoisonError::into_inner);
-    if read_at.elapsed() > shared.limits.list_stale {
+    let snapshot = Arc::clone(&shared.list.borrow());
+    let since = snapshot.read_at.elapsed();
+    if since > shared.limits.list_stale {
         let kind = "forwarding: NO NODE IS ACCEPTED, the list has not been read in time";
-        shared.notes.warn(
-            kind,
-            &format!("{:?} since the last read", read_at.elapsed()),
-        );
+        shared.notes.warn(kind, &format!("{since:?} since the last read"));
         return None;
     }
-    let list = Arc::clone(&shared.list.borrow());
-    match &*list {
+    match &snapshot.list {
         Ok(list) => list.name_of(certificate).map(str::to_owned),
         Err(e) => {
             let kind = "forwarding: NO NODE IS ACCEPTED, the list cannot be read";

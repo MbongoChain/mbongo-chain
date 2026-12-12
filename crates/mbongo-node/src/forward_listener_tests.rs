@@ -1075,11 +1075,15 @@ async fn requests_on_one_connection_are_answered_in_order() {
 }
 
 /// A request whose body is still arriving when the follower is withdrawn is
-/// refused: closing the connection lets that request end, and its check, made
-/// once the body is complete, is the one that counts.
+/// refused by its own check, made once the body is complete. The connection's
+/// closing would end it first; a long grace leaves this check alone to judge.
 #[tokio::test]
 async fn a_request_that_ends_after_a_withdrawal_is_refused() {
-    let s = setup(&["follower-a"], Limits::default()).await;
+    let limits = Limits {
+        close_grace: Duration::from_secs(20),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
     let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
     let body = request("submit_transaction", &json!(transfer(1, 0).0)).to_string();
     let (start, end) = body.split_at(body.len() / 2);
@@ -1786,4 +1790,196 @@ async fn a_connection_past_its_age_says_so_in_its_next_answer() {
         "{answer}"
     );
     assert_eq!(s.producer.submissions(), 2);
+}
+
+/// A5, MB-309-02. A withdrawn follower's connection is dropped within
+/// `close_grace` of the listener reading the change, even with a request
+/// that never completes on it. Nothing of that request is admitted.
+#[tokio::test]
+async fn a_withdrawal_drops_a_connection_whose_request_never_ends() {
+    let s = setup(&["follower-a"], Limits::default()).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let body = request("submit_transaction", &json!(transfer(1, 0).0)).to_string();
+    let head = format!(
+        "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all((head + &body[..body.len() / 2]).as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    s.relist(&["follower-b"]).await;
+    // Read by now; the grace is 250 ms.
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(600), stream.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
+    assert_eq!(s.producer.submissions(), 0);
+}
+
+/// MB-316-01. A follower that sends requests and never reads the answers
+/// cannot hold its place: once a write makes no progress for `write_stall`,
+/// the connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_that_does_not_read_its_answers_loses_its_connection() {
+    let limits = Limits {
+        write_stall: Duration::from_millis(500),
+        per_follower: 1,
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let mut stream = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    // Requests, one after another, and no answer read: the answers fill the
+    // socket buffers, and the producer's writes stop.
+    let body = request("get_chain_info", &json!([])).to_string();
+    let one = format!(
+        "POST /rpc HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let started = std::time::Instant::now();
+    let mut sent = 0usize;
+    while started.elapsed() < Duration::from_secs(20) {
+        match tokio::time::timeout(Duration::from_secs(2), stream.write_all(one.as_bytes())).await {
+            Ok(Ok(())) => sent += 1,
+            Ok(Err(_)) => break,
+            // Our own writes stopped too: the producer no longer reads.
+            Err(_) => break,
+        }
+    }
+    // Its one place comes back: the same follower connects again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut again = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+        let answer = send_on(&mut again, &transfer(1, 0)).await;
+        if answer.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the place never came back: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(sent > 0);
+    drop(stream);
+}
+
+/// MB-309-03. One read is published as one snapshot: its list and its time
+/// together. A read that finds the same list refreshes the time and wakes no
+/// one; a changed or unreadable list wakes the watchers, and a good read after
+/// a bad one brings the list back.
+#[test]
+fn a_read_is_published_as_one_snapshot() {
+    use super::{publish, ListSnapshot};
+    use crate::forward_config::Followers;
+    let files = Files::new();
+    let read = |names: &[&str]| {
+        let path = files.write("listener.json", &files.listener(names).to_string());
+        Followers::read(&path)
+    };
+    let t0 = std::time::Instant::now();
+    let (changes, mut seen) = tokio::sync::watch::channel(Arc::new(ListSnapshot {
+        list: read(&["follower-a"]),
+        read_at: t0,
+    }));
+    seen.borrow_and_update();
+    let pair = |seen: &tokio::sync::watch::Receiver<Arc<ListSnapshot>>| {
+        let snapshot = Arc::clone(&seen.borrow());
+        (snapshot.list.clone(), snapshot.read_at)
+    };
+    // The same list: a fresh time, and no one woken.
+    let t1 = t0 + Duration::from_millis(250);
+    assert!(!publish(&changes, read(&["follower-a"]), t1));
+    assert!(!seen.has_changed().unwrap());
+    assert_eq!(pair(&seen), (read(&["follower-a"]), t1));
+    // Withdrawn: both change at once, and watchers are woken.
+    let t2 = t1 + Duration::from_millis(250);
+    assert!(publish(&changes, read(&["follower-b"]), t2));
+    assert!(seen.has_changed().unwrap());
+    assert_eq!(pair(&seen), (read(&["follower-b"]), t2));
+    // Unreadable, then readable again.
+    let t3 = t2 + Duration::from_millis(250);
+    assert!(publish(&changes, Err("broken".to_string()), t3));
+    assert_eq!(pair(&seen), (Err("broken".to_string()), t3));
+    let t4 = t3 + Duration::from_millis(250);
+    assert!(publish(&changes, read(&["follower-b"]), t4));
+    assert_eq!(pair(&seen), (read(&["follower-b"]), t4));
+}
+
+/// MB-309-02. A certificate that expires while its connection is idle loses
+/// that connection at the next check, with no request on it: the same check
+/// that ends connections when the list goes stale.
+#[tokio::test]
+async fn an_idle_connection_ends_when_its_certificate_expires() {
+    let end = 4_922_899_199; // 2125-12-31T23:59:59Z, when the certificates end
+    let clock = Arc::new(Clock((end - 60).into()));
+    let files = Files::new();
+    let path = files.write(
+        "listener.json",
+        &files.listener(&["follower-a"]).to_string(),
+    );
+    let mut config = ListenerConfig::load(&path, &[]).unwrap();
+    let mut tls = ServerConfig::clone(&config.tls);
+    tls.time_provider = clock.clone();
+    config.tls = Arc::new(tls);
+    let s = start(files, config, Limits::default()).await;
+    let mut kept = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut kept, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    clock.0.store(end + 60, Ordering::SeqCst);
+    // A check every 250 ms, then a grace of 250 ms.
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(900), kept.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
+}
+
+/// A4. A refused connection gives its pending place back by \`handshake\`
+/// after it was accepted, however long its handshake took: refused or not,
+/// a pending place is held \`handshake\` at most.
+#[tokio::test]
+async fn a_refused_connection_ends_by_the_handshake_time_from_its_acceptance() {
+    let limits = Limits {
+        hello: Duration::from_secs(1),
+        handshake: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    // follower-b is trusted by the anchors, and not on the list.
+    let s = setup(&["follower-a"], limits).await;
+    let started = std::time::Instant::now();
+    let tcp = TcpStream::connect(s.address).await.unwrap();
+    // Most of the time goes before the handshake; then it is quick.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let tls = raw_tls(&s.files, Some("follower-b"), "producer", TLS13);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let mut stream = connector.connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte)).await;
+    let ended = started.elapsed();
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    assert!(
+        ended < Duration::from_millis(1_150),
+        "ended {ended:?} after it connected"
+    );
+}
+
+/// MB-316-01. An established connection lives \`lifetime()\` at most, even idle
+/// with a long idle limit.
+#[tokio::test]
+async fn a_connection_ends_at_its_longest_life() {
+    let limits = Limits {
+        max_age: Duration::from_millis(300),
+        request: Duration::from_millis(300),
+        write_stall: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let started = std::time::Instant::now();
+    let mut kept = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut kept, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    let lived = started.elapsed();
+    assert!(
+        lived < Duration::from_millis(1_500),
+        "lived {lived:?}, idle limit 60 s"
+    );
 }

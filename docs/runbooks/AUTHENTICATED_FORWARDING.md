@@ -170,12 +170,24 @@ counts from the read that sees the change:
 | A request whose body is still arriving | Refused, `not_authorized`, when it is complete: each request is checked then |
 | A request checked, and still waiting for the producer's admission | Stopped, and refused, `not_authorized`. Nothing of it was admitted |
 | A request the producer has admitted | Answered as it went. Withdrawing a node does not undo what it sent |
-| An open connection | Closed: idle at once, and once its request in progress is answered |
+| An open connection | Closed within 250 ms, whatever its answers are doing. An answer it could not finish sending leaves the follower with `outcome_unknown` |
 
-So a withdrawn follower can have a transaction admitted only before the producer read the change: within
-250 ms of it, and the time the read takes. **If the list has not been read for 1 s,** because the disk is
-stalled for instance, no follower is accepted until a read completes: a withdrawal is never held back
-longer than that. Measured on isolated networks, with and without load, in pull request #316.
+An expired certificate, or a list not read for 1 s, has the same effect, seen within 250 ms by each open
+connection.
+
+**Four moments, and what bounds each:**
+
+1. **You replace the file.** Your filesystem decides when the new contents are visible.
+2. **The producer reads it,** within 250 ms of that and the time the read takes. If a read stalls, for a
+   slow disk for instance, no follower is accepted once 1 s has passed since the last completed read.
+3. **Admission.** A withdrawn follower can have a transaction admitted only if its admission ended before
+   that read: nothing waiting at that moment is admitted.
+4. **Its connections are released,** 250 ms at most after the producer saw the change, plus scheduling.
+
+So with a working disk, a withdrawal is complete about half a second after the file is visible. **The node
+does not enforce 1 s from your write in every case:** with a stalled disk, up to 1 s without a read, then
+250 ms to see it and 250 ms to close, so about 1.5 s. The operating system's scheduling adds to every figure.
+Measured on isolated networks, with and without load, in pull requests #316 and later.
 
 This bound rests on one property of the producer: its admission can only pause while it waits for its
 locks, and does the rest at once. Stopping it while it waits therefore admits nothing. A change to admission
@@ -248,10 +260,12 @@ Clocks matter: a machine whose clock is wrong can refuse a good certificate.
 | Of those, with one certificate | 8. A follower uses about 4: 2 requests at once, and 2 kept idle |
 | In all | 128, the two budgets never lent to each other |
 | New connections | 64 per second from one source after a burst of 128; 256 in all after a burst of 512 |
-| First byte of the handshake / its end | 1 s / 3 s, from the connection |
+| First byte of the handshake / its end | 1 s / 3 s, from the connection. A refused connection is closed within the same 3 s |
 | Request and answer | 15 s. Past that the connection is dropped with no answer: `outcome_unknown` |
+| Sending an answer | A write that makes no progress for 5 s, because the follower does not read, ends the connection |
 | Idle connection | 60 s (the follower closes its own after 30 s) |
-| Connection age | 10 minutes, then the next answer says it ends |
+| Connection age | 10 minutes, then the next answer says it ends. In no case more than 10 minutes and 20 s |
+| After a withdrawal, an expiry or a stale list | 250 ms |
 | The list file | 1 MiB, read every 250 ms; not trusted after 1 s without a read |
 | Request size | 64 KiB, about three times the largest transaction |
 

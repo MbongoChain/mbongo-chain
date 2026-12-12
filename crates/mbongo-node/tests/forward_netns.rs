@@ -218,7 +218,10 @@ impl Machine {
         let log = std::fs::File::options().create(true).append(true).open(self.log()).unwrap();
         let genesis = self.dir.join("genesis.json").display().to_string();
         let data = self.dir.join(self.namespace).display().to_string();
-        let mut all = vec![env!("CARGO_BIN_EXE_mbongo-node"), "--genesis", &genesis];
+        // A1 compares with the node of another commit, built apart.
+        let bin = std::env::var("MBONGO_NODE_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mbongo-node").to_string());
+        let mut all = vec![bin.as_str(), "--genesis", &genesis];
         all.extend([
             "--no-mdns",
             "--p2p-host",
@@ -1311,7 +1314,9 @@ fn time_to_connect(dir: &Path, machine: &Machine, name: &str, limit: Duration) -
 }
 
 /// The producer's established connections on the forward port from `from`.
-fn established_from(producer: &Machine, from: &str) -> usize {
+/// The ports of the established connections from `from` to the producer's
+/// forward port.
+fn ports_from(producer: &Machine, from: &str) -> BTreeSet<u16> {
     let filter = format!("( sport = :{FORWARD} and dst {from} )");
     let out = run(
         "ip",
@@ -1320,7 +1325,15 @@ fn established_from(producer: &Machine, from: &str) -> usize {
             &["ss", "-Htn", "state", "established", &filter],
         ),
     );
-    out.lines().count()
+    out.lines()
+        .filter_map(|l| l.split_whitespace().last()?.rsplit(':').next()?.parse().ok())
+        .collect()
+}
+
+fn epoch_ms_now() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 #[test]
@@ -1488,21 +1501,67 @@ fn sec01_acceptance() {
     let v1_ok = [&v1a, &v1b]
         .iter()
         .all(|s| s.n() >= 500 && s.ratio() >= 0.999 && s.percentile(99.0) < 0.25);
+    // A1's "no worse than today by more than 10 %": every V1 measure, against
+    // the median of the runs of the node before SEC-01 (the #309 candidate),
+    // measured by this same test in a mode of its own.
+    let both = Sample {
+        latencies: [v1a.latencies.clone(), v1b.latencies.clone()].concat(),
+        failures: std::collections::BTreeMap::new(),
+        examples: std::collections::BTreeMap::new(),
+        started: [v1a.started.clone(), v1b.started.clone()].concat(),
+    };
+    let measures = V1Measures {
+        admitted: both.ratio(),
+        p50: both.percentile(50.0),
+        p95: both.percentile(95.0),
+        p99: both.percentile(99.0),
+        cores: normal.cores,
+        blocks_a_minute: normal.blocks_a_minute,
+        peak_kib: normal_peak as f64,
+    };
+    println!("V1 MEASURES {}", measures.json());
+    if let Ok(out) = std::env::var("MBONGO_A1_OUT") {
+        let mut file = std::fs::File::options().create(true).append(true).open(out).unwrap();
+        writeln!(file, "{}", measures.json()).unwrap();
+        println!("ACCEPT A1 BASELINE: recorded, this run measured the node before SEC-01 only");
+        return;
+    }
+    let compared = std::env::var("MBONGO_A1_BASELINE")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| measures.compare(&text));
+    let (compared_ok, compared_text) = match compared {
+        Some((ok, text)) => (ok, text),
+        None => (
+            false,
+            "the comparison with the code before is NOT MEASURED".to_string(),
+        ),
+    };
     verdict(
         "A1",
-        v1_ok,
-        format!(
-            "a {} | b {} | the comparison with the code before is not measured",
-            v1a.line(),
-            v1b.line()
-        ),
+        v1_ok && compared_ok,
+        format!("a {} | b {} | {compared_text}", v1a.line(), v1b.line()),
     );
 
     // ── V2 to V5, V8: a connected follower, idle hostile sources ───────
-    let judge_load = |load: &Load, peak: u64| {
-        load.blocks_a_minute >= normal.blocks_a_minute * 0.9
+    // Unrounded, against V1: blocks within 10 %, CPU under 1 core above,
+    // peak memory under 64 MiB above.
+    let mut a6_record: Vec<String> = Vec::new();
+    let mut judge_load = |name: &str, load: &Load, peak: u64| {
+        let blocks = load.blocks_a_minute / normal.blocks_a_minute;
+        let cores = load.cores - normal.cores;
+        let memory = peak.saturating_sub(normal_peak);
+        let ok = load.blocks_a_minute >= normal.blocks_a_minute * 0.9
             && load.cores < normal.cores + 1.0
-            && peak.saturating_sub(normal_peak) < 64 * 1024
+            && memory < 64 * 1024;
+        a6_record.push(format!(
+            "{name}: {} blocks {:.4} of V1, CPU {:.6} cores = V1 {:.6} + {cores:.6}, memory +{memory} KiB",
+            if ok { "within" } else { "OUTSIDE" },
+            blocks,
+            load.cores,
+            normal.cores
+        ));
+        ok
     };
     let mut a6 = true;
     for k in [1usize, 3, 6, 12, 24] {
@@ -1523,22 +1582,40 @@ fn sec01_acceptance() {
             ok,
             format!("{} | {flood}", sample.line()),
         );
-        a6 &= judge_load(&load, peak);
+        a6 &= judge_load(
+            &format!("V{} {k} sources", if k <= 6 { 2 } else { 5 }),
+            &load,
+            peak,
+        );
     }
 
     // ── V6: slow handshakes ────────────────────────────────────────────
+    // Judged by the producer's own count of how long each pending place was
+    // held, which it logs every 10 s. The client's view is printed beside it.
+    let from = std::fs::metadata(producer.log()).map_or(0, |m| m.len());
     let attack = Attack::start(&dir, &stranger, &sources(24), "slow", 30);
     let during = time_to_forward(&a, &mut for_a, Duration::from_secs(5));
     let flood = attack.report();
-    let held_ms: u64 = flood
+    std::thread::sleep(Duration::from_secs(11));
+    let holds = logged_after(
+        &producer.log(),
+        from,
+        "longest hold of a pending place in the last 10 s: ",
+    );
+    let held: Vec<f64> =
+        holds.iter().filter_map(|v| v.trim_end_matches(" ms").parse().ok()).collect();
+    let longest = held.iter().copied().fold(0.0, f64::max);
+    let client_ms: Option<u64> = flood
         .split_whitespace()
         .find_map(|w| w.strip_prefix("longest_ms="))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(u64::MAX);
+        .and_then(|v| v.parse().ok());
     verdict(
         "A4",
-        held_ms <= 3_500,
-        format!("longest hold {held_ms} ms, a forwarded in {during:?} | {flood}"),
+        !held.is_empty() && longest <= 3_000.0,
+        format!(
+            "longest pending hold, as the producer measured it: {} | the client saw {client_ms:?} ms | a forwarded in {during:?} | {flood}",
+            if held.is_empty() { "NOT MEASURED, no report in the log".to_string() } else { format!("{longest:.3} ms over {} reports", held.len()) }
+        ),
     );
 
     // ── V7: reconnection under saturation, and a start ─────────────────
@@ -1619,7 +1696,7 @@ fn sec01_acceptance() {
     let (sample, load) = measured(&producer, &a, &mut for_a);
     let peak = producer.peak_kib();
     let flood = attack.report();
-    a6 &= judge_load(&load, peak);
+    a6 &= judge_load("V5 64 sources inside the allow-list", &load, peak);
     println!(
         "RECORD V5 64 sources inside the allow-list, a connected follower: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
         sample.line(),
@@ -1666,6 +1743,8 @@ fn sec01_acceptance() {
         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
         let mut changed_at = None;
         let mut load = String::new();
+        let (mut changed_epoch, mut log_from, mut released, mut lifecycle) =
+            (0u128, 0u64, None, String::new());
         let (height, cpu, started) = (producer.height(), producer.cpu_ticks(), Instant::now());
         let sample = std::thread::scope(|scope| {
             let others = busy.then(|| {
@@ -1680,10 +1759,37 @@ fn sec01_acceptance() {
             std::thread::sleep(Duration::from_secs(8));
             let without_b: Vec<(&str, &String)> =
                 listed.iter().copied().filter(|(n, _)| *n != "follower-b").collect();
+            // b's connections, by port, before the change: these are "its
+            // connections". Any other is one it opened after.
+            let before: BTreeSet<u16> = ports_from(&producer, &address(2));
+            log_from = std::fs::metadata(producer.log()).map_or(0, |m| m.len());
             list(&dir, &without_b);
             changed_at = Some(Instant::now());
-            std::thread::sleep(Duration::from_secs(1));
-            let left = established_from(&producer, &address(2));
+            changed_epoch = epoch_ms_now();
+            let changed = changed_at.unwrap();
+            // Every 50 ms for 3 s: when the old ones were all gone, and, at
+            // 1 s, the criterion's count, of every connection from b.
+            let mut left = None;
+            while changed.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(50));
+                let now: BTreeSet<u16> = ports_from(&producer, &address(2));
+                if released.is_none() && now.is_disjoint(&before) {
+                    released = Some(changed.elapsed());
+                }
+                if left.is_none() && changed.elapsed() >= Duration::from_secs(1) {
+                    let (old, new): (Vec<u16>, Vec<u16>) =
+                        now.iter().partition(|port| before.contains(port));
+                    lifecycle = format!(
+                        "b's connections before the change {:?}; at {:?}: of those {:?}, opened after {:?}",
+                        before,
+                        changed.elapsed(),
+                        old,
+                        new
+                    );
+                    left = Some(now.len());
+                }
+            }
+            let left = left.unwrap_or(usize::MAX);
             let sample = sender.join().unwrap();
             if let Some((a, c)) = others {
                 let (a, c) = (a.join().unwrap(), c.join().unwrap());
@@ -1718,6 +1824,21 @@ fn sec01_acceptance() {
         let late: Vec<f64> = after.iter().copied().filter(|d| *d > 1.0).collect();
         list(&dir, &listed);
         let flood = attack.map(Attack::report).unwrap_or_default();
+        // The producer's own times, from its log: when it read the change,
+        // and when it began and ended closing b's connections.
+        let since = |marker: &str| -> Vec<i128> {
+            logged_after(&producer.log(), log_from, marker)
+                .iter()
+                .filter_map(|v| v.split_whitespace().next()?.parse::<i128>().ok())
+                .map(|at| at - changed_epoch as i128)
+                .collect()
+        };
+        let observed = since("a changed list was read, at ");
+        let closing = since("closing a connection of a node no longer authorized, at ");
+        let dropped = since("dropped a connection of a node no longer authorized, at ");
+        lifecycle = format!(
+            "{lifecycle}; the old ones all released {released:?} after the change; the producer read it at {observed:?} ms, began closing at {closing:?} ms, dropped at {dropped:?} ms"
+        );
         let name = if busy {
             "A5 with the other followers busy".to_string()
         } else {
@@ -1727,7 +1848,7 @@ fn sec01_acceptance() {
             &name,
             late.is_empty() && left == 0,
             format!(
-                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left}; b {}{load} | {flood}",
+                "admitted after the change: {}, the last answered {:.0} ms after it; later than 1 s: {late:?}; connections left after 1 s: {left}; {lifecycle}; b {}{load} | {flood}",
                 after.len(),
                 window * 1000.0,
                 sample.line()
@@ -1828,8 +1949,10 @@ fn sec01_acceptance() {
     verdict(
         "A6",
         a6,
-        "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5"
-            .to_string(),
+        format!(
+            "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5 | {}",
+            a6_record.join(" | ")
+        ),
     );
     println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
     println!("ACCEPT A10: see the negative controls of the pull request");
@@ -1837,6 +1960,92 @@ fn sec01_acceptance() {
     let failed: Vec<&String> = results.iter().filter(|(_, ok, _)| !ok).map(|(n, _, _)| n).collect();
     let _ = (&mut b, &mut c);
     assert!(failed.is_empty(), "criteria not met: {failed:?}");
+}
+
+/// What a node logged after byte `from` of its log, on lines holding
+/// `marker`: the rest of each such line.
+fn logged_after(log: &Path, from: u64, marker: &str) -> Vec<String> {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    let start = usize::try_from(from).unwrap_or(usize::MAX).min(bytes.len());
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .filter_map(|l| l.split_once(marker).map(|(_, rest)| rest.trim().to_string()))
+        .collect()
+}
+
+/// V1's measures, for A1's comparison with the node before SEC-01.
+struct V1Measures {
+    admitted: f64,
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    cores: f64,
+    blocks_a_minute: f64,
+    peak_kib: f64,
+}
+
+impl V1Measures {
+    fn json(&self) -> String {
+        json!({
+            "admitted": self.admitted, "p50": self.p50, "p95": self.p95, "p99": self.p99,
+            "cores": self.cores, "blocks_a_minute": self.blocks_a_minute, "peak_kib": self.peak_kib,
+        })
+        .to_string()
+    }
+
+    /// Against the median of the runs in `baseline`, one JSON line each:
+    /// lower is better for all but the share admitted and the blocks.
+    fn compare(&self, baseline: &str) -> (bool, String) {
+        let runs: Vec<Value> =
+            baseline.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if runs.is_empty() {
+            return (
+                false,
+                "the comparison with the code before is NOT MEASURED: no baseline run".to_string(),
+            );
+        }
+        let median = |key: &str| {
+            let mut all: Vec<f64> = runs.iter().filter_map(|r| r[key].as_f64()).collect();
+            all.sort_by(f64::total_cmp);
+            all[all.len() / 2]
+        };
+        let mine = [
+            ("admitted", self.admitted, true),
+            ("p50", self.p50, false),
+            ("p95", self.p95, false),
+            ("p99", self.p99, false),
+            ("cores", self.cores, false),
+            ("blocks_a_minute", self.blocks_a_minute, true),
+            ("peak_kib", self.peak_kib, false),
+        ];
+        let mut ok = true;
+        let mut parts = Vec::new();
+        for (key, now, higher_is_better) in mine {
+            let before = median(key);
+            let within = if higher_is_better {
+                now >= before * 0.9
+            } else {
+                now <= before * 1.1
+            };
+            ok &= within;
+            parts.push(format!(
+                "{key} {now:.6} vs {before:.6}{}",
+                if within {
+                    ""
+                } else {
+                    " WORSE BY MORE THAN 10 %"
+                }
+            ));
+        }
+        (
+            ok,
+            format!(
+                "against the node before SEC-01, median of {} runs: {}",
+                runs.len(),
+                parts.join(", ")
+            ),
+        )
+    }
 }
 
 // ── A7: compute flows on the producer ───────────────────────────────────
