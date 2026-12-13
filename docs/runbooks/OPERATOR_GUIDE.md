@@ -265,7 +265,7 @@ that reach the port stop most forwarding, and six stop all of it,** while blocks
 
 **Planned change: SEC-01.** Its design is accepted and on `dev`:
 [`S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`](../architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md), section 5.1.
-Its implementation, #316, is not merged, and is built on #309, which is not either.
+Its implementation, #316, with the corrections of #318, is not merged, and is built on #309, which is not either.
 What it would change for an operator:
 
 | | As #309 stands | With SEC-01 |
@@ -273,26 +273,30 @@ What it would change for an operator:
 | Connections of a follower | One for each transaction | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
 | Before authentication | 128 places, 48 for one source address | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it |
 | After authentication | Shared with the above | **80 places of their own, 8 for one follower** |
-| A follower withdrawn | Refused at its next request | The list is read every 250 ms. Then its new requests are refused, one still waiting for admission is stopped with nothing admitted, and its connections close. A list not read for 1 s accepts no one |
-| A connection's life | One request | Idle at most 60 s, renewed after 10 minutes. A certificate's dates are checked at each request |
+| A follower withdrawn | Refused at its next request | The list is read every 250 ms. Then its new requests are refused, one still waiting for admission is stopped with nothing admitted, and its connections are closed, then dropped 250 ms later whatever they were still sending. A list not read for 1 s accepts no one. These times run from the node's read of the file: a disk that stalls delays the read, and the node does not bound that |
+| A connection's life | One request | Idle at most 60 s, renewed after 10 minutes, and ended after 10 min 20 s in any case. A follower that does not read its answers for 5 s loses the connection. A certificate's dates are checked at each request and every 250 ms on an open connection, so an expired certificate's connections close |
 
 **Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
 was sent. **Followers behind one address share its 4 places,** so two that connect at the same moment can be refused
 once.
 
-**Measured in #316, isolated networks on one machine (not separate hosts):**
+**Measured in #318, three runs, isolated networks on one machine (not separate hosts):**
 
 | Situation | Result |
 |---|---|
 | A connected follower, 1 to 24 hostile sources | Forwarding goes on: every transaction admitted |
 | A follower that restarts, firewall rule in place, 64 hostile sources outside it | Back in milliseconds |
-| **No firewall rule, 24 hostile sources:** a follower that restarts | Back after 8 ms to 9.3 s, depending on the run |
-| **No firewall rule, 24 hostile sources:** a follower that starts | 3 s, 6 s, and **never within 30 s** in one run |
+| **No firewall rule, 24 hostile sources:** a follower that restarts | Back after 0.55 s to 9.3 s, depending on the run |
+| **No firewall rule, 24 hostile sources:** a follower that starts | 1.2 s to 5.9 s. On the earlier candidates of #316 and #317, **never within 30 s** in one run of each |
+| **64 hostile hosts that the rule lets in:** a follower that starts | **Never within 30 s,** in each of the three runs. A connected follower kept forwarding |
 
 **So the firewall decides whether a follower can come back.** Without the rule, or with a rule that lets the wrong
 addresses in, anyone who reaches the forward port can keep followers from starting or reconnecting, for as long as
 they keep at it. Followers already connected keep forwarding. Blocks go on either way. A host that the rule lets in
-and that turns hostile holds at most 4 places before authentication; the listener has 48.
+and that turns hostile holds at most 4 places before authentication; the listener has 48. **Enough such hosts
+keep followers from starting:** 64 did, in every run. So let in only the followers' own addresses, and treat a
+follower host that may be compromised as an incident: remove its certificate from the list and its address from
+the rule.
 
 **Deployment check, before relying on it:**
 
