@@ -55,7 +55,7 @@ use rustls::server::danger::ClientCertVerifier;
 use rustls::time_provider::TimeProvider;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout, timeout_at};
+use tokio::time::{sleep, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 use crate::backend::forwarder::Notes;
@@ -78,7 +78,8 @@ pub struct Limits {
     pub per_follower: usize,
     /// New connections, before any cryptography.
     pub rate: InboundRateConfig,
-    /// Longest wait for the first byte of the handshake.
+    /// Longest time from acceptance to the first byte of the handshake. It
+    /// ends no later than [`Limits::handshake`].
     pub hello: Duration,
     /// Longest time from acceptance to the end of the handshake, and to read
     /// the list.
@@ -108,6 +109,10 @@ pub struct Limits {
     /// progress, a follower that does not read its answers for instance. The
     /// connection is then dropped.
     pub write_stall: Duration,
+    /// Tests only: how long the task of an accepted connection waits before
+    /// it starts, as a busy runtime would make it wait.
+    #[cfg(test)]
+    pub start_delay: Duration,
 }
 
 impl Default for Limits {
@@ -133,6 +138,8 @@ impl Default for Limits {
             list_stale: Duration::from_secs(1),
             close_grace: Duration::from_millis(250),
             write_stall: Duration::from_secs(5),
+            #[cfg(test)]
+            start_delay: Duration::ZERO,
         }
     }
 }
@@ -154,6 +161,25 @@ impl Limits {
 /// accepted. The work it covers stops this much earlier, so that its release,
 /// which follows, is within that time (A4).
 const RELEASE_MARGIN: Duration = Duration::from_millis(50);
+
+/// The two deadlines of a pending connection, both counted from its
+/// acceptance, never from when its task started (A4): the first byte of the
+/// handshake, and the end of the handshake and of a refusal. The first is
+/// never later than the second.
+fn pending_deadlines(accepted: Instant, limits: &Limits) -> (Instant, Instant) {
+    let end = accepted + limits.handshake.saturating_sub(RELEASE_MARGIN);
+    (std::cmp::min(accepted + limits.hello, end), end)
+}
+
+/// Whether the client's handshake begins by `by`. A connection whose time
+/// is already spent is given up at once, without a look at its bytes.
+async fn begins_by(stream: &TcpStream, by: tokio::time::Instant) -> bool {
+    if tokio::time::Instant::now() >= by {
+        return false;
+    }
+    let mut first = [0u8; 1];
+    matches!(timeout_at(by, stream.peek(&mut first)).await, Ok(Ok(1..)))
+}
 
 /// How many of something each key holds, up to a limit. A key that holds
 /// nothing takes no room.
@@ -281,12 +307,14 @@ pub async fn run<B: RpcBackend>(
             continue;
         };
         let pending = PendingPlace {
-            _places: (all, one),
+            places: Some((all, one)),
             accepted,
             longest: Arc::clone(&shared.longest_pending),
         };
         let (shared, acceptor) = (Arc::clone(&shared), acceptor.clone());
         tokio::spawn(async move {
+            #[cfg(test)]
+            sleep(shared.limits.start_delay).await;
             serve(&shared, &acceptor, stream, from, accepted, pending).await;
         });
     }
@@ -346,15 +374,17 @@ fn publish(
 }
 
 /// A connection's places before authorization, in all and for its source.
-/// Dropped, it gives them back, and records how long it held them.
+/// Dropped, it gives them back, then records how long it held them: the
+/// time recorded includes the release.
 struct PendingPlace {
-    _places: (Slot<()>, Slot<SourceKey>),
+    places: Option<(Slot<()>, Slot<SourceKey>)>,
     accepted: Instant,
     longest: Arc<AtomicU64>,
 }
 
 impl Drop for PendingPlace {
     fn drop(&mut self) {
+        drop(self.places.take());
         let held = u64::try_from(self.accepted.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.longest.fetch_max(held, Ordering::Relaxed);
     }
@@ -389,16 +419,18 @@ async fn serve<B: RpcBackend>(
 ) {
     let notes = &shared.notes;
     let limits = &shared.limits;
+    // Every stage before authorization spends the time left from acceptance.
+    // A task that starts late gets no fresh time, and one that starts after
+    // its deadline gives its places back at once.
+    let (hello, deadline) = pending_deadlines(accepted, limits);
+    let deadline = tokio::time::Instant::from_std(deadline);
     // Nothing is held for a client that says nothing.
-    let mut first = [0u8; 1];
-    if !matches!(
-        timeout(limits.hello, stream.peek(&mut first)).await,
-        Ok(Ok(1..))
-    ) {
+    if !begins_by(&stream, tokio::time::Instant::from_std(hello)).await {
         return notes.warn("forwarding: no handshake began", &from.to_string());
     }
-    let deadline =
-        tokio::time::Instant::from_std(accepted + limits.handshake.saturating_sub(RELEASE_MARGIN));
+    if tokio::time::Instant::now() >= deadline {
+        return notes.warn("forwarding: handshake timed out", &from.to_string());
+    }
     let tls = match timeout_at(deadline, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => return notes.warn("forwarding: handshake refused", &format!("{from}: {e}")),

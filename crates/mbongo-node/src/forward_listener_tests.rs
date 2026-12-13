@@ -1983,3 +1983,170 @@ async fn a_connection_ends_at_its_longest_life() {
         "lived {lived:?}, idle limit 60 s"
     );
 }
+
+// ── A4: one time budget for every pending stage, from acceptance ─────
+
+/// A connected pair on loopback: the client's side, then the producer's.
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    (client, server)
+}
+
+/// MB-318-01. Both deadlines are counted from acceptance; the first byte's is
+/// never later than the handshake's.
+#[test]
+fn the_pending_deadlines_are_counted_from_acceptance() {
+    let accepted = std::time::Instant::now();
+    let (hello, end) = super::pending_deadlines(accepted, &Limits::default());
+    assert_eq!(hello - accepted, Duration::from_secs(1));
+    assert_eq!(end - accepted, Duration::from_millis(2_950));
+    let long_hello = Limits {
+        hello: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let (hello, end) = super::pending_deadlines(accepted, &long_hello);
+    assert_eq!(
+        hello, end,
+        "the first byte waits no longer than the handshake"
+    );
+    let none = Limits {
+        handshake: Duration::from_millis(10),
+        ..Limits::default()
+    };
+    let (hello, end) = super::pending_deadlines(accepted, &none);
+    assert_eq!((hello, end), (accepted, accepted));
+}
+
+/// MB-318-01, on a paused clock: a handshake that has begun is seen at once.
+#[tokio::test(start_paused = true)]
+async fn a_handshake_that_has_begun_is_seen_at_once() {
+    let (mut client, server) = pair().await;
+    client.write_all(&[0x16]).await.unwrap();
+    // Once the byte is known to be there, the clock cannot run ahead of it.
+    let mut seen = [0u8; 1];
+    assert_eq!(server.peek(&mut seen).await.unwrap(), 1);
+    let started = tokio::time::Instant::now();
+    let by = started + Duration::from_secs(1);
+    assert!(super::begins_by(&server, by).await);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// MB-318-01, on a paused clock: a task that starts late waits only for the
+/// time its connection has left, here 300 ms of 1 s, not a fresh second.
+#[tokio::test(start_paused = true)]
+async fn a_late_task_waits_only_for_the_time_left() {
+    let (_client, server) = pair().await;
+    let started = tokio::time::Instant::now();
+    let by = started + Duration::from_millis(300);
+    assert!(!super::begins_by(&server, by).await);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(300) && waited <= Duration::from_millis(301),
+        "waited {waited:?}"
+    );
+}
+
+/// MB-318-01, on a paused clock: a task that starts after its deadline gives
+/// up at once, without waiting at all, even with the handshake's bytes there.
+#[tokio::test(start_paused = true)]
+async fn a_task_past_its_deadline_gives_up_without_waiting() {
+    let (mut client, server) = pair().await;
+    client.write_all(&[0x16]).await.unwrap();
+    let mut seen = [0u8; 1];
+    assert_eq!(
+        server.peek(&mut seen).await.unwrap(),
+        1,
+        "the byte is there"
+    );
+    let started = tokio::time::Instant::now();
+    assert!(!super::begins_by(&server, started).await);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// MB-318-01, end to end. The task of a silent connection starts 700 ms
+/// late. It ends by the handshake's deadline from acceptance, 950 ms; with a
+/// fresh wait for the first byte it would end at 1.7 s.
+#[tokio::test]
+async fn a_late_task_gets_no_fresh_time_for_its_first_byte() {
+    let limits = Limits {
+        hello: Duration::from_secs(1),
+        handshake: Duration::from_secs(1),
+        start_delay: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let started = std::time::Instant::now();
+    let mut silent = TcpStream::connect(s.address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), silent.read(&mut byte)).await;
+    let ended = started.elapsed();
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    assert!(
+        ended < Duration::from_millis(1_300),
+        "ended {ended:?} after it connected"
+    );
+}
+
+/// MB-318-01, end to end. A connection whose task starts after its whole
+/// budget is closed when it starts, with no handshake, though its client has
+/// sent one.
+#[tokio::test]
+async fn a_connection_whose_time_is_spent_before_its_task_starts_is_closed() {
+    let limits = Limits {
+        handshake: Duration::from_millis(400),
+        start_delay: Duration::from_millis(800),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let started = std::time::Instant::now();
+    let tcp = TcpStream::connect(s.address).await.unwrap();
+    let tls = raw_tls(&s.files, Some("follower-a"), "producer", TLS13);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let name = "localhost".try_into().unwrap();
+    let handshake =
+        tokio::time::timeout(Duration::from_secs(3), connector.connect(name, tcp)).await;
+    let ended = started.elapsed();
+    assert!(matches!(handshake, Ok(Err(_))), "the handshake completed");
+    assert!(
+        ended >= Duration::from_millis(700) && ended < Duration::from_millis(1_400),
+        "ended {ended:?} after it connected"
+    );
+}
+
+/// MB-318-01, with one pending place in all. While a silent connection holds
+/// it, another connection is refused. Once its time is spent the place is
+/// back, and a listed follower, whose task also starts late, completes its
+/// handshake within the time left, moves to its established place, and is
+/// answered.
+#[tokio::test]
+async fn a_spent_pending_place_comes_back_and_a_late_follower_is_established() {
+    let limits = Limits {
+        pending: 1,
+        pending_per_source: 1,
+        hello: Duration::from_secs(1),
+        handshake: Duration::from_secs(1),
+        start_delay: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let mut silent = TcpStream::connect(s.address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The only pending place is held: this one is dropped at once.
+    let mut refused = TcpStream::connect(s.address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(500), refused.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    // The silent one ends by its deadline, and its place comes back.
+    let read = tokio::time::timeout(Duration::from_secs(3), silent.read(&mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    let mut kept = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut kept, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // Established, it no longer holds the pending place: a second
+    // connection of the same follower gets it, and is answered too.
+    let mut second = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut second, &transfer(1, 1)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
