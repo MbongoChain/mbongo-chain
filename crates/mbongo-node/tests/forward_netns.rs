@@ -22,8 +22,8 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -31,7 +31,7 @@ use mbongo_core::{
     Address, Block, ComputeTask, Genesis, Hash, Transaction, TransactionPayload, TransactionType,
 };
 use parity_scale_codec::Encode;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const SWITCH: &str = "mbfwd-switch";
 const WAIT: Duration = Duration::from_secs(150);
@@ -1547,23 +1547,27 @@ fn sec01_acceptance() {
     // Unrounded, against V1: blocks within 10 %, CPU under 1 core above,
     // peak memory under 64 MiB above.
     let mut a6_record: Vec<String> = Vec::new();
+    let mut a6_rows: Vec<A6Row> = Vec::new();
     let mut judge_load = |name: &str, load: &Load, peak: u64| {
         let blocks = load.blocks_a_minute / normal.blocks_a_minute;
         let cores = load.cores - normal.cores;
         let memory = peak.saturating_sub(normal_peak);
-        let ok = load.blocks_a_minute >= normal.blocks_a_minute * 0.9
-            && load.cores < normal.cores + 1.0
-            && memory < 64 * 1024;
+        let row = A6Row {
+            name: name.to_string(),
+            blocks_within: load.blocks_a_minute >= normal.blocks_a_minute * 0.9,
+            cpu_within: load.cores < normal.cores + A6_CORES,
+            extra_cores: cores,
+            memory_kib: memory,
+        };
         a6_record.push(format!(
             "{name}: {} blocks {:.4} of V1, CPU {:.6} cores = V1 {:.6} + {cores:.6}, memory +{memory} KiB",
-            if ok { "within" } else { "OUTSIDE" },
+            if row.within() { "within" } else { "OUTSIDE" },
             blocks,
             load.cores,
             normal.cores
         ));
-        ok
+        a6_rows.push(row);
     };
-    let mut a6 = true;
     for k in [1usize, 3, 6, 12, 24] {
         let attack = Attack::start(&dir, &stranger, &sources(k), "hold", 80);
         let (sample, load) = measured(&producer, &a, &mut for_a);
@@ -1582,7 +1586,7 @@ fn sec01_acceptance() {
             ok,
             format!("{} | {flood}", sample.line()),
         );
-        a6 &= judge_load(
+        judge_load(
             &format!("V{} {k} sources", if k <= 6 { 2 } else { 5 }),
             &load,
             peak,
@@ -1614,7 +1618,11 @@ fn sec01_acceptance() {
         !held.is_empty() && longest <= 3_000.0,
         format!(
             "longest pending hold, as the producer measured it: {} | the client saw {client_ms:?} ms | a forwarded in {during:?} | {flood}",
-            if held.is_empty() { "NOT MEASURED, no report in the log".to_string() } else { format!("{longest:.3} ms over {} reports", held.len()) }
+            if held.is_empty() {
+                "NOT MEASURED, no report in the log".to_string()
+            } else {
+                format!("{longest:.3} ms over {} reports", held.len())
+            }
         ),
     );
 
@@ -1696,7 +1704,7 @@ fn sec01_acceptance() {
     let (sample, load) = measured(&producer, &a, &mut for_a);
     let peak = producer.peak_kib();
     let flood = attack.report();
-    a6 &= judge_load("V5 64 sources inside the allow-list", &load, peak);
+    judge_load(A6_ACCEPTED_ROW, &load, peak);
     println!(
         "RECORD V5 64 sources inside the allow-list, a connected follower: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
         sample.line(),
@@ -1714,7 +1722,9 @@ fn sec01_acceptance() {
         let first = time_to_forward(&c, &mut for_c, Duration::from_secs(30));
         let flood = attack.report();
         no_firewall();
-        println!("ENVELOPE {k} hostile hosts inside the allow-list: a follower's start, first forward in {first:?} | {flood}");
+        println!(
+            "ENVELOPE {k} hostile hosts inside the allow-list: a follower's start, first forward in {first:?} | {flood}"
+        );
     }
 
     // ── An authorized follower that turns hostile ──────────────────────
@@ -1946,14 +1956,20 @@ fn sec01_acceptance() {
         format!("a new connection {back:?} after the attack | {flood}"),
     );
 
-    verdict(
-        "A6",
-        a6,
-        format!(
-            "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5 | {}",
-            a6_record.join(" | ")
-        ),
+    // A6 has three outcomes (see `A6Outcome`). Only the one outside the
+    // accepted envelope fails the test; the criterion itself is unchanged.
+    let a6 = a6_outcome(&a6_rows);
+    let a6_detail = format!(
+        "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5; \
+         owner risk accepted for {A6_ACCEPTED_ROW} only, CPU up to {A6_ACCEPTED_CEILING} cores above V1 | {}",
+        a6_record.join(" | ")
     );
+    println!("ACCEPT A6: {} | {a6_detail}", a6.word());
+    results.push((
+        "A6".to_string(),
+        a6 != A6Outcome::OutsideEnvelope,
+        a6_detail,
+    ));
     println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
     println!("ACCEPT A10: see the negative controls of the pull request");
 
@@ -2124,11 +2140,11 @@ async fn compute_flow(
     (client, executor, issuer): ComputeKeys<'_>,
     chain_id: mbongo_core::ChainId,
 ) -> Result<String, String> {
-    use mbongo_compute::chain::{find_receipt, scan_tasks, ChainClient};
+    use mbongo_compute::chain::{ChainClient, find_receipt, scan_tasks};
     use mbongo_compute::control_plane::TaskState;
     use mbongo_compute::execution::{
-        reference_input_commitment, reference_output_commitment, ReverseBytesProfile,
-        REVERSE_BYTES_SPEC,
+        REVERSE_BYTES_SPEC, ReverseBytesProfile, reference_input_commitment,
+        reference_output_commitment,
     };
     use mbongo_compute::worker::{AttemptOutcome, Worker};
     let e = |e: &dyn std::fmt::Display| e.to_string();
@@ -2221,4 +2237,190 @@ async fn compute_flow(
     Ok(format!(
         "task_height={task_height} anchor_height={anchor_height} receipt=bound"
     ))
+}
+
+// ── A6, as the owner disposed of it (GA-2026-12-14, RR-SEC01-02) ─────
+//
+// The criterion is unchanged: in every V2 to V5, blocks within 10 % of V1,
+// CPU under 1 core above V1 and peak memory under 64 MiB above V1. The owner
+// accepted one overrun for the private experimental MVP: the CPU of V5 at 64
+// sources inside the allow-list, up to a provisional ceiling. Blocks and
+// memory stay hard everywhere, and so does CPU in every other scenario.
+
+/// A6's CPU criterion, unchanged: under this many cores above V1.
+const A6_CORES: f64 = 1.0;
+/// The one scenario whose CPU overrun the owner accepted.
+const A6_ACCEPTED_ROW: &str = "V5 64 sources inside the allow-list";
+/// The provisional upper boundary of the accepted envelope, in cores above
+/// V1: the highest overrun recorded on the accepted candidate (623ac847).
+/// Above it, the owner assesses the risk again.
+const A6_ACCEPTED_CEILING: f64 = 1.139788;
+/// V2 at 1, 3 and 6 sources, V5 at 12 and 24, and V5 at 64 inside the
+/// allow-list.
+const A6_ROWS: usize = 6;
+
+/// One V2 to V5 scenario, judged against V1.
+struct A6Row {
+    name: String,
+    blocks_within: bool,
+    cpu_within: bool,
+    extra_cores: f64,
+    memory_kib: u64,
+}
+
+impl A6Row {
+    fn memory_within(&self) -> bool {
+        self.memory_kib < 64 * 1024
+    }
+
+    fn within(&self) -> bool {
+        self.blocks_within && self.cpu_within && self.memory_within()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A6Outcome {
+    /// Every scenario met A6.
+    Pass,
+    /// Only the accepted scenario's CPU was over, and not above the ceiling.
+    NotMetOwnerRiskAccepted,
+    /// Anything else, which fails the test and goes back to the owner.
+    OutsideEnvelope,
+}
+
+impl A6Outcome {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::NotMetOwnerRiskAccepted => "NOT MET — OWNER RISK ACCEPTED",
+            Self::OutsideEnvelope => "FAIL, OUTSIDE THE ACCEPTED ENVELOPE",
+        }
+    }
+}
+
+fn a6_outcome(rows: &[A6Row]) -> A6Outcome {
+    let accepted_rows = rows.iter().filter(|row| row.name == A6_ACCEPTED_ROW).count();
+    if rows.len() != A6_ROWS || accepted_rows != 1 {
+        return A6Outcome::OutsideEnvelope;
+    }
+    let mut accepted = false;
+    for row in rows.iter().filter(|row| !row.within()) {
+        let cpu_only = row.blocks_within && row.memory_within();
+        if cpu_only && row.name == A6_ACCEPTED_ROW && row.extra_cores <= A6_ACCEPTED_CEILING {
+            accepted = true;
+        } else {
+            return A6Outcome::OutsideEnvelope;
+        }
+    }
+    if accepted {
+        A6Outcome::NotMetOwnerRiskAccepted
+    } else {
+        A6Outcome::Pass
+    }
+}
+
+/// The six scenarios with these extra cores, blocks and memory within.
+fn a6_rows(extra: [f64; A6_ROWS]) -> Vec<A6Row> {
+    let names = [
+        "V2 1 sources",
+        "V2 3 sources",
+        "V2 6 sources",
+        "V5 12 sources",
+        "V5 24 sources",
+        A6_ACCEPTED_ROW,
+    ];
+    names
+        .iter()
+        .zip(extra)
+        .map(|(name, extra_cores)| A6Row {
+            name: (*name).to_string(),
+            blocks_within: true,
+            cpu_within: extra_cores < A6_CORES,
+            extra_cores,
+            memory_kib: 5_000,
+        })
+        .collect()
+}
+
+#[test]
+fn a6_passes_when_every_scenario_is_within() {
+    let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.999_999]);
+    assert_eq!(a6_outcome(&rows), A6Outcome::Pass);
+}
+
+#[test]
+fn a6_overruns_of_the_final_acceptance_are_the_accepted_risk() {
+    for extra in [1.035_547, 1.060_757, 1.019_450, 1.0, A6_ACCEPTED_CEILING] {
+        let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, extra]);
+        assert_eq!(
+            a6_outcome(&rows),
+            A6Outcome::NotMetOwnerRiskAccepted,
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn a6_above_the_ceiling_is_outside_the_envelope() {
+    for extra in [1.139_789, 1.2, f64::INFINITY, f64::NAN] {
+        let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, extra]);
+        assert_eq!(a6_outcome(&rows), A6Outcome::OutsideEnvelope, "{extra}");
+    }
+}
+
+#[test]
+fn a6_cpu_over_in_any_other_scenario_is_outside_the_envelope() {
+    for index in 0..A6_ROWS - 1 {
+        let mut extra = [0.02, 0.07, 0.15, 0.30, 0.64, 0.80];
+        extra[index] = 1.0;
+        assert_eq!(
+            a6_outcome(&a6_rows(extra)),
+            A6Outcome::OutsideEnvelope,
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn a6_blocks_and_memory_stay_hard_in_the_accepted_scenario() {
+    for cores in [0.80, 1.05] {
+        let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, cores]);
+        rows[5].blocks_within = false;
+        assert_eq!(
+            a6_outcome(&rows),
+            A6Outcome::OutsideEnvelope,
+            "blocks, {cores}"
+        );
+        let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, cores]);
+        rows[5].memory_kib = 64 * 1024;
+        assert_eq!(
+            a6_outcome(&rows),
+            A6Outcome::OutsideEnvelope,
+            "memory, {cores}"
+        );
+    }
+}
+
+#[test]
+fn a6_without_exactly_the_six_scenarios_is_outside_the_envelope() {
+    let all = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
+    assert_eq!(
+        a6_outcome(&all[..5]),
+        A6Outcome::OutsideEnvelope,
+        "the accepted one missing"
+    );
+    assert_eq!(a6_outcome(&all[1..]), A6Outcome::OutsideEnvelope, "five");
+    assert_eq!(a6_outcome(&[]), A6Outcome::OutsideEnvelope, "none");
+    let mut twice = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
+    twice[4].name = A6_ACCEPTED_ROW.to_string();
+    twice[4].cpu_within = false;
+    twice[4].extra_cores = 1.05;
+    assert_eq!(
+        a6_outcome(&twice),
+        A6Outcome::OutsideEnvelope,
+        "the accepted name twice"
+    );
+    let mut seven = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
+    seven.extend(a6_rows([0.02; A6_ROWS]).into_iter().take(1));
+    assert_eq!(a6_outcome(&seven), A6Outcome::OutsideEnvelope, "seven");
 }
