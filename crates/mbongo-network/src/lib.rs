@@ -20,6 +20,8 @@ pub mod capacity_log;
 pub mod frame_budget;
 /// Admission limits, quotas and counters for inbound P2P work (S3 A1).
 pub mod limits;
+/// Text and answers from peers, made safe for a log line.
+pub mod log_text;
 /// A stable P2P identity read from a file.
 pub mod node_key;
 /// Minimal libp2p networking node (ping, identify, mDNS, block-sync).

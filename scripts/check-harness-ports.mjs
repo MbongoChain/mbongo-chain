@@ -23,6 +23,7 @@ const HARNESSES = [
   { file: "crates/mbongo-network/tests/a2_3b_rate.rs", pattern: CONST, count: 1 },
   { file: "crates/mbongo-network/tests/resource_guard.rs", pattern: CONST, count: 9 },
   { file: "crates/mbongo-network/tests/resource_guard_trace.rs", pattern: CONST, count: 1 },
+  { file: "crates/mbongo-network/tests/peer_log_text.rs", pattern: CONST, count: 1 },
   { file: "crates/mbongo-node/tests/a1_flood_convergence.rs", pattern: CONST, count: 6 },
   { file: "crates/mbongo-node/tests/genesis_startup.rs", pattern: CONST, count: 3 },
   { file: "crates/mbongo-network/tests/chain_binding.rs", pattern: CONST, count: 3 },
