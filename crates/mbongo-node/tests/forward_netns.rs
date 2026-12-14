@@ -22,8 +22,8 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -31,7 +31,7 @@ use mbongo_core::{
     Address, Block, ComputeTask, Genesis, Hash, Transaction, TransactionPayload, TransactionType,
 };
 use parity_scale_codec::Encode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const SWITCH: &str = "mbfwd-switch";
 const WAIT: Duration = Duration::from_secs(150);
@@ -2140,11 +2140,11 @@ async fn compute_flow(
     (client, executor, issuer): ComputeKeys<'_>,
     chain_id: mbongo_core::ChainId,
 ) -> Result<String, String> {
-    use mbongo_compute::chain::{ChainClient, find_receipt, scan_tasks};
+    use mbongo_compute::chain::{find_receipt, scan_tasks, ChainClient};
     use mbongo_compute::control_plane::TaskState;
     use mbongo_compute::execution::{
-        REVERSE_BYTES_SPEC, ReverseBytesProfile, reference_input_commitment,
-        reference_output_commitment,
+        reference_input_commitment, reference_output_commitment, ReverseBytesProfile,
+        REVERSE_BYTES_SPEC,
     };
     use mbongo_compute::worker::{AttemptOutcome, Worker};
     let e = |e: &dyn std::fmt::Display| e.to_string();
