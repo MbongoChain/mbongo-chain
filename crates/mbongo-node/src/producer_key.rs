@@ -73,7 +73,7 @@ pub(crate) fn producer_seed(
 /// characters, or on Unix is readable by anyone but its owner.
 pub(crate) fn load_producer_key(path: &Path) -> Result<[u8; 32], String> {
     let shown = path.display();
-    check_private(path)?;
+    check_private(path, "producer key file")?;
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("producer key file {shown}: {e}"))?;
     parse_seed(text.trim()).map_err(|e| format!("producer key file {shown}: {e}"))
@@ -89,17 +89,19 @@ fn parse_seed(text: &str) -> Result<[u8; 32], String> {
     Ok(seed)
 }
 
+/// Refuses the key file `path` if anyone but its owner can read it, on Unix.
+/// `what` names the file in the message.
 #[cfg(unix)]
-fn check_private(path: &Path) -> Result<(), String> {
+pub(crate) fn check_private(path: &Path, what: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let shown = path.display();
     let mode = std::fs::metadata(path)
-        .map_err(|e| format!("producer key file {shown}: {e}"))?
+        .map_err(|e| format!("{what} {shown}: {e}"))?
         .permissions()
         .mode();
     if mode & 0o077 != 0 {
         return Err(format!(
-            "producer key file {shown}: readable by others, expected mode 600"
+            "{what} {shown}: readable by others, expected mode 600"
         ));
     }
     Ok(())
@@ -107,7 +109,7 @@ fn check_private(path: &Path) -> Result<(), String> {
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn check_private(_path: &Path) -> Result<(), String> {
+pub(crate) fn check_private(_path: &Path, _what: &str) -> Result<(), String> {
     Ok(())
 }
 

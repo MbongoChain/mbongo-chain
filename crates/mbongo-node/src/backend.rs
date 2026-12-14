@@ -359,6 +359,12 @@ impl<S: Storage> NodeBackend<S> {
         self.gate = Arc::new(gate);
     }
 
+    /// Holds the single writer, for a test that needs admission to wait.
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.writer).lock_owned().await
+    }
+
     /// Waits for the single writer.
     async fn lock_writer(&self) -> Writer<'_> {
         Writer {
@@ -1541,8 +1547,8 @@ impl<S: Storage> NodeBackend<S> {
         let Some(forwarder) = &self.forwarder else {
             return Err(BackendError::submission(
                 SubmitFailure::NoRoute,
-                "this node is not the producer and has no route to it (--producer-rpc-url): the \
-                 transaction was neither sent nor kept",
+                "this node is not the producer and has no route to it (--producer-rpc-url or \
+                 --producer-endpoint): the transaction was neither sent nor kept",
             ));
         };
         let attempt = self.activity.forwarding(hash, Instant::now());
@@ -1660,8 +1666,25 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // (plan D-6): no block commits between its read of the sender's
             // committed account and its insertion. Writer, then mempool, as
             // every path takes them.
+            //
+            // INVARIANT, relied on by the forward listener (`forward_router`'s
+            // `withdrawn`): these two lock waits are the only points where this
+            // admission can pause. From here to its end it runs without one, so
+            // a caller that drops it admitted nothing, and one that sees it
+            // finish has its true answer. An await added below voids that, and
+            // a withdrawn follower's waiting request could then be reported as
+            // refused after it was admitted. `admission_pauses_only_at_its_locks`
+            // checks this.
+            // ADMISSION-NO-PAUSE-BEGIN
             let _writer = self.lock_writer().await;
             let mut pool = mempool.write().await;
+
+            // Again, now that no block can commit. The wait above may have
+            // been for the block that holds this very transaction, and the
+            // nonce rules would then refuse one that is included.
+            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                return stored_submission(&tx, &tx_hash);
+            }
 
             // Idempotent re-submission of an already pending transaction.
             // This moved ahead of the nonce rules: the transaction
@@ -1856,6 +1879,7 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                 MempoolError::PoolFull => BackendError::Internal("mempool full".to_string()),
             })?;
 
+            // ADMISSION-NO-PAUSE-END
             Ok(tx_hash.to_string())
         }
     }
@@ -8098,3 +8122,57 @@ mod producer_tests;
 #[cfg(test)]
 #[path = "backend_chain_info_tests.rs"]
 mod chain_info_tests;
+
+/// The admission invariant that the forward listener relies on.
+#[cfg(test)]
+mod admission_pause_tests {
+    use super::tests::{fund, make_backend, signed_transfer};
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    /// Between its markers, admission has two await points: its two lock
+    /// waits. Everything after them runs without a pause. Read from the source,
+    /// so that an await added there fails here, and is seen.
+    #[test]
+    fn admission_pauses_only_at_its_locks() {
+        let source = include_str!("backend.rs");
+        let begin = source.find(concat!("// ADMISSION-NO-PAUSE-", "BEGIN")).unwrap();
+        let end = source.find(concat!("// ADMISSION-NO-PAUSE-", "END")).unwrap();
+        let region = &source[begin..end];
+        assert_eq!(region.matches(".await").count(), 2, "{region}");
+        assert!(region.contains("let _writer = self.lock_writer().await;"));
+        assert!(region.contains("let mut pool = mempool.write().await;"));
+        assert_eq!(
+            source.matches(concat!("ADMISSION-NO-PAUSE-", "BEGIN")).count(),
+            1
+        );
+    }
+
+    /// A submission dropped while it waits for the writer admitted nothing:
+    /// the same transaction is admitted afterwards, once.
+    #[tokio::test]
+    async fn a_submission_dropped_while_it_waits_admits_nothing() {
+        let backend = make_backend();
+        backend.ensure_genesis(&Genesis::dev()).unwrap();
+        let sk = SigningKey::from_bytes(&[0x42; 32]);
+        fund(&backend, &sk, 1_000);
+        let tx = signed_transfer(&sk, Address([9; 32]), 1, 0);
+        let hash = compute_tx_hash(&tx);
+        let writer = backend.hold_writer().await;
+        let waiting = {
+            let (backend, tx) = (backend.clone(), tx.clone());
+            tokio::spawn(async move { backend.submit_transaction(tx).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "it did not wait for the writer");
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        drop(writer);
+        assert!(!backend.mempool.read().await.contains_hash(&hash));
+        assert_eq!(
+            backend.submit_transaction(tx).await.unwrap(),
+            hash.to_string()
+        );
+        assert!(backend.mempool.read().await.contains_hash(&hash));
+    }
+}

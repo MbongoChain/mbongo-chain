@@ -7,13 +7,19 @@
 //! the client's decision, and for an unknown outcome the client has to look at
 //! the chain first.
 //!
-//! **Loopback only.** The producer's RPC has no authentication and serves
-//! `produce_block`, so it must not be reachable from another host before an
-//! authenticated RPC profile exists (S1 plan, decision D-2). Until then the
-//! target has to be a loopback address, and anything else is refused at start.
+//! There are two routes, and neither ever stands in for the other (S1 plan,
+//! decision D-2):
+//!
+//! - [`Forwarder::loopback`]: plain HTTP to the producer's ordinary RPC, on
+//!   this host. That RPC has no authentication and serves `produce_block`, so
+//!   any other address is refused at start;
+//! - [`Forwarder::secure`]: TLS 1.3 to the producer's forward listener, with a
+//!   certificate on each side (`forward_config`).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use mbongo_core::{ChainId, Hash, Transaction};
@@ -25,6 +31,20 @@ use tokio::time::Instant;
 
 /// Forwards in flight at once. One more is refused, not queued.
 pub const MAX_IN_FLIGHT: usize = 32;
+/// Requests to the producer's forward listener at once. A forward waits for
+/// its turn, within its deadline.
+pub const MAX_SECURE_REQUESTS: usize = 2;
+/// Connections kept idle for reuse. With the requests in progress, a follower
+/// holds at most [`MAX_SECURE_CONNECTIONS`]. The client may open a new
+/// connection when a reused one is not ready yet, and drops it after: the
+/// listener's 8 places per follower leave room for those.
+const SECURE_IDLE_CONNECTIONS: usize = 2;
+/// Connections a follower holds in the usual course: those in use and those
+/// kept idle.
+pub const MAX_SECURE_CONNECTIONS: usize = MAX_SECURE_REQUESTS + SECURE_IDLE_CONNECTIONS;
+/// How long an idle connection is kept. Shorter than the listener's own limit,
+/// so the follower closes first.
+const SECURE_IDLE: Duration = Duration::from_secs(30);
 /// Longest answer read from the producer, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Longest message passed on from the producer, in characters.
@@ -34,6 +54,32 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// What [`BackendError`] puts before its message. Removed from the producer's
 /// message, so that passing it on does not repeat it.
 const ERROR_PREFIX: &str = "internal backend error: ";
+
+/// Least time between two log lines of one kind.
+const NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// Warnings that others can cause, written at most once every [`NOTE_EVERY`]
+/// for each kind. One kind never hides another.
+#[derive(Default)]
+pub(crate) struct Notes(Mutex<HashMap<&'static str, (std::time::Instant, u64)>>);
+
+impl Notes {
+    /// Warns of `kind`, with `detail`.
+    pub(crate) fn warn(&self, kind: &'static str, detail: &str) {
+        let now = std::time::Instant::now();
+        let quiet = {
+            let mut kinds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match kinds.get_mut(kind) {
+                Some((last, quiet)) if now.duration_since(*last) < NOTE_EVERY => {
+                    *quiet = quiet.saturating_add(1);
+                    return;
+                }
+                _ => kinds.insert(kind, (now, 0)).map_or(0, |(_, quiet)| quiet),
+            }
+        };
+        log::warn!("{kind}: {detail} ({quiet} more of these since the last line)");
+    }
+}
 
 /// The route to the producer.
 pub struct Forwarder {
@@ -47,6 +93,9 @@ pub struct Forwarder {
     /// it failed to answer properly.
     same_chain: AtomicBool,
     permits: Semaphore,
+    /// On the secure route, the connections a forward may use at once.
+    connections: Option<Semaphore>,
+    notes: Notes,
 }
 
 /// Why a request to the target gave no JSON-RPC answer.
@@ -76,16 +125,57 @@ impl Forwarder {
     ///
     /// If `url` is not `http://<loopback address>[:port]/rpc`, with no
     /// credentials, query or fragment.
-    pub fn new(url: &str, timeout: Duration, chain_id: ChainId) -> Result<Self, String> {
+    pub fn loopback(url: &str, timeout: Duration, chain_id: ChainId) -> Result<Self, String> {
         let url = loopback_rpc_url(url)?;
-        let http = reqwest::Client::builder()
+        Self::build(reqwest::Client::builder(), url, timeout, chain_id)
+    }
+
+    /// A route to the producer's forward listener at `url`, for a node of the
+    /// network `chain_id`. `tls` carries this node's certificate and whom it
+    /// trusts (`forward_config::ProducerEndpoint`). Nothing is sent before the
+    /// first submission, and nothing ever without TLS.
+    ///
+    /// # Errors
+    ///
+    /// If the HTTP client cannot be built.
+    pub fn secure(
+        url: reqwest::Url,
+        tls: rustls::ClientConfig,
+        timeout: Duration,
+        chain_id: ChainId,
+    ) -> Result<Self, String> {
+        // Connections are kept and reused: a connected follower needs no
+        // handshake to forward. A request is sent only on a connection that
+        // works; if one closed before the request left, the client opens
+        // another, and nothing was sent twice.
+        let builder = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .https_only(true)
+            .pool_max_idle_per_host(SECURE_IDLE_CONNECTIONS)
+            .pool_idle_timeout(SECURE_IDLE);
+        let mut route = Self::build(builder, url, timeout, chain_id)?;
+        route.connections = Some(Semaphore::new(MAX_SECURE_REQUESTS));
+        Ok(route)
+    }
+
+    fn build(
+        builder: reqwest::ClientBuilder,
+        url: reqwest::Url,
+        timeout: Duration,
+        chain_id: ChainId,
+    ) -> Result<Self, String> {
+        // The loopback route opens a connection for each request. Its pool is
+        // set below; a later setting of the secure route's is kept.
+        let builder = if builder_has_pool(&url) {
+            builder
+        } else {
+            builder.pool_max_idle_per_host(0)
+        };
+        let http = builder
             .connect_timeout(CONNECT_TIMEOUT.min(timeout / 2))
             .redirect(Policy::none())
             .no_proxy()
             .http1_only()
-            // A new connection for each request. A pooled one that the
-            // producer closed meanwhile would blur "not sent" and "unknown".
-            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
         Ok(Self {
@@ -95,6 +185,8 @@ impl Forwarder {
             chain_id,
             same_chain: AtomicBool::new(false),
             permits: Semaphore::new(MAX_IN_FLIGHT),
+            connections: None,
+            notes: Notes::default(),
         })
     }
 
@@ -153,8 +245,18 @@ impl Forwarder {
             }
             Err(NoAnswer::Bad(why)) => return Err(misrouted(format!("is not a node: {why}"))),
         };
-        let Answer::Result(info) = answer else {
-            return Err(misrouted("does not say which network it runs".to_string()));
+        let info = match answer {
+            Answer::Result(info) => info,
+            Answer::Error { kind, message } => {
+                return Err(match kind.as_deref() {
+                    Some("not_authorized") => not_authorized(),
+                    Some("producer_error") => BackendError::submission(
+                        SubmitFailure::NotDelivered,
+                        format!("the producer did not take it: {}", shorten(&message)),
+                    ),
+                    _ => misrouted("does not say which network it runs".to_string()),
+                })
+            }
         };
         let ours = format!("0x{}", self.chain_id);
         match info.get("chain_id").and_then(Value::as_str) {
@@ -173,6 +275,18 @@ impl Forwarder {
         params: Option<Value>,
         deadline: Instant,
     ) -> Result<Answer, NoAnswer> {
+        // On the secure route, one of the few connections. Nothing is sent
+        // while waiting for it.
+        let _connection = match &self.connections {
+            Some(connections) => {
+                let wait = tokio::time::timeout_at(deadline, connections.acquire()).await;
+                match wait {
+                    Ok(Ok(permit)) => Some(permit),
+                    _ => return Err(NoAnswer::NotSent("no connection free in time".to_string())),
+                }
+            }
+            None => None,
+        };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(NoAnswer::NotSent("deadline passed".to_string()));
@@ -190,6 +304,10 @@ impl Forwarder {
             .send()
             .await
             .map_err(|e| {
+                if let Some(why) = tls_reason(&e) {
+                    // For the operator, who alone can act on it.
+                    self.notes.warn("TLS with the producer failed", &why);
+                }
                 if e.is_connect() {
                     NoAnswer::NotSent("no connection".to_string())
                 } else if e.is_timeout() {
@@ -218,6 +336,14 @@ impl Forwarder {
         }
         read_envelope(&bytes).ok_or_else(|| NoAnswer::Bad("it is not JSON-RPC".to_string()))
     }
+}
+
+/// Whether the route to `url` keeps connections: the secure one does. The
+/// loopback route opens one for each request, because a pooled connection that
+/// the producer's ordinary RPC closed meanwhile would blur "not sent" and
+/// "unknown", and that RPC has no limit on connections to protect.
+fn builder_has_pool(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
 }
 
 /// `http://<loopback address>[:port]/rpc`, or why not.
@@ -283,11 +409,11 @@ fn read_submission(outcome: Result<Answer, NoAnswer>, hash: &Hash) -> Result<Str
                 Some("already_included") => SubmitFailure::AlreadyIncluded,
                 Some("producer_error") => SubmitFailure::ProducerError,
                 Some("misrouted") => SubmitFailure::Misrouted,
+                Some("not_authorized") => return Err(not_authorized()),
                 // A producer gives no other class, so this proves nothing.
                 Some(_) => SubmitFailure::BadResponse,
             };
-            let message = message.strip_prefix(ERROR_PREFIX).unwrap_or(&message);
-            (failure, message.chars().take(MAX_MESSAGE_CHARS).collect())
+            (failure, shorten(&message))
         }
         Err(NoAnswer::NotSent(why)) => (
             SubmitFailure::NotDelivered,
@@ -303,6 +429,37 @@ fn read_submission(outcome: Result<Answer, NoAnswer>, hash: &Hash) -> Result<Str
         ),
     };
     Err(BackendError::submission(failure, message))
+}
+
+/// The producer's message, bounded, and without the prefix this node adds.
+fn shorten(message: &str) -> String {
+    let message = message.strip_prefix(ERROR_PREFIX).unwrap_or(message);
+    message.chars().take(MAX_MESSAGE_CHARS).collect()
+}
+
+fn not_authorized() -> BackendError {
+    BackendError::submission(
+        SubmitFailure::NotAuthorized,
+        "the producer does not accept this node: the transaction was not admitted, and an \
+         operator has to act",
+    )
+}
+
+/// What TLS says about a failed request, if TLS is why it failed. It can name
+/// certificates, and never holds a key.
+fn tls_reason(error: &reqwest::Error) -> Option<String> {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+            return Some(tls.to_string());
+        }
+        // An I/O error skips the error it wraps, and gives that one's source.
+        next = match error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        };
+    }
+    None
 }
 
 #[cfg(test)]

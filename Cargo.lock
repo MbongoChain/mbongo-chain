@@ -2765,6 +2765,8 @@ dependencies = [
  "ed25519-dalek",
  "env_logger",
  "hex",
+ "hyper 1.8.1",
+ "hyper-util",
  "libc",
  "libp2p",
  "log",
@@ -2779,10 +2781,12 @@ dependencies = [
  "parity-scale-codec",
  "reqwest",
  "rocksdb",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

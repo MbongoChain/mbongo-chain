@@ -113,7 +113,7 @@ async fn a_follower_tells_a_failed_forward_from_an_unknown_transaction() {
     let url = format!("http://{}/rpc", free.local_addr().unwrap());
     drop(free);
     let chain = Genesis::dev().chain_id;
-    node.set_forwarder(Forwarder::new(&url, Duration::from_secs(2), chain).unwrap());
+    node.set_forwarder(Forwarder::loopback(&url, Duration::from_secs(2), chain).unwrap());
     node.submit_transaction(tx).await.unwrap_err();
     assert_eq!(
         status_of(&node, &hash).await,
@@ -134,7 +134,7 @@ async fn an_abandoned_forward_stays_an_unknown_outcome() {
     let url = format!("http://{}/rpc", listener.local_addr().unwrap());
     let mut node = follower();
     let chain = Genesis::dev().chain_id;
-    node.set_forwarder(Forwarder::new(&url, Duration::from_secs(30), chain).unwrap());
+    node.set_forwarder(Forwarder::loopback(&url, Duration::from_secs(30), chain).unwrap());
     let tx = signed_transfer(&key(0x44), Address([9; 32]), 5, 0);
     let hash = compute_tx_hash(&tx);
     let submission = node.submit_transaction(tx);

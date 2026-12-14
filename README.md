@@ -121,7 +121,8 @@ cargo run --bin mbongo-node -- --dev --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30
 A follower holds no transaction. It sends each one it is given to the producer at
 `--producer-rpc-url`, and answers with the hash only once the producer has admitted it.
 Without that flag it refuses them. The address must be on the same host (loopback): the
-producer's RPC has no authentication.
+producer's RPC has no authentication. For a producer on another host, both sides need
+certificates: see [`docs/runbooks/AUTHENTICATED_FORWARDING.md`](docs/runbooks/AUTHENTICATED_FORWARDING.md).
 
 Every node needs exactly one of `--dev` (the built-in dev genesis, public test
 keys) and `--genesis <file>` (a network defined by its genesis file, RFC 0006
