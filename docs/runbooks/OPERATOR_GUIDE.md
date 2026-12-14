@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **DRAFT.** It describes `dev` at ``24485c6c``. It is not yet the guide of a release: MVP v0.2 has no release, no locked protocol v0.5 and no published binaries |
+| **Status** | **DRAFT.** It describes `dev` at ``66d0b6bd``, which includes forwarding between machines (section 11). It is not yet the guide of a release: MVP v0.2 has no release, no locked protocol v0.5 and no published binaries |
 | **For** | Someone who runs nodes of a **private test network**: a producer and followers, operated by people who know each other |
 | **Not for** | A public network, real funds, or keys that matter |
 | **Related** | [`DEVNET_V0.4_OPERATIONS.md`](DEVNET_V0.4_OPERATIONS.md), the Compute vertical on protocol v0.4 |
@@ -77,10 +77,9 @@ start banner prints `P2P: 0.0.0.0:<port>` whatever `--p2p-host` says.
 
 - `--bootnodes`: the producer's P2P address, or any other node's. They are dialled again whenever not connected.
 - `--node-key-file`: a stable P2P identity, needed if others pin it with `/p2p/<id>` in their bootnodes.
-- `--producer-rpc-url`: where submitted transactions go. **Loopback only on `dev`:** the follower must be on the
-  producer's machine. Without the flag, a follower refuses every well-formed submission, as `no_route`. A malformed or badly signed one
-  is `invalid`, and one already in a block returns its hash. Forwarding across
-  machines is section 11, and is not merged.
+- `--producer-rpc-url`: where submitted transactions go. **Loopback only:** the follower must be on the
+  producer's machine. A follower on another machine uses `--producer-endpoint` instead (section 11). Without the flag, a follower refuses every well-formed submission, as `no_route`. A malformed or badly signed one
+  is `invalid`, and one already in a block returns its hash.
 
 ### 3.4 Ports
 
@@ -93,8 +92,8 @@ start banner prints `P2P: 0.0.0.0:<port>` whatever `--p2p-host` says.
 **Keep a producer's RPC on loopback.** It has no authentication, and anyone who reaches it can make the node
 produce a block or submit transactions. **Loopback is not enough on a machine with a browser:** the RPC accepts
 requests from any web origin, so a page open in a browser on that machine can call it. Run a producer on a machine
-where nobody browses. `dev` does not stop you from binding it elsewhere: a check that
-refuses that outside `--dev` comes with #309, which is not merged.
+where nobody browses. Outside `--dev`, a producer refuses an `--rpc-host` that is not a loopback address; with
+`--dev`, nothing stops you.
 
 - mDNS discovery is on by default and advertises the node on every interface. On a network you do not fully
   control, pass `--no-mdns` and use `--bootnodes`.
@@ -107,7 +106,7 @@ would need a new dependency. **Before the first start, and after every copy or r
 the node's account can read, and only administrators can change:
 
 - the producer key file (`--producer-key-file`);
-- on a release with forwarding (section 11), the TLS `.key` files, the listener and endpoint files, and the
+- with forwarding (section 11), the TLS `.key` files, the listener and endpoint files, and the
   list of followers, whose writer decides who may forward;
 - the data directory, and any directory that holds these files.
 
@@ -231,21 +230,30 @@ restarts described here.
 - **No wallet, keystore or faucet:** deferred (AC2 and AC3 are not met). Transactions are signed with development
   identities.
 - **No authentication on RPC or REST,** and no limit on their requests.
-- **Forwarding works between nodes on one machine only,** on `dev`.
+- **Forwarding between machines** (section 11) has been tested on isolated networks on one machine only.
 - **Multi-host operation has not been validated on separate machines.** That is part of S4.
 - Pending transactions, and what a node remembers of others, are lost on restart.
 - No fees: the mempool's limits are the only defence against a flood of valid transactions.
 - **Nothing here is quantum-resistant.** See section 10.1 of `S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`.
 
-## 11. PROVISIONAL: forwarding between machines
+## 11. Forwarding between machines (private experimental MVP)
 
-> **Not merged. Not a capability of `dev`.** It is pull request #309, approved as an architecture and waiting for an
-> independent security review. Everything in this section can change. Do not deploy it on a network you rely on.
+> **On `dev` since #320 (`66d0b6bd`), for a private experimental network only.** It has been tested on isolated
+> networks on one machine, not yet on separate machines: that is S4. It has had an independent AI technical review
+> and **no human security audit**. The owner allowed it for the private experimental MVP under the restrictions
+> below; a human audit remains required before any public or real-financial use.
 
 **What it adds:** a producer opens a separate listener, `--forward-listener <file>`, that takes transactions from
 followers on other machines over **TLS 1.3, with a certificate on each side, and an explicit list of
 certificates.** A follower uses `--producer-endpoint <file>` instead of `--producer-rpc-url`. Its full runbook is
-`docs/runbooks/AUTHENTICATED_FORWARDING.md` on that branch.
+[`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md).
+
+**Restrictions, all required:**
+
+- No public network. No real financial assets, and no third party's funds.
+- Operators identified and authorized by the network's owner.
+- The firewall rule and authenticated forwarding, as below.
+- The resource limits of section 7 and the requirements below.
 
 **Certificates.** Each node makes its own key and certificate with `openssl`, and the key never leaves the
 machine. Operators exchange the certificates, and check each SHA-256 by another channel, such as a call.
@@ -260,39 +268,60 @@ refused at its next request, with no restart. There is no revocation list and no
 **Firewall: required,** not advised. Let in, on the forward port, the followers' addresses and nothing else. The node
 does not check it.
 
-**Residual risk, as #309 stands.** Measured on isolated networks on one machine: **three hostile source addresses
-that reach the port stop most forwarding, and six stop all of it,** while blocks go on.
-
-**Planned change: SEC-01.** Its design is accepted and on `dev`:
+**Admission (SEC-01).** The design is
 [`S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md`](../architecture/S3_FORWARD_LISTENER_ADMISSION_PROPOSAL.md), section 5.1.
-Its implementation, #316, is not merged, and is built on #309, which is not either.
-What it would change for an operator:
 
-| | As #309 stands | With SEC-01 |
-|---|---|---|
-| Connections of a follower | One for each transaction | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
-| Before authentication | 128 places, 48 for one source address | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it |
-| After authentication | Shared with the above | **80 places of their own, 8 for one follower** |
-| A follower withdrawn | Refused at its next request | The list is read every 250 ms. Then its new requests are refused, one still waiting for admission is stopped with nothing admitted, and its connections close. A list not read for 1 s accepts no one |
-| A connection's life | One request | Idle at most 60 s, renewed after 10 minutes. A certificate's dates are checked at each request |
+| | |
+|---|---|
+| Connections of a follower | **Up to 4, kept and reused.** A connected follower does not compete for handshakes |
+| Before authentication | **48 places, 4 for one source address,** and 1 s to begin a handshake, 3 s to end it, both counted from the connection |
+| After authentication | **80 places of their own, 8 for one follower** |
+| A follower withdrawn | The list is read every 250 ms. Then its new requests are refused, one still waiting for admission is stopped with nothing admitted, and its connections are closed, then dropped 250 ms later whatever they were still sending. A list not read for 1 s accepts no one. These times run from the node's read of the file: a disk that stalls delays the read, and the node does not bound that |
+| A connection's life | Idle at most 60 s, renewed after 10 minutes, and ended after 10 min 20 s in any case. A follower that does not read its answers for 5 s loses the connection. A certificate's dates are checked at each request and every 250 ms on an open connection, so an expired certificate's connections close |
 
 **Even then,** a follower that has to connect while the handshake stage is full is refused, and knows that nothing
 was sent. **Followers behind one address share its 4 places,** so two that connect at the same moment can be refused
 once.
 
-**Measured in #316, isolated networks on one machine (not separate hosts):**
+**Measured on the merged code, three runs, isolated networks on one machine (not separate hosts):**
 
 | Situation | Result |
 |---|---|
-| A connected follower, 1 to 24 hostile sources | Forwarding goes on: every transaction admitted |
-| A follower that restarts, firewall rule in place, 64 hostile sources outside it | Back in milliseconds |
-| **No firewall rule, 24 hostile sources:** a follower that restarts | Back after 8 ms to 9.3 s, depending on the run |
-| **No firewall rule, 24 hostile sources:** a follower that starts | 3 s, 6 s, and **never within 30 s** in one run |
+| A connected follower, 1 to 24 hostile sources, and 64 that the rule lets in | Forwarding goes on: every transaction admitted |
+| A follower that restarts, firewall rule in place, 64 hostile sources outside it | Back in 5.9 ms to 6.5 ms |
+| A follower that starts, the same | First forward in 6.2 ms to 10.1 ms |
+| **No firewall rule, 6 hostile sources:** a follower that restarts | Back in 0.22 s to 0.44 s |
+| **No firewall rule, 24 hostile sources** (measured before the last correction, on #318) | A follower that restarts: back after 0.55 s to 9.3 s. One that starts: 1.2 s to 5.9 s; on earlier candidates, **never within 30 s** in one run of each |
+| **Hostile hosts that the rule lets in:** a follower that starts | 1 host: 6 ms. 6: up to 0.54 s. 12: up to 1.17 s. **64: never within 30 s,** in each of the three runs |
 
 **So the firewall decides whether a follower can come back.** Without the rule, or with a rule that lets the wrong
 addresses in, anyone who reaches the forward port can keep followers from starting or reconnecting, for as long as
 they keep at it. Followers already connected keep forwarding. Blocks go on either way. A host that the rule lets in
-and that turns hostile holds at most 4 places before authentication; the listener has 48.
+and that turns hostile holds at most 4 places before authentication; the listener has 48. **Enough such hosts
+keep followers from starting:** 64 did, in every run. So let in only the followers' own addresses, and treat a
+follower host that may be compromised as an incident: remove its certificate from the list and its address from
+the rule.
+
+**Accepted risks, private experimental MVP only.** The owner accepted two measured risks. Neither is a guarantee
+for any other kind of network.
+
+1. **Allowed hosts that turn hostile can keep followers from starting or reconnecting,** as the table shows.
+   Followers already connected, and blocks, are not affected.
+2. **The producer's CPU at 64 allowed sources.** The acceptance criterion is under 1 core above the producer's
+   normal use. With 64 hostile sources that the rule lets in, it used **1.02 to 1.06 cores above** on a 4-vCPU
+   cloud machine, and 1.05 to 1.14 on another cloud runner. Blocks were not slowed, and memory grew by about 5 MiB. The criterion
+   is recorded as **not met, risk accepted**; it was not relaxed.
+
+**Provisional requirements for a producer that forwards.** These are measured on one kind of machine. They are
+not certified minimums, and a machine that meets them is not proven to meet the criterion; separate machines will
+test them in S4.
+
+- At least 4 vCPU, and no CPU quota below 2 cores for the node.
+- At least 4 GiB of memory available to the node.
+- The firewall rule, and authenticated forwarding: required.
+- **At most 64 allowed source addresses,** until more are measured.
+- Monitoring of CPU, memory, block height and the forwarding counters of `/status`.
+- On Windows, the file permissions of section 3.5, checked.
 
 **Deployment check, before relying on it:**
 
