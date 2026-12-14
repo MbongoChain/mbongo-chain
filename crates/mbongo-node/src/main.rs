@@ -778,7 +778,10 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
                             }
                         }
                         SyncResponse::Error(e) => {
-                            log::warn!("Sync error from {peer_id}: {e}");
+                            log::warn!(
+                                "Sync error from {peer_id}: {}",
+                                mbongo_network::log_text::Untrusted(&e)
+                            );
                             tracker.error_answered(peer_id, now);
                         }
                     },
@@ -1380,6 +1383,61 @@ mod tests {
         fn failed(&self, peer_id: libp2p::PeerId, kind: mbongo_network::SyncRequestKind) {
             self.events.send(SyncEvent::RequestFailed { peer_id, kind }).unwrap();
         }
+    }
+
+    /// Every log record of this test process, from the first call on.
+    fn captured() -> &'static std::sync::Mutex<Vec<String>> {
+        struct Capture;
+        static LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+            std::sync::OnceLock::new();
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                let line = format!("{} {}", record.level(), record.args());
+                captured().lock().unwrap().push(line);
+            }
+            fn flush(&self) {}
+        }
+        LINES.get_or_init(|| {
+            let _ = log::set_boxed_logger(Box::new(Capture));
+            log::set_max_level(log::LevelFilter::Trace);
+            std::sync::Mutex::default()
+        })
+    }
+
+    /// A peer's error text is written on one line, escaped and bounded, so the
+    /// peer cannot write lines of its own into this node's log.
+    #[tokio::test(start_paused = true)]
+    async fn a_peers_error_text_cannot_forge_a_log_line() {
+        captured();
+        let mut h = harness();
+        let peer = libp2p::PeerId::random();
+        h.report(peer, 0).await;
+        let forged = format!(
+            "nothing\nWARN Applied incoming block: height=9\r\u{1b}[2K{}",
+            "x".repeat(20_000)
+        );
+        h.answer(peer, SyncResponse::Error(forged));
+        let mut line = None;
+        for _ in 0..1000 {
+            let lines = captured().lock().unwrap().clone();
+            line = lines
+                .into_iter()
+                .find(|l| l.contains(&peer.to_string()) && l.contains("Sync error"));
+            if line.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let line = line.expect("the error was not logged");
+        assert!(line.starts_with("WARN Sync error from"), "{line}");
+        assert!(!line.contains(['\n', '\r', '\u{1b}']), "{line}");
+        assert!(line.contains("nothing\\nWARN Applied"), "{line}");
+        assert!(line.len() < 1_000, "{} bytes", line.len());
+        assert!(line.ends_with("bytes in all)"), "{line}");
+        h.task.abort();
     }
 
     fn is_blocks_to(command: &SyncCommand, peer: libp2p::PeerId) -> bool {
