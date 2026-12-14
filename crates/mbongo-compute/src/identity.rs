@@ -11,7 +11,7 @@
 //! Only the executor identity is cryptographic. Everything else is an
 //! opaque, off-chain identifier that never touches consensus.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use mbongo_core::Address;
 
 /// A 32-byte opaque identifier, hex on display.
@@ -158,12 +158,11 @@ pub fn possession_message(domain: &str, context: &[u8], challenge: &Challenge) -
     m
 }
 
-/// Verifies an Ed25519 signature by `address` over `message`.
+/// Verifies an Ed25519 signature by `address` over `message`, under the
+/// strict definition of RFC 0006 §3 that transactions, blocks and receipts
+/// already use ([`mbongo_core::crypto::verify_ed25519_strict`]).
 pub fn verify_signature(address: &Address, message: &[u8], signature: &[u8; 64]) -> bool {
-    let Ok(pk) = VerifyingKey::from_bytes(&address.0) else {
-        return false;
-    };
-    pk.verify(message, &Signature::from_bytes(signature)).is_ok()
+    mbongo_core::crypto::verify_ed25519_strict(&address.0, message, signature)
 }
 
 /// Verifies a possession proof by `executor` over `(domain, context, challenge)`.
