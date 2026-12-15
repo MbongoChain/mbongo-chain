@@ -9,7 +9,7 @@ bound receipts. It uses existing capabilities only, through the scripts in
 |---|---|
 | **For** | The **private experimental MVP**: identified operators, no public network, no real financial assets or third-party funds. These restrictions are required (operator guide, section 11) |
 | **Not** | A human security audit. Forwarding has had none; one is required before any public or real-financial use |
-| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). It has **not** yet been run on separate machines. That run is S4 |
+| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, **two of three nodes so far** (section 13). S4 is not accepted |
 | **Read first** | [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md), section 11, and [`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md) |
 
 > Every key here is a **test key**. `network.mjs` makes new ones for each network. Never fund them with anything
@@ -161,3 +161,81 @@ The local test ran on one machine, on 2026-12-14.
   - a follower restart and a producer restart, each followed by more included transfers;
   - all nodes at the same height and head.
 - **Not shown:** anything about separate machines, real network paths, other hardware, or load. Those are S4.
+
+## 13. First run on separate machines, 2026-12-15 (in progress)
+
+The network `mbongo-private-1`, commit `36888ab6`, the same verified genesis and binaries on every node. Addresses and
+certificates are in the network's private configuration repository, not here. **This is operational evidence, not
+S4 acceptance.**
+
+| Machine | Role | State |
+|---|---|---|
+| Cloud VPS in Europe, Ubuntu 24.04, 6 vCPU, 12 GB | Producer | Running as a system service |
+| Laptop in North America, Ubuntu 24.04 under WSL2 | `mbongo-follower-01` | Connected |
+| Second computer, native Windows | `mbongo-follower-02` | **Not connected yet** |
+
+### 13.1 Multi-host blockchain operation
+
+- **Synchronization:** the producer and follower-01 reported the same `height` and `head_hash` at each comparison
+  (heights 11, 52, 172 and 247).
+- **Transactions:** 20 of 20 transfers sent through follower-01 were included, and read as `included` on both nodes.
+- **Producer restart:** the service was restarted without `--producer-start-alone`. It reported `catching_up`, then
+  produced again on the existing chain. A restart of the whole machine was not tested.
+- **Firewall, from outside:** a cloud runner that is not a listed follower reached port 22 (the positive control), and
+  could not connect to 9955, 30333, 9944 or 8080. From follower-01's listed address, 9955 and 30333 were open. The
+  check covered IPv4 only; the node listens on no IPv6 address.
+
+### 13.2 Compute, on the VPS
+
+5 of 5 flows gave a bound receipt (tasks and receipts between heights 158 and 172). Client, control plane and worker all
+ran on the producer's machine, as in section 9.
+
+### 13.3 Compute, away from the VPS
+
+3 of 3 flows gave a bound receipt (heights 239 to 247). The same test binary ran on follower-01's machine, against
+follower-01's own RPC and REST. The tasks and the receipts reached the producer through authenticated forwarding: its
+counter of accepted forwards went from 20 to 26. The six blocks that hold them were read from both nodes and were
+identical.
+
+**What this does not show.** Client, control plane, data plane and worker ran in **one process**, on one machine. The
+reference data plane is in memory, so the private input did not travel between machines. The workload was the reference
+`reverse-bytes` profile, not a useful one. A client on one machine using a provider on another was not run: the
+provider service listens on loopback only and leaves remote exposure and TLS to its operator.
+
+### 13.4 Deviations from this runbook
+
+- **Order.** Section 7 says not to go on before the outsider check passes. The 20 transfers were sent first. The check
+  passed afterwards: first from an unlisted source inside the VPS, then from outside. The firewall rule itself was in
+  place, and read back, before the producer started.
+- **Authority key backup.** The encrypted recovery copy was not complete when the key was put on the producer and the
+  network started. **Still open.** The original was kept.
+- **Follower-01's host.** WSL stops an idle distribution, so the follower depends on a session being kept open. It does
+  not come back by itself after a restart of that computer.
+
+### 13.5 Status
+
+| Item | Status |
+|---|---|
+| Producer and one follower on separate machines, transfers, producer service restart | Done |
+| Firewall check from outside, ports 9955 and 30333 | Done |
+| Compute with bound receipts, on the VPS and on another machine | Done, within the limits of 13.3 |
+| Encrypted authority key backup, recoverability verified | **Open** |
+| follower-02 connected; three nodes at one height and hash; transfers through it, included on all three | **Open** |
+
+**S4 (#208) still requires,** among others: evidence for each criterion in force, AC1 and AC4 to AC11
+([specification](../product/MVP_v0.2_NETWORK_READINESS.md), section 6). In particular, none of these was run here:
+- the explicit failure of a follower with no route to the producer (AC4);
+- total-supply conservation over the complete state (AC6);
+- the refusal of a forged block and of a transaction for another network (AC7);
+- a generic job on the contained provider (AC8);
+- recovery of every role, with state agreeing on all nodes (AC9);
+- a clean setup from published artifacts, following the guide alone (AC10).
+
+AC2 and AC3 stay deferred, not met.
+
+**Security residuals, unchanged by this run:**
+- The two risks the owner accepted for the private experimental MVP (operator guide, section 11): allowed hosts that
+  turn hostile can keep followers from starting, and the producer's CPU criterion A6 is **not met**, risk accepted.
+- On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
+  milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
+- Forwarding has had no human security audit.
