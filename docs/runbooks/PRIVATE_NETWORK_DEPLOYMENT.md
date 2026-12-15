@@ -164,6 +164,9 @@ The local test ran on one machine, on 2026-12-14.
 
 ## 13. First run on separate machines, 2026-12-15 (in progress)
 
+**Milestone: 2026-12-15 is the first day MbongoChain ran as an operational private network on separate machines,** with
+a producer and one follower on two continents.
+
 The network `mbongo-private-1`, commit `36888ab6`, the same verified genesis and binaries on every node. Addresses and
 certificates are in the network's private configuration repository, not here. **This is operational evidence, not
 S4 acceptance.**
@@ -219,7 +222,9 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 | Producer and one follower on separate machines, transfers, producer service restart | Done |
 | Firewall check from outside, ports 9955 and 30333 | Done |
 | Compute with bound receipts, on the VPS and on another machine | Done, within the limits of 13.3 |
+| Compute with a client on one machine and a provider on another | **Not shown** |
 | Encrypted authority key backup, recoverability verified | **Open** |
+| Producer certificate and endpoints published in the private configuration repository, after review | Done |
 | follower-02 connected; three nodes at one height and hash; transfers through it, included on all three | **Open** |
 
 **S4 (#208) still requires,** among others: evidence for each criterion in force, AC1 and AC4 to AC11
