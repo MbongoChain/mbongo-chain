@@ -219,6 +219,26 @@ reference data plane is in memory, so the private input did not travel between m
 `reverse-bytes` profile, not a useful one. A client on one machine using a provider on another was not run: the
 provider service listens on loopback only and leaves remote exposure and TLS to its operator.
 
+#### First real AI inference, 2026-12-16
+
+The flows above used the reference workload. This one ran a **real language model**, with the existing MVP tools
+([`MVP_HTTP_CLI.md`](../product/MVP_HTTP_CLI.md)) built from the deployed sources, unchanged. The input was the
+repository's synthetic CV: no real person.
+
+| | |
+|---|---|
+| Model and runtime | Qwen3-4B, Q4_K_M, SHA-256 `3605803b…e597`, on the pinned llama.cpp build, CPU only |
+| Profile | `mbongo-infer:v1 / kaayu-cv-extract:v3`: CV text to a structured JSON profile |
+| Task and receipt | Task `71898849…e8f0` in block 8353, receipt in block 8366. Both blocks were identical on the producer and follower-01 |
+| Client checks | Receipt, result bytes and schema **verified**. Accuracy of the extraction: **not assessed** |
+| Time | 56.9 s of inference, 73.9 s from submission to verified result |
+| Size | 1,161 tokens in, 271 out, 1,176 bytes of result |
+| Resources | About 6 cores of a 6-core laptop during inference, 5.4 GB of memory at the peak |
+
+Neither block contains text of the CV. Mbongo Explorer showed the task and the receipt. **Limits:** one run, so no
+performance figure follows from it. The client and the provider were two processes on **one machine**, follower-01's, and
+the service keeps its state in memory. This profile extracts CV data: it is not a conversational model.
+
 ### 13.4 Deviations from this runbook
 
 - **Order.** Section 7 says not to go on before the outsider check passes. The 20 transfers were sent first. The check
@@ -238,7 +258,8 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 - **Authority key backup.** The encrypted recovery copy was not complete when the key was put on the producer and the
   network started. **Still open:** no encrypted copy exists yet, so none has been verified. The original was kept.
 - **Follower-01's host.** WSL stops an idle distribution, so the follower depends on a session being kept open. It does
-  not come back by itself after a restart of that computer.
+  not come back by itself after a restart of that computer. On 2026-12-16 it stopped when the computer slept, and caught
+  up once it was started again.
 
 ### 13.5 Status
 
@@ -247,6 +268,7 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 | Producer and two followers on separate machines, 25 of 25 transfers, producer service restart | Done |
 | Firewall check from outside, ports 9955 and 30333 | Done |
 | Compute with bound receipts: 5 flows on the VPS, 3 on another machine | Done, within the limits of 13.3 |
+| Real AI inference with a verified receipt, on one machine | Done, one run, 2026-12-16 |
 | Compute with a client on one machine and a provider on another | **Not shown** |
 | Encrypted authority key backup, recoverability verified | **Open** |
 | Producer certificate and endpoints published in the private configuration repository, after review | Done |
