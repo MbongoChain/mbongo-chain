@@ -35,8 +35,8 @@ die() {
 install_provider() {
   local programs=$1 node unit
   [ -n "${MBONGO_INBOUND_ALLOW:-}" ] || die "MBONGO_INBOUND_ALLOW is required: list your SSH port"
-  for tool in nft setpriv unshare sha256sum; do
-    command -v "$tool" >/dev/null || die "$tool is missing: install nftables, util-linux and coreutils"
+  for tool in nft setpriv unshare sha256sum curl; do
+    command -v "$tool" >/dev/null || die "$tool is missing: install nftables, curl, util-linux and coreutils"
   done
   node=$(command -v "${NODE:-node}") || die "Node.js is missing"
   "$node" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 20 || (a === 20 && b >= 19) ? 0 : 1)' ||
@@ -179,7 +179,7 @@ start() {
   local i
   [ -f "$BASE/provider.json" ] || die "run configure first"
   systemctl enable --now $UNITS 2>/dev/null || true
-  systemctl restart mbongo-model
+  systemctl restart mbongo-model || explain mbongo-model
   for i in $(seq 300); do
     model_ready && break
     sleep 1

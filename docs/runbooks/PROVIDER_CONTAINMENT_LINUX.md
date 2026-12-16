@@ -90,8 +90,9 @@ A runtime may name the Unix socket of a model server that stays loaded:
 
 The service opens **one connection per job** and leaves it to the runner, as the
 descriptor numbered in `MBONGO_MODEL_FD`. The runner can open no other, to this
-server or to anything else. If the server is restarting, the job waits for it,
-60 seconds at most and within its own limit. The server runs under the account
+server or to anything else. If the socket is not there, the job waits for it, 60
+seconds at most and within its own limit: a server should create it, under this
+name, only once its model is loaded. The server runs under the account
 `mbongo-model`, which `prepare` creates, and
 [`mbongo-model.service`](../../scripts/provider/mbongo-model.service) isolates it.
 

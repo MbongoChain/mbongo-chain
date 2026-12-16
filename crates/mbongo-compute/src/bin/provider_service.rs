@@ -15,6 +15,7 @@
 //! and is for controlled local testing only.
 //! Remote exposure and TLS are the provider's responsibility.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -231,7 +232,9 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
     let containment = contain(&config, config_file)?;
     provider_config.contained = containment.as_ref().map(|c| c.proof());
     let network = provider_config.contained.is_some_and(|p| p.network_denied());
-    let models = config.runtimes.iter().filter(|r| r.model_socket.is_some()).count();
+    let models: BTreeSet<_> =
+        config.runtimes.iter().filter_map(|r| r.model_socket.clone()).collect();
+    let models = models.len();
     let store = Arc::new(ProviderStore::new(config.artifact_dir));
     let mut runtimes: Vec<Arc<dyn RuntimeAdapter>> = Vec::new();
     for r in config.runtimes {

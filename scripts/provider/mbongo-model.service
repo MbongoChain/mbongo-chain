@@ -1,6 +1,10 @@
 # The model server: the part that reads what strangers write, so it gets nothing
 # but its engine, its model and one directory for its socket. It has no network,
 # and the provider's keys, state and jobs do not exist for it.
+#
+# The engine listens under another name while it loads the model, and takes its
+# real one when it is ready. So the socket is there exactly when the model can
+# answer, and a job that finds no socket waits for it.
 [Unit]
 Description=Mbongo model server
 Requires=mbongo-provider-setup.service
@@ -14,12 +18,14 @@ User=mbongo-model
 Group=mbongo-model
 UMask=0117
 EnvironmentFile=/etc/mbongo/model.env
-ExecStartPre=/bin/rm -f /run/mbongo-model/model.sock
+ExecStartPre=/bin/rm -f /run/mbongo-model/model.sock /run/mbongo-model/loading.sock
 ExecStartPre=/bin/sh -c 'echo "$MODEL_SHA256  $MODEL_FILE" | sha256sum --check --status'
 ExecStart=@BASE@/engine/llama-server --model ${MODEL_FILE} --alias ${MODEL_ID} \
-  --host /run/mbongo-model/model.sock --ctx-size ${MODEL_CONTEXT} --parallel 1 \
+  --host /run/mbongo-model/loading.sock --ctx-size ${MODEL_CONTEXT} --parallel 1 \
   --threads ${MODEL_THREADS} --threads-batch ${MODEL_THREADS} --n-gpu-layers 0 \
   --no-webui --no-slots --no-cache-prompt --offline --log-verbosity 2
+ExecStartPost=/bin/sh -c 'until curl -sf --unix-socket /run/mbongo-model/loading.sock http://model/health; do sleep 0.2; done; \
+  mv /run/mbongo-model/loading.sock /run/mbongo-model/model.sock'
 Restart=always
 RestartSec=1
 TimeoutStartSec=300
