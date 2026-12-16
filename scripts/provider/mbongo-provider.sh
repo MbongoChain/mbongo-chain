@@ -162,6 +162,12 @@ detect() {
 J
 }
 
+# Says why a service is not running, rather than where to look.
+explain() {
+  journalctl --no-pager -o cat -n 15 -u "$1" >&2
+  die "$1 is not running: its last lines are above"
+}
+
 model_ready() {
   as_provider curl -sf --unix-socket "$SOCKET" http://model/health >/dev/null
 }
@@ -177,13 +183,13 @@ start() {
   for i in $(seq 300); do
     model_ready && break
     sleep 1
-    [ "$i" -lt 300 ] || die "the model server is not ready: journalctl -u mbongo-model"
+    [ "$i" -lt 300 ] || explain mbongo-model
   done
   systemctl restart mbongo-provider
   for i in $(seq 60); do
     curl -sf http://127.0.0.1:8760/v1/capabilities >/dev/null && break
     sleep 1
-    [ "$i" -lt 60 ] || die "the provider did not start: journalctl -u mbongo-provider"
+    [ "$i" -lt 60 ] || explain mbongo-provider
   done
   echo "the provider is running: http://127.0.0.1:8760"
 }
