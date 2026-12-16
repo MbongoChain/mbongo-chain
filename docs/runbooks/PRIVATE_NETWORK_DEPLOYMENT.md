@@ -291,11 +291,15 @@ AC2 and AC3 stay deferred, not met.
 - The two risks the owner accepted for the private experimental MVP (operator guide, section 11): allowed hosts that
   turn hostile can keep followers from starting, and the producer's CPU criterion A6 is **not met** at 64 allowed hostile
   sources, risk accepted. That acceptance covers 64 sources only, up to 1.14 cores above normal use.
-- **A6 was also exceeded outside that acceptance.** In CI run 49631138662 (the deployed code, with documentation changes
-  only), 24 hostile sources used 1.016 and 1.007 cores above normal use in 2 of 3 runs, against a limit of 1 core.
+- **A6 was also exceeded outside that acceptance, repeatedly.** With 24 hostile sources, 8 measurements of 9 in three
+  CI runs used 1.007 to 1.048 cores above normal use, against a limit of 1 core: runs 49631138662 (2 of 3), 49713472681
+  (3 of 3) and 49722727617 (3 of 3, on `dev` after the merge of #329). The code is the deployed one in all three.
   Blocks were not slowed. The other CI runs read for this code gave 0.61 to 0.63 at 24 sources. The cause is not
   established. This is **unresolved, and the owner does not accept it** (2026-12-16). It is kept for S4, and no
   threshold was changed. This network's rule lets in far fewer than 24 sources.
+- **A5 failed once.** A5 asks that a withdrawn follower's connections be gone 1 s after the list changes. In 1 measurement
+  of 3 of CI run 49713472681, one connection, opened after the change, was still there. Its transactions were refused as
+  not authorized; one had been admitted 89 ms after the change. **Unresolved, not accepted,** and kept for S4.
 - On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
   milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
 - Forwarding has had no human security audit.
