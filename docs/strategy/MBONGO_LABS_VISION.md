@@ -5,7 +5,7 @@
 | **Status** | **PROPOSED, NON-NORMATIVE.** A record of the owner's long-term strategic vision and a proposed corporate identity. It authorizes no implementation, adds no roadmap and changes no protocol, specification, name or code |
 | **Date** | 2026-12-15, against `dev` `36888ab6` |
 | **Defers to** | [`VISION_v2.md`](../VISION_v2.md) on project vision and scope, and to every other authority in [`INDEX.md`](../INDEX.md) on its own subject. Where this document and an authority disagree, the authority wins |
-| **Changes nothing in** | Repository, organization, crate, package, protocol, network or token names; [`PROTOCOL_LOCK_v0.4.md`](../specs/PROTOCOL_LOCK_v0.4.md); any RFC; the MVP scopes; the private-network deployment in progress |
+| **Changes nothing in** | Repository, organization, crate, package, protocol, network or token names; [`PROTOCOL_LOCK_v0.4.md`](../specs/PROTOCOL_LOCK_v0.4.md); any RFC; the MVP scopes; the private-network deployment |
 
 ## 1. Corporate identity
 
@@ -71,9 +71,9 @@ general-purpose L1 and has no VM (VISION_v2 P2, §6).
     ([`S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`](../architecture/S3_AUTHENTICATED_FORWARDING_PROPOSAL.md)).
 - **Experimentally validated:**
   - forwarding acceptance across isolated network namespaces on one host;
-  - the deployment procedure ([`PRIVATE_NETWORK_DEPLOYMENT.md`](../runbooks/PRIVATE_NETWORK_DEPLOYMENT.md)), tested on one machine only.
+  - the deployment procedure ([`PRIVATE_NETWORK_DEPLOYMENT.md`](../runbooks/PRIVATE_NETWORK_DEPLOYMENT.md)), tested on one machine, then first run on separate machines on 2026-12-15: one producer and two followers.
 
-  The first private network on separate machines is being deployed and is not yet operating.
+  That network is private and experimental. This is not sustained multi-host operation, and it is not S4 acceptance.
 - **Approved specification or direction:**
   - RFC 0007 (transaction location index), accepted and not implemented;
   - the protocol lock that will freeze the RFC 0006 surfaces;
@@ -186,6 +186,6 @@ This list orders attention. It does not replace the order in VISION_v2 §7 or th
 - It renames nothing: no repository, organization, crate, package, protocol, network or token.
 - It claims no legal registration, incorporation or trademark clearance for "Mbongo Labs".
 - It adds no roadmap, milestone, date or implementation gate, and authorizes no implementation.
-- It changes no protocol surface, specification, RFC, code, dependency or the deployment in progress.
+- It changes no protocol surface, specification, RFC, code, dependency or the private-network deployment.
 - It does not widen VISION_v2. Domains outside VISION_v2 (§3.5, §3.6) stay research until a separately reviewed
   vision amendment says otherwise.
