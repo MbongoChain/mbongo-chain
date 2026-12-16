@@ -72,21 +72,6 @@ Describe the technical approach at a high level:
 
 ---
 
-## Bounty Allocation
-
-**Suggested MBO Bounty:**
-
-Based on complexity and impact:
-- XS: 500-1,000 MBO
-- S: 1,000-2,500 MBO
-- M: 2,500-7,000 MBO
-- L: 7,000-15,000 MBO
-- XL: 15,000-25,000 MBO
-
-**Proposed Bounty:** `_____ MBO`
-
----
-
 ## Dependencies
 
 **Blockers:**
