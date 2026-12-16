@@ -35,7 +35,7 @@ links, start [Mbongo Explorer](../docs/integration/QUICKSTART.md#6-look-at-it-in
 **On a private network,** with its operator's agreement, change `chat.json` in that directory: `genesis`, `chain_id`, the addresses of
 **your own** node, and two key files. The consumer and the provider need two accounts that already exist. Never point it at the producer.
 
-Tests: `npm test`, in this directory. They need the built SDK, but no model and no node. CI does not run them yet.
+Tests: `npm test`, in this directory. They need the built SDK, but no model and no node. CI runs them.
 
 ## API
 
@@ -71,7 +71,7 @@ curl http://127.0.0.1:8750/v1/chat/completions \
 | `invalid_request`, `request_too_large` | 400, 413 | Nothing was submitted |
 | `unauthorized`, `forbidden` | 401, 403 | Wrong key, or a request from another site |
 | `busy` | 429 | Try again later |
-| `inference_failed` | 502 | The provider gave up |
+| `inference_failed` | 502 | The provider gave up, or signed something that is not an answer |
 | `receipt_verification_failed` | 502 | **The answer is withheld** |
 | `node_unavailable`, `provider_unavailable` | 503 | Usually before anything was submitted |
 | `timeout` | 504 | The task may still finish on the chain |

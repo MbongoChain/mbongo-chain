@@ -48,6 +48,30 @@ export function verifyExecution({ task, receipt, executor, spec, input, output }
   return checks.map(([name]) => name);
 }
 
+/** The answer inside verified bytes. A provider can sign anything, so its shape is checked too. */
+export function readAnswer(output) {
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  let answer;
+  try { answer = JSON.parse(output.toString("utf8")); } catch { /* refused below */ }
+  const choice = answer?.choices?.[0];
+  if (typeof choice?.message?.content !== "string" || !["stop", "length"].includes(choice.finish_reason)
+    || !count(answer.inference_ms) || !count(answer.usage?.prompt_tokens) || !count(answer.usage?.completion_tokens)) {
+    throw new ComputeError("inference_failed", "The provider signed something that is not an answer.");
+  }
+  return { content: choice.message.content, finishReason: choice.finish_reason, usage: { prompt_tokens: answer.usage.prompt_tokens, completion_tokens: answer.usage.completion_tokens }, inferenceMs: answer.inference_ms };
+}
+
+/** The tasks and receipts of one block, each with its position. One that cannot be read is nobody's here, and is skipped. */
+export function recordsInBlock(block) {
+  const tasks = [], receipts = [];
+  for (const [index, transaction] of block.body.transactions.entries()) {
+    const one = { body: { transactions: [transaction] } };
+    try { for (const value of computeTasksInBlock(one)) tasks.push({ index, value }); } catch { /* skipped */ }
+    try { for (const value of receiptsInBlock(one)) receipts.push({ index, value }); } catch { /* skipped */ }
+  }
+  return { tasks, receipts };
+}
+
 /** What went wrong, from job_client's one-line error. */
 export function classify(line) {
   if (/^verification failed/.test(line)) return new ComputeError("receipt_verification_failed", "The answer is withheld, because it or its receipt did not pass verification.");
@@ -83,17 +107,12 @@ export function createCompute(config) {
   async function scan(found, commitment) {
     const tip = await client.getBlockHeight();
     for (; found.next <= tip; found.next++) {
-      const block = await client.getBlockByHeight(found.next);
-      for (const [index, transaction] of block.body.transactions.entries()) {
-        const one = { body: { transactions: [transaction] } };
-        const at = { height: Number(found.next), index };
-        for (const task of computeTasksInBlock(one)) {
-          if (!found.task && same(task.inputCommitment, commitment)) found.task = { ...at, value: task, id: computeTaskId(task) };
-        }
-        for (const receipt of receiptsInBlock(one)) {
-          if (found.task && !found.receipt && same(receipt.taskId, found.task.id)) found.receipt = { ...at, value: receipt };
-        }
-      }
+      const { tasks, receipts } = recordsInBlock(await client.getBlockByHeight(found.next));
+      const height = Number(found.next);
+      const task = tasks.find((t) => same(t.value.inputCommitment, commitment));
+      if (!found.task && task) found.task = { height, ...task, id: computeTaskId(task.value) };
+      const receipt = found.task && receipts.find((t) => same(t.value.taskId, found.task.id));
+      if (!found.receipt && receipt) found.receipt = { height, ...receipt };
     }
   }
 
@@ -156,24 +175,24 @@ export function createCompute(config) {
       if (!found.task || !found.receipt) {
         throw new ComputeError("receipt_verification_failed", "The answer is withheld, because its task or its receipt is not on the chain.", evidence(found));
       }
-      let checks;
+      let checks, answer;
       try {
         checks = verifyExecution({ task: found.task.value, receipt: found.receipt.value, executor, spec, input, output });
+        answer = readAnswer(output);
       } catch (error) {
         error.evidence = evidence(found);
         throw error;
       }
-      const answer = JSON.parse(output.toString("utf8"));
       return {
-        content: answer.choices[0].message.content,
-        finishReason: answer.choices[0].finish_reason,
+        content: answer.content,
+        finishReason: answer.finishReason,
         usage: answer.usage,
         mbongo: {
           status: "verified",
           ...evidence(found),
           checks,
           duration_ms: Math.round(performance.now() - started),
-          inference_ms: answer.inference_ms,
+          inference_ms: answer.inferenceMs,
           model_identity: "declared by the provider, not verified",
         },
       };

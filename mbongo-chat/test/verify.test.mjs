@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { signBoundReceipt } from "../../sdk/typescript/dist/index.js";
-import { classify, executionSpec, inputCommitment, outputCommitment, verifyExecution } from "../compute.mjs";
+import { computeTaskTransactionToWire, signBoundReceipt, signComputeTaskTransaction } from "../../sdk/typescript/dist/index.js";
+import { classify, executionSpec, inputCommitment, outputCommitment, readAnswer, recordsInBlock, verifyExecution } from "../compute.mjs";
 
 const fromSdk = createRequire(new URL("../../sdk/typescript/package.json", import.meta.url));
 const { ed25519 } = await import(pathToFileURL(fromSdk.resolve("@noble/curves/ed25519.js")));
@@ -32,6 +32,21 @@ test("an altered receipt is refused", () => {
 });
 test("a genuine receipt of another task is refused", () => {
   refused({ ...execution(), receipt: execution({ salt: secret(8) }).receipt }, "is for this task");
+});
+test("a signed output that is not an answer is refused", () => {
+  const good = { choices: [{ finish_reason: "stop", message: { content: "hi" } }], inference_ms: 5, usage: { completion_tokens: 1, prompt_tokens: 2 } };
+  assert.equal(readAnswer(Buffer.from(JSON.stringify(good))).content, "hi");
+  for (const bad of ["", "null", "{}", JSON.stringify({ ...good, usage: undefined }), JSON.stringify({ ...good, inference_ms: "5" }),
+    JSON.stringify({ ...good, choices: [{ finish_reason: "stop", message: { content: 1 } }] }), JSON.stringify({ ...good, choices: [{ ...good.choices[0], finish_reason: "<b>" }] })]) {
+    assert.throws(() => readAnswer(Buffer.from(bad)), (e) => e.code === "inference_failed");
+  }
+});
+test("an unreadable transaction does not hide the others in its block", () => {
+  const { task } = execution();
+  const wire = computeTaskTransactionToWire(signComputeTaskTransaction(task, 0n, secret(1), secret(7)));
+  const { tasks } = recordsInBlock({ body: { transactions: [{ payload: { ComputeTask: { version: 9 } } }, { payload: { AnchorReceipt: {} } }, wire] } });
+  assert.deepEqual(tasks.map((t) => t.index), [2]);
+  assert.deepEqual(tasks[0].value.salt, task.salt);
 });
 test("job_client's errors are sorted", () => {
   const code = (line) => classify(line).code;
