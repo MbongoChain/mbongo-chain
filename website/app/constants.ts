@@ -28,7 +28,7 @@ export const GITHUB = {
     onboarding:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/onboarding.md",
     bountyLedger:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/BOUNTY_LEDGER_PUBLIC.md",
+      "https://github.com/MbongoChain/mbongo-chain/blob/fec6b3ed058ab304d66dcf41ecfacbbc1a2a9589/docs/BOUNTY_LEDGER_PUBLIC.md",
     vision:
       "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/VISION_v2.md",
     index:
