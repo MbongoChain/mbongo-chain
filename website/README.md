@@ -106,7 +106,7 @@ npm run build
 | `/` | Home | Project description, status, and core principles |
 | `/roadmap` | Roadmap | Development phases with timeline visualization |
 | `/contribute` | Contribute | Contribution circles, rules, and quick links |
-| `/bounties` | Bounties | Bounty system, ledger guarantees, and status definitions |
+| `/bounties` | Contribution record | How contributions are recorded; no token and no payment today |
 | `/docs` | Documentation | Categorized links to all repository documentation |
 
 ## Structure

@@ -17,7 +17,7 @@ const EXPLORER = [
 
 const DIRECTIONS = [
   { title: "Post-quantum cryptography", status: "Research", desc: "Nothing in MbongoChain is quantum-resistant today. A design needs an accepted RFC first." },
-  { title: "AI inference", status: "In development", desc: "A CPU inference worker exists for one structured extraction task. Wider use is the next step." },
+  { title: "AI inference", status: "In development", desc: "One workflow is demonstrated: extracting structured data from a document, on CPU. Wider use is the next step." },
   { title: "Brok AI", status: "Concept", desc: "A conversational AI application meant to run on this compute layer. Not built yet." },
   { title: "Wallet", status: "Deferred", desc: "It waits for an approved post-quantum design. There is no MbongoChain wallet today." },
   { title: "Developer and provider tools", status: "In development", desc: "A TypeScript SDK, a job client and a provider service exist. Simpler ways to use them do not yet." },
@@ -44,7 +44,7 @@ export default function HomePage() {
           </h1>
 
           <p className="text-xl sm:text-2xl font-medium text-slate-800 dark:text-slate-200 mb-4">
-            {SITE.organization}: {SITE.tagline}
+            {SITE.tagline}
           </p>
 
           <p className="text-lg sm:text-xl text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-10 leading-relaxed">
@@ -86,8 +86,8 @@ export default function HomePage() {
             Mbongo Labs and MbongoChain
           </h2>
           <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-4">
-            {SITE.organization} works on open, verifiable infrastructure for computing and artificial
-            intelligence. {SITE.name} is its foundation: a blockchain written in Rust that records commitments and
+            {SITE.name} works on open, verifiable infrastructure for computing and artificial
+            intelligence. {SITE.protocol} is its foundation: a blockchain written in Rust that records commitments and
             receipts. It does not run AI models or other workloads itself.
           </p>
           <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
@@ -115,6 +115,26 @@ export default function HomePage() {
             project&apos;s full acceptance criteria are not met yet.{" "}
             <a href={GITHUB.milestone} target="_blank" rel="noopener noreferrer" className="text-mbongo-600 dark:text-mbongo-400 hover:underline">
               Read the evidence and what is still open
+            </a>
+            .
+          </p>
+        </section>
+
+        {/* AI inference */}
+        <section className="mb-16">
+          <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
+            A real AI model, with a receipt on-chain
+          </h2>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-4">
+            On December 16, 2026, a Qwen3-4B language model read a synthetic CV and returned structured data, in 57
+            seconds on a laptop CPU. The task and its signed receipt are recorded on the private network, and the
+            client checked that the receipt matches the result.
+          </p>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
+            This was one document-extraction run, with the client and the provider on the same machine. It is not a
+            chat application, and the accuracy of the extraction was not assessed.{" "}
+            <a href={GITHUB.inferenceNotes} target="_blank" rel="noopener noreferrer" className="text-mbongo-600 dark:text-mbongo-400 hover:underline">
+              Read the technical notes
             </a>
             .
           </p>
