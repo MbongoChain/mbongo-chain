@@ -911,10 +911,12 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             "another account answering on the model socket",
             "MODEL_SOCKET",
             format!(
-                "mv {socket} {socket}.real && ({impostor} > /dev/null 2>&1 &) && sleep 1 && \
-                 chown {model} {socket}"
+                "mv {socket} {socket}.real && {{ {impostor} > /dev/null 2>&1 & \
+                 echo $! > {base}/impostor.pid; }} && sleep 1 && chown {model} {socket}"
             ),
-            format!("pkill -KILL -f '{impostor}'; rm {socket} && mv {socket}.real {socket}"),
+            format!(
+                "kill -KILL $(cat {base}/impostor.pid); rm {socket} && mv {socket}.real {socket}"
+            ),
             json!({}),
             Start::Launcher,
         ),

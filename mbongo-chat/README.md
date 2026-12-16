@@ -86,11 +86,12 @@ it starts them, but that is the provider checking itself: a consumer only has it
 
 ## Security
 
-- **The provider runs without isolation** (`isolation.mode` is `none`), as Windows allows nothing else. That is acceptable only
+- **`start.mjs` runs the provider without isolation** (`isolation.mode` is `none`), as Windows allows nothing else. That is acceptable only
   because the provider, the runner and the consumer are all yours, on one machine. **Do not serve anyone else with it.**
-- **Isolation as it exists refuses this design.** With no network, `provider_service` requires that a runner cannot reach loopback, where
-  the model server is. A real provider needs a narrow exception, designed and approved first. Nothing was changed here to get around it.
-- **The provider reads conversations in clear.** Its encrypted state keeps inputs for an hour and results for a day. The chain
+- **An isolated provider exists, on Linux:** [Compute provider](../docs/integration/COMPUTE_PROVIDER.md#serve-a-model-on-linux). It uses the same
+  runner. The gateway reaches a provider on its own machine only.
+- **Synthetic, non-sensitive text only.** No personal information, confidential document or recruitment data.
+- **The operator of the gateway and the provider read conversations in clear.** The page says so before and during use. The provider's encrypted state keeps inputs for an hour and results for a day. The chain
   holds only hashes, and a random salt keeps short messages from being guessed from them.
 - **The page keeps the key and the conversations in the browser tab's storage,** until the tab closes.
 - The model server has its own key, and gives no web page leave to read it.
