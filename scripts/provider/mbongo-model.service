@@ -9,6 +9,7 @@ StartLimitIntervalSec=600
 StartLimitBurst=10
 
 [Service]
+SyslogIdentifier=mbongo-model
 User=mbongo-model
 Group=mbongo-model
 UMask=0117

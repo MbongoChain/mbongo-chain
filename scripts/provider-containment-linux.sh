@@ -148,7 +148,7 @@ show() {
 # for the service and its runners: no /run, so no D-Bus, resolver or container
 # socket; no /tmp, /var or /dev/shm to leave files in; no home directory.
 private_view() {
-  local base=$1 path
+  local base=$1 config=$2 path
   umask 022
   mkdir -p "$VIEW"
   mount -n -t tmpfs -o mode=0755,nosuid,nodev,size=4m tmpfs "$VIEW"
@@ -168,7 +168,8 @@ private_view() {
   ln -s /proc/self/fd "$VIEW/dev/fd"
   show rw "$base"
   show rw "$CGROUP"
-  [ ! -d "$MODEL_DIR" ] || show ro "$MODEL_DIR"
+  # Only for a configuration that has a model server.
+  if grep -q '"model_socket"' "$config" && [ -d "$MODEL_DIR" ]; then show ro "$MODEL_DIR"; fi
   while read -r -d : path; do
     [ -z "$path" ] || show ro "$path"
   done <<<"$PROGRAMS:"
@@ -247,7 +248,7 @@ run() {
 confined() {
   local base=$1 service=$2 config=$3
   shift 3
-  private_view "$base"
+  private_view "$base" "$config"
   # Job directories inherit group runner from work/; 027 lets it read them.
   umask 027
   # CAP_SETUID and CAP_SETGID are what it takes to start a runner under another

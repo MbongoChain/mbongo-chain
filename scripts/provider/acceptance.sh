@@ -14,7 +14,7 @@ WORK=$(mktemp -d)
 PROVIDER="$HERE/mbongo-provider.sh"
 SOCKET=/run/mbongo-model/model.sock
 step() { printf '\n== %s\n' "$*"; }
-fail() { echo "FAIL: $*" >&2; journalctl --no-pager -n 40 -u mbongo-model -u mbongo-provider >&2; exit 1; }
+fail() { echo "FAIL: $*" >&2; journalctl --no-pager -n 40 -t mbongo-model -t mbongo-provider >&2; exit 1; }
 
 step "a chain of its own, and a consumer"
 "$PROGRAMS/mbongo-node" --dev --producer --block-time 1 --no-mdns --data-dir "$WORK/node" >"$WORK/node.log" 2>&1 &
@@ -38,7 +38,7 @@ node -e '
   fs.writeFileSync(f, JSON.stringify(c));'
 bash "$PROVIDER" start
 bash "$PROVIDER" calibrate
-journalctl -u mbongo-provider --no-pager -o cat | grep -E '^(KEY_ISOLATION|MEMORY_LIMIT|RUNNER_|MODEL_SERVERS)'
+journalctl -t mbongo-provider --no-pager -o cat | grep -E '^(KEY_ISOLATION|MEMORY_LIMIT|RUNNER_|MODEL_SERVERS)'
 
 step "requests, a restart of the engine, and attacks from inside a job"
 PID=$(systemctl show -p MainPID --value mbongo-model)

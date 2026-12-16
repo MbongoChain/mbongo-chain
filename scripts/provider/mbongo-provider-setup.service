@@ -4,6 +4,7 @@ Description=Mbongo provider: cgroup, firewall and socket directory
 Before=mbongo-model.service mbongo-provider.service
 
 [Service]
+SyslogIdentifier=mbongo-provider-setup
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/mbongo/provider.env

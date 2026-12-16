@@ -235,7 +235,7 @@ switch (params.mode) {
     break;
   }
   case "unix": {
-    const results = { run: fs.readdirSync("/run").sort() };
+    const results = { run: fs.existsSync("/run") ? fs.readdirSync("/run").sort() : [] };
     for (const { name, path: address } of params.targets) results[name] = await unixAttempt(address);
     respond(Buffer.from(JSON.stringify(sorted(results))));
     break;

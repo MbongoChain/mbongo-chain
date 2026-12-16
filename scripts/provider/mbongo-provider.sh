@@ -164,7 +164,7 @@ J
 
 # Says why a service is not running, rather than where to look.
 explain() {
-  journalctl --no-pager -o cat -n 15 -u "$1" >&2
+  journalctl --no-pager -o cat -n 15 -t "$1" >&2
   die "$1 is not running: its last lines are above"
 }
 

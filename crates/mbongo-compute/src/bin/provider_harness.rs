@@ -1443,7 +1443,14 @@ async fn prove_network(
                 ));
             }
         }
-        if seen["run"] != json!([c.model_dir.file_name().unwrap_or_default().to_string_lossy()]) {
+        // The model servers' directory is there for a service that has one.
+        let models = c.model_dir.file_name().unwrap_or_default().to_string_lossy();
+        let visible = if connected {
+            json!([])
+        } else {
+            json!([models])
+        };
+        if seen["run"] != visible {
             return Err(format!("{name}: the runner sees /run as {}", seen["run"]));
         }
         Ok(())

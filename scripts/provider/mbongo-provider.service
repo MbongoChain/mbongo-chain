@@ -1,5 +1,6 @@
 # The provider. The launcher gives it a private view of the host and drops its
-# privileges. The service then proves its isolation, or refuses to start.
+# privileges. The service then proves its isolation, or refuses to start. It sits
+# in a cgroup of its own, so its log is under its name: journalctl -t mbongo-provider
 [Unit]
 Description=Mbongo compute provider
 Requires=mbongo-provider-setup.service
@@ -7,6 +8,7 @@ Wants=mbongo-model.service
 After=mbongo-provider-setup.service mbongo-model.service network-online.target
 
 [Service]
+SyslogIdentifier=mbongo-provider
 Type=exec
 EnvironmentFile=/etc/mbongo/provider.env
 ExecStart=/bin/bash @BASE@/bin/provider-containment-linux.sh run @BASE@ @BASE@/bin/provider_service @BASE@/provider.json $MBONGO_NETWORK

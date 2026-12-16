@@ -44,7 +44,7 @@ Step 4 prints `EXECUTOR=0x…`: give it to the operator of the network, who must
 `/srv/mbongo/keys/executor.key`.** It is your identity, it is never replaced, and whoever holds it can sign as you.
 
 The provider starts with the computer. `status` shows its three services, and `stop` stops it. **It refuses to start if its isolation is not
-complete,** and says why in `journalctl -u mbongo-provider`: see [the refusal codes](../runbooks/PROVIDER_CONTAINMENT_LINUX.md#refusals).
+complete,** and says why in `journalctl -t mbongo-provider`: see [the refusal codes](../runbooks/PROVIDER_CONTAINMENT_LINUX.md#refusals).
 
 | What runs | What it can reach |
 |---|---|
