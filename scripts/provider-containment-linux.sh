@@ -219,6 +219,7 @@ prepare() {
   echo "RUNNER_UID=$(id -u "$RUNNER_USER")"
   echo "RUNNER_GID=$(id -g "$RUNNER_USER")"
   echo "PROVIDER_UID=$(id -u "$PROVIDER_USER")"
+  echo "PROVIDER_GID=$(id -g "$PROVIDER_USER")"
   echo "MODEL_UID=$(id -u "$MODEL_USER")"
   echo "MODEL_DIR=$MODEL_DIR"
   echo "CGROUP_ROOT=$CGROUP"

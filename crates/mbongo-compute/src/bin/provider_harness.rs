@@ -98,6 +98,7 @@ struct Contained {
     runner_uid: u32,
     runner_gid: u32,
     provider_uid: u32,
+    provider_gid: u32,
     model_uid: u32,
     model_dir: PathBuf,
 }
@@ -154,6 +155,7 @@ impl Contained {
             runner_uid: 0,
             runner_gid: 0,
             provider_uid: 0,
+            provider_gid: 0,
             model_uid: 0,
             model_dir: PathBuf::new(),
         };
@@ -168,6 +170,7 @@ impl Contained {
         contained.runner_uid = id("RUNNER_UID")?;
         contained.runner_gid = id("RUNNER_GID")?;
         contained.provider_uid = id("PROVIDER_UID")?;
+        contained.provider_gid = id("PROVIDER_GID")?;
         contained.model_uid = id("MODEL_UID")?;
         contained.model_dir = PathBuf::from(value("MODEL_DIR")?);
         contained.cgroup = PathBuf::from(value("CGROUP_ROOT")?);
@@ -646,7 +649,7 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
     let base = c.base.display();
     let root = c.cgroup.display();
     let (provider, runner) = (c.provider_uid, c.runner_gid);
-    let runner_uid = c.runner_uid;
+    let (runner_uid, provider_gid) = (c.runner_uid, c.provider_gid);
     let repair = format!("bash {} prepare {base} > /dev/null", c.launcher.display());
     let (model, models) = (c.model_uid, c.model_dir.display());
     let socket = c.model_socket().display().to_string();
@@ -933,7 +936,7 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
         let enter = format!("echo $$ > {root}/service/cgroup.procs; umask 027");
         let (service, shown) = (c.service.display(), file.display());
         let direct = format!(
-            "{enter}; exec setpriv --reuid={provider} --regid={provider} --clear-groups \
+            "{enter}; exec setpriv --reuid={provider} --regid={provider_gid} --clear-groups \
              --bounding-set=-all,+setuid,+setgid --inh-caps=-all,+setuid,+setgid \
              --ambient-caps=-all,+setuid,+setgid --no-new-privs {service} --config {shown} --dev"
         );
@@ -942,7 +945,7 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             Start::NoCapabilities => {
                 let mut command = Command::new("sh");
                 command.arg("-c").arg(format!(
-                    "{enter}; exec setpriv --reuid={provider} --regid={provider} --clear-groups \
+                    "{enter}; exec setpriv --reuid={provider} --regid={provider_gid} --clear-groups \
                      {service} --config {shown} --dev"
                 ));
                 command

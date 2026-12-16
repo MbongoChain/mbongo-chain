@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -13,13 +14,14 @@ import { chatInput, chatJob } from "../job.mjs";
 const MODEL = { id: "m", sha256: "ab".repeat(32) };
 const dir = mkdtempSync(path.join(os.tmpdir(), "runner-"));
 writeFileSync(path.join(dir, "key"), "server-key\n");
-let server, url, reply, seen;
+let server, url, reply, seen, loading = 0;
 
 before(async () => {
   server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     res.setHeader("content-type", "application/json");
+    if (loading-- > 0) return res.writeHead(503).end('{"error":"loading"}');
     if (req.url === "/v1/models") return res.end(JSON.stringify({ data: [{ id: "m" }] }));
     if (req.headers.authorization !== "Bearer server-key") return res.writeHead(401).end("{}");
     seen = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -30,12 +32,15 @@ before(async () => {
 });
 after(() => { server.close(); rmSync(dir, { recursive: true }); });
 
-function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.join(dir, "key"), responseSchema } = {}) {
+function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.join(dir, "key"), responseSchema, inherited } = {}) {
   writeFileSync(path.join(dir, "job.json"), chatJob(asked, { maxTokens: 9, seed: 1, temperatureMilli: 700, topPMilli: 800, responseSchema }));
   seen = undefined;
   const args = [fileURLToPath(new URL("../runner.mjs", import.meta.url)), address, sha, ...(keyFile ? [keyFile] : [])];
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, args, { env: { MBONGO_JOB_DIR: dir, SystemRoot: process.env.SystemRoot ?? "" } });
+    const child = spawn(process.execPath, args, {
+      env: { MBONGO_JOB_DIR: dir, SystemRoot: process.env.SystemRoot ?? "", ...(inherited && { MBONGO_MODEL_FD: "3" }) },
+      stdio: ["pipe", "pipe", "pipe", ...(inherited ? [inherited] : [])],
+    });
     const out = [];
     let err = "";
     child.stdout.on("data", (d) => out.push(d));
@@ -80,4 +85,27 @@ test("a server outside this machine is refused", async () => {
   for (const address of ["http://192.0.2.1:80", "http://localhost.example:80", "https://127.0.0.1:1"]) {
     refused(await run({ address }), "the server must be on loopback");
   }
+});
+test("a server that is loading its model is waited for", async () => {
+  reply = { choices: [{ finish_reason: "stop", message: { content: "ok" } }] };
+  loading = 2;
+  assert.equal((await run()).code, 0);
+});
+test("an inherited connection carries every request", { skip: process.platform === "win32" }, async () => {
+  reply = { choices: [{ finish_reason: "stop", message: { content: "ok" } }] };
+  let connections = 0;
+  const count = () => { connections += 1; };
+  server.on("connection", count);
+  const socket = net.connect(server.address().port, "127.0.0.1");
+  await new Promise((r) => socket.once("connect", r));
+  loading = 1;
+  const { code, out } = await run({ address: "inherited", inherited: socket });
+  server.off("connection", count);
+  socket.destroy();
+  assert.equal(code, 0);
+  assert.match(out, /"content":"ok"/);
+  assert.equal(connections, 1);
+});
+test("without an inherited connection, nothing runs", async () => {
+  refused(await run({ address: "inherited" }), "no connection was left open");
 });

@@ -3,16 +3,38 @@
 // through the OpenAI-style `POST /v1/chat/completions`. Any engine with that interface can stand behind it.
 //
 // usage, in a provider's runtimes[].command:
-//   node runner.mjs <server URL, loopback only> <SHA-256 of the model file> [file holding the server's API key]
+//   node runner.mjs <server> <SHA-256 of the model file> [file holding the server's API key]
+//
+// <server> is `inherited`: the connection the provider left open, in MBONGO_MODEL_FD. A contained runner has no other.
+// Or it is a URL on loopback, for a local test without isolation.
 //
 // The SHA-256 is what the OPERATOR says is served. Nothing here proves what the server loaded.
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { canonical } from "./canonical.mjs";
 
 const CONTRACT = "mbongo-runner:v1";
 const ROLES = ["system", "user", "assistant"];
 const check = (condition, message) => { if (!condition) throw new Error(message); };
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** How to reach the server, as options of node:http. */
+function reach(server) {
+  if (server === "inherited") {
+    const fd = Number(process.env.MBONGO_MODEL_FD);
+    check(Number.isInteger(fd) && fd > 2, "no connection was left open");
+    // One connection, used for every request: no other can be opened.
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const socket = new net.Socket({ fd });
+    agent.createConnection = () => socket;
+    return { agent, close: () => agent.destroy() };
+  }
+  const { protocol, hostname, port } = new URL(server);
+  check(protocol === "http:" && ["127.0.0.1", "[::1]"].includes(hostname), "the server must be on loopback");
+  return { host: hostname.replace(/[[\]]/g, ""), port, agent: false, close: () => {} };
+}
 
 function readInput() {
   const all = fs.readFileSync(0);
@@ -24,9 +46,8 @@ function readInput() {
 }
 
 async function main() {
-  const [address, servedSha256, keyFile] = process.argv.slice(2);
-  const server = new URL(address);
-  check(server.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(server.hostname), "the server must be on loopback");
+  const [server, servedSha256, keyFile] = process.argv.slice(2);
+  const { close, ...connection } = reach(server);
 
   const job = JSON.parse(fs.readFileSync(path.join(process.env.MBONGO_JOB_DIR, "job.json"), "utf8"));
   const p = job.params;
@@ -38,14 +59,27 @@ async function main() {
 
   // One deadline for everything: the service kills this process at the same moment, and the server sees it leave.
   const signal = AbortSignal.timeout(job.limits.max_wall_ms);
-  const headers = { connection: "close", "content-type": "application/json" };
+  const headers = { "content-type": "application/json" };
   if (keyFile) headers.authorization = `Bearer ${fs.readFileSync(keyFile, "utf8").trim()}`;
-  const call = async (route, body) => {
-    const response = await fetch(new URL(route, server), {
-      method: body ? "POST" : "GET", headers, body: body && JSON.stringify(body), redirect: "error", signal,
+  const send = (route, body) => new Promise((resolve, reject) => {
+    const request = http.request({ ...connection, path: route, method: body ? "POST" : "GET", headers, signal }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("error", reject);
+      response.on("end", () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
     });
-    check(response.ok, `the server answered ${response.status}`);
-    return response.json();
+    request.on("error", reject);
+    request.end(body && JSON.stringify(body));
+  });
+  const call = async (route, body) => {
+    let response = await send(route, body);
+    // A server that is loading its model says so.
+    while (response.status === 503) {
+      await pause(500);
+      response = await send(route, body);
+    }
+    check(response.status === 200, `the server answered ${response.status}`);
+    return JSON.parse(response.text);
   };
 
   const models = await call("/v1/models");
@@ -63,6 +97,7 @@ async function main() {
       response_format: { type: "json_schema", json_schema: { name: "output", strict: true, schema: JSON.parse(p.response_schema) } },
     }),
   });
+  close();
   const { message, finish_reason: reason } = answer.choices?.[0] ?? {};
   check(typeof message?.content === "string", "the server returned no text");
   const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);

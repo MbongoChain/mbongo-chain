@@ -1,0 +1,19 @@
+# The provider. The launcher gives it a private view of the host and drops its
+# privileges. The service then proves its isolation, or refuses to start.
+[Unit]
+Description=Mbongo compute provider
+Requires=mbongo-provider-setup.service
+Wants=mbongo-model.service
+After=mbongo-provider-setup.service mbongo-model.service network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/mbongo/provider.env
+ExecStart=/bin/bash @BASE@/bin/provider-containment-linux.sh run @BASE@ @BASE@/bin/provider_service @BASE@/provider.json $MBONGO_NETWORK
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
