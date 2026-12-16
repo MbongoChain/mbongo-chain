@@ -9,7 +9,7 @@ bound receipts. It uses existing capabilities only, through the scripts in
 |---|---|
 | **For** | The **private experimental MVP**: identified operators, no public network, no real financial assets or third-party funds. These restrictions are required (operator guide, section 11) |
 | **Not** | A human security audit. Forwarding has had none; one is required before any public or real-financial use |
-| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes, **the authority key backup still open** (section 13). S4 is not accepted |
+| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes (section 13). S4 is not accepted |
 | **Read first** | [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md), section 11, and [`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md) |
 
 > Every key here is a **test key**. `network.mjs` makes new ones for each network. Never fund them with anything
@@ -219,6 +219,26 @@ reference data plane is in memory, so the private input did not travel between m
 `reverse-bytes` profile, not a useful one. A client on one machine using a provider on another was not run: the
 provider service listens on loopback only and leaves remote exposure and TLS to its operator.
 
+#### First real AI inference, 2026-12-16
+
+The flows above used the reference workload. This one ran a **real language model**, with the existing MVP tools
+([`MVP_HTTP_CLI.md`](../product/MVP_HTTP_CLI.md)) built from the deployed sources, unchanged. The input was the
+repository's synthetic CV: no real person.
+
+| | |
+|---|---|
+| Model and runtime | Qwen3-4B, Q4_K_M, SHA-256 `3605803b…e597`, on the pinned llama.cpp build, CPU only |
+| Profile | `mbongo-infer:v1 / kaayu-cv-extract:v3`: CV text to a structured JSON profile |
+| Task and receipt | Task `71898849…e8f0` in block 8353, receipt in block 8366. Both blocks were identical on the producer and follower-01 |
+| Client checks | Receipt, result bytes and schema **verified**. Accuracy of the extraction: **not assessed** |
+| Time | 56.9 s of inference, 73.9 s from submission to verified result |
+| Size | 1,161 tokens in, 271 out, 1,176 bytes of result |
+| Resources | About 6 cores of a 6-core laptop during inference, 5.4 GB of memory at the peak |
+
+Neither block contains text of the CV. Mbongo Explorer showed the task and the receipt. **Limits:** one run, so no
+performance figure follows from it. The client and the provider were two processes on **one machine**, follower-01's, and
+the service keeps its state in memory. This profile extracts CV data: it is not a conversational model.
+
 ### 13.4 Deviations from this runbook
 
 - **Order.** Section 7 says not to go on before the outsider check passes. The 20 transfers were sent first. The check
@@ -236,9 +256,12 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
   it"), and the node stops before it opens its data. A name in that file thus cannot point the node at a file
   elsewhere on the machine. No code was changed.
 - **Authority key backup.** The encrypted recovery copy was not complete when the key was put on the producer and the
-  network started. **Still open:** no encrypted copy exists yet, so none has been verified. The original was kept.
+  network started. **Corrected on 2026-12-16:** the owner made an encrypted copy (gpg, AES-256), and a test decryption
+  gave back the genesis authority key. The original was kept. A copy kept offline, away from that computer, is still to
+  be made.
 - **Follower-01's host.** WSL stops an idle distribution, so the follower depends on a session being kept open. It does
-  not come back by itself after a restart of that computer.
+  not come back by itself after a restart of that computer. On 2026-12-16 it stopped when the computer slept, and caught
+  up once it was started again.
 
 ### 13.5 Status
 
@@ -247,8 +270,10 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 | Producer and two followers on separate machines, 25 of 25 transfers, producer service restart | Done |
 | Firewall check from outside, ports 9955 and 30333 | Done |
 | Compute with bound receipts: 5 flows on the VPS, 3 on another machine | Done, within the limits of 13.3 |
+| Real AI inference with a verified receipt, on one machine | Done, one run, 2026-12-16 |
 | Compute with a client on one machine and a provider on another | **Not shown** |
-| Encrypted authority key backup, recoverability verified | **Open** |
+| Encrypted authority key backup, recoverability verified | Done, 2026-12-16 |
+| Offline copy of that backup | **Open** |
 | Producer certificate and endpoints published in the private configuration repository, after review | Done |
 | follower-02 connected; 5 transfers through it, included | Done |
 | Three nodes at one height and hash | Done, heights 5927 and 6606 |
@@ -269,11 +294,15 @@ AC2 and AC3 stay deferred, not met.
 - The two risks the owner accepted for the private experimental MVP (operator guide, section 11): allowed hosts that
   turn hostile can keep followers from starting, and the producer's CPU criterion A6 is **not met** at 64 allowed hostile
   sources, risk accepted. That acceptance covers 64 sources only, up to 1.14 cores above normal use.
-- **A6 was also exceeded outside that acceptance.** In CI run 49631138662 (the deployed code, with documentation changes
-  only), 24 hostile sources used 1.016 and 1.007 cores above normal use in 2 of 3 runs, against a limit of 1 core.
+- **A6 was also exceeded outside that acceptance, repeatedly.** With 24 hostile sources, 8 measurements of 9 in three
+  CI runs used 1.007 to 1.048 cores above normal use, against a limit of 1 core: runs 49631138662 (2 of 3), 49713472681
+  (3 of 3) and 49722727617 (3 of 3, on `dev` after the merge of #329). The code is the deployed one in all three.
   Blocks were not slowed. The other CI runs read for this code gave 0.61 to 0.63 at 24 sources. The cause is not
   established. This is **unresolved, and the owner does not accept it** (2026-12-16). It is kept for S4, and no
   threshold was changed. This network's rule lets in far fewer than 24 sources.
+- **A5 failed once.** A5 asks that a withdrawn follower's connections be gone 1 s after the list changes. In 1 measurement
+  of 3 of CI run 49713472681, one connection, opened after the change, was still there. Its transactions were refused as
+  not authorized; one had been admitted 89 ms after the change. **Unresolved, not accepted,** and kept for S4.
 - On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
   milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
 - Forwarding has had no human security audit.
