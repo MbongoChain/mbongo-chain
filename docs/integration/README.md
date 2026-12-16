@@ -47,7 +47,8 @@ Run on 2026-12-16 on Windows 11, with programs built from the sources of the dep
 | Receipts visible in Mbongo Explorer | Not run | Yes |
 | Consumer and provider on **two machines** | Not run | **Not run.** See [Compute consumer](COMPUTE_CONSUMER.md#two-machines) |
 
-CI builds and tests the same programs on Linux. These guides were not followed there step by step.
+**Windows and Linux.** Each guide says where it was followed. CI builds and tests the same programs on Linux, but no guide was
+followed there from start to finish.
 
 Older guides in `docs/` (`getting_started`, `ts_sdk_overview`, `compute_provider_setup`, `full_node_setup`,
 `openapi_reference`, `cli_*`) describe designs that were never built, or are out of date. Use these instead.

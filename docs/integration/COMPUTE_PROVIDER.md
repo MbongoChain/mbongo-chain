@@ -3,6 +3,9 @@
 You run jobs for consumers you know. `provider_service` takes a job, starts **your** program for it, and anchors a
 signed receipt for the result.
 
+> **Tested on Windows 11 on 2026-12-16,** without isolation, for a consumer on the same machine. The isolated Linux set-up is
+> tested by CI, and has not been followed by hand from this guide.
+
 ## What you need
 
 | | |

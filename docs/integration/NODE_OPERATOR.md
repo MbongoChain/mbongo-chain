@@ -3,6 +3,9 @@
 For someone who runs a node of a private network **with the agreement of its operator**. Joining needs values that are
 not public: ask the operator for them. There is no public network to join.
 
+> Followers have run on Ubuntu 24.04 (under WSL2) and on native Windows 11. A follower on a plain Linux server has not been
+> tried. The producer of the project's private network runs on Ubuntu 24.04.
+
 ## On your own
 
 Anyone can run the dev network: [quickstart, step 2](QUICKSTART.md).
