@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::containment::{Containment, JobCgroup};
+use super::containment::{Containment, JobCgroup, ModelConnection};
 use crate::job::{
     JobSource, ResolvedJob, RunOutput, RuntimeAdapter, RuntimeFailed, RuntimeIdentity,
     UntrustedMetering,
@@ -31,6 +31,9 @@ pub const MAX_HEADER_BYTES: usize = 128;
 /// reports `JOB_LIMIT_WALL_TIME` first.
 const KILL_GRACE: Duration = Duration::from_millis(50);
 const POLL: Duration = Duration::from_millis(5);
+/// How long a job waits for a model server that is restarting.
+const MODEL_WAIT: Duration = Duration::from_secs(60);
+const MODEL_POLL: Duration = Duration::from_millis(200);
 
 /// How a provider runs one runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +46,8 @@ pub struct RunnerConfig {
     pub pass_env: Vec<String>,
     /// Parent of the per-job directories.
     pub work_dir: PathBuf,
+    /// The model server each job is connected to. Contained runners only.
+    pub model_socket: Option<PathBuf>,
 }
 
 /// A runtime reached through `mbongo-runner:v1`.
@@ -189,7 +194,34 @@ impl SubprocessRuntime {
         Ok(dir)
     }
 
-    fn spawn(&self, dir: &Path, group: Option<&JobCgroup>) -> io::Result<Child> {
+    /// The job's connection to its model server, if this runtime has one. A
+    /// server that restarts is waited for, within the job's own deadline.
+    fn connect_model(&self, deadline: Instant) -> io::Result<Option<ModelConnection>> {
+        let Some(socket) = &self.config.model_socket else {
+            return Ok(None);
+        };
+        let containment =
+            self.containment.as_ref().ok_or(io::Error::from(io::ErrorKind::Unsupported))?;
+        let deadline = deadline.min(Instant::now() + MODEL_WAIT);
+        loop {
+            match containment.connect_model(socket) {
+                Ok(connection) => return Ok(Some(connection)),
+                Err(e)
+                    if e.kind() != io::ErrorKind::PermissionDenied && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(MODEL_POLL);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn spawn(
+        &self,
+        dir: &Path,
+        group: Option<&JobCgroup>,
+        model: Option<&ModelConnection>,
+    ) -> io::Result<Child> {
         let (program, args) = self
             .config
             .command
@@ -210,7 +242,7 @@ impl SubprocessRuntime {
             }
         }
         if let Some(group) = group {
-            group.confine(&mut command);
+            group.confine(&mut command, model);
         }
         command.spawn()
     }
@@ -236,9 +268,15 @@ impl RuntimeAdapter for SubprocessRuntime {
             None => None,
         };
         let group = group.as_ref();
-        let mut child = self
-            .spawn(&dir.0, group)
-            .map_err(|e| failed(format_args!("spawn: {}", e.kind())))?;
+        let mut child = {
+            let model = self
+                .connect_model(deadline)
+                .map_err(|e| failed(format_args!("model server: {}", e.kind())))?;
+            // The runner has its own copy: this one closes here, so the server
+            // sees the connection end with the job.
+            self.spawn(&dir.0, group, model.as_ref())
+                .map_err(|e| failed(format_args!("spawn: {}", e.kind())))?
+        };
 
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())

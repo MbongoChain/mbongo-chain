@@ -144,6 +144,7 @@ impl Drop for ProviderSubject {
 }
 
 impl ProviderSubject {
+    #[allow(clippy::too_many_lines)]
     fn new() -> Self {
         let capture_active = install_log_capture();
         take_captured();
@@ -170,6 +171,7 @@ impl ProviderSubject {
                 ],
                 pass_env: vec!["SystemRoot".to_owned()],
                 work_dir: dir.join("work"),
+                model_socket: None,
             },
             Arc::clone(&store) as Arc<dyn JobSource>,
         );

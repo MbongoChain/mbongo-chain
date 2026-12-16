@@ -3,7 +3,14 @@
 # root. docs/runbooks/PROVIDER_CONTAINMENT_LINUX.md describes what it gives.
 #
 #   prepare <base>                     accounts, directories, cgroup; idempotent
+#   restore <base>                     only what a reboot loses: cgroup, firewall,
+#                                      socket directory
 #   run <base> <service> <config>      starts the service, unprivileged
+#
+# `run` gives the service, and so every runner, a private view of the host: the
+# system's programs, read-only, <base>, its cgroup, the model server's socket
+# directory, and nothing else. There is no option to leave it out, and the
+# service refuses to start without it.
 #
 # <base>/keys, state and artifacts belong to the provider account, 0700.
 # <base>/work belongs to it too, group runner, 2750. The service checks all of
@@ -19,15 +26,21 @@
 # such as SSH: every other new connection to this host is dropped. Forwarded
 # traffic, such as container ports, does not pass through this chain.
 #
-# Environment: MBONGO_PROVIDER_USER, MBONGO_RUNNER_USER, MBONGO_CGROUP,
-# MBONGO_RUNNER_NETWORK, MBONGO_INBOUND_ALLOW.
+# Environment: MBONGO_PROVIDER_USER, MBONGO_RUNNER_USER, MBONGO_MODEL_USER, MBONGO_CGROUP,
+# MBONGO_RUNNER_NETWORK, MBONGO_INBOUND_ALLOW, MBONGO_MODEL_DIR, and
+# MBONGO_PROGRAMS: further paths a runner needs to read, colon-separated, such
+# as an interpreter outside /usr.
 set -euo pipefail
 
 PROVIDER_USER=${MBONGO_PROVIDER_USER:-mbongo-provider}
 RUNNER_USER=${MBONGO_RUNNER_USER:-mbongo-runner}
+MODEL_USER=${MBONGO_MODEL_USER:-mbongo-model}
 CGROUP=${MBONGO_CGROUP:-/sys/fs/cgroup/mbongo-provider}
 RUNNER_NETWORK=${MBONGO_RUNNER_NETWORK:-denied}
 INBOUND_ALLOW=${MBONGO_INBOUND_ALLOW:-}
+MODEL_DIR=${MBONGO_MODEL_DIR:-/run/mbongo-model}
+PROGRAMS=${MBONGO_PROGRAMS:-}
+VIEW=/run/mbongo-view
 NFT_TABLE=mbongo_runner
 
 die() {
@@ -116,19 +129,60 @@ check_policies() {
     die "the inbound policy does not match what prepare installed"
 }
 
-prepare() {
+# One path of the host, at the same place in the view.
+show() {
+  local mode=$1 path=$2
+  [ ! -e "$VIEW$path" ] || return 0
+  if [ -d "$path" ]; then
+    mkdir -p "$VIEW$path"
+  else
+    mkdir -p "$(dirname "$VIEW$path")"
+    : >"$VIEW$path"
+  fi
+  mount --bind "$path" "$VIEW$path"
+  [ "$mode" = rw ] || mount -o remount,bind,ro,nosuid "$VIEW$path"
+}
+
+# Runs in a mount namespace of its own. What is not listed here does not exist
+# for the service and its runners: no /run, so no D-Bus, resolver or container
+# socket; no /tmp, /var or /dev/shm to leave files in; no home directory.
+private_view() {
+  local base=$1 path
+  umask 022
+  mkdir -p "$VIEW"
+  mount -t tmpfs -o mode=0755,nosuid,nodev,size=4m tmpfs "$VIEW"
+  for path in /usr /bin /sbin /lib /lib32 /lib64 /libx32; do
+    if [ -L "$path" ]; then
+      cp -P "$path" "$VIEW$path"
+    elif [ -d "$path" ]; then
+      show ro "$path"
+    fi
+  done
+  mkdir "$VIEW/etc" "$VIEW/proc" "$VIEW/dev"
+  for path in passwd group nsswitch.conf ld.so.cache hosts; do
+    [ ! -e "/etc/$path" ] || cp -L "/etc/$path" "$VIEW/etc/$path"
+  done
+  mount -t proc -o nosuid,nodev,noexec proc "$VIEW/proc"
+  for path in null zero full random urandom; do show rw "/dev/$path"; done
+  ln -s /proc/self/fd "$VIEW/dev/fd"
+  show rw "$base"
+  show rw "$CGROUP"
+  [ ! -d "$MODEL_DIR" ] || show ro "$MODEL_DIR"
+  while read -r -d : path; do
+    [ -z "$path" ] || show ro "$path"
+  done <<<"$PROGRAMS:"
+  cd "$VIEW"
+  pivot_root . .
+  umount -l .
+  cd /
+  mount -o remount,ro,mode=0755,nosuid,nodev tmpfs /
+}
+
+# What lives in the kernel and not on a disk.
+restore() {
   local base=$1
   inbound_ports
   [ "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs ] || die "cgroup v2 is required"
-  account "$PROVIDER_USER"
-  account "$RUNNER_USER"
-
-  install -d -o "$PROVIDER_USER" -g "$PROVIDER_USER" -m 0700 "$base/keys" "$base/state" "$base/artifacts"
-  chown -R "$PROVIDER_USER:$PROVIDER_USER" "$base/keys" "$base/state" "$base/artifacts"
-  chmod -R go-rwx "$base/keys" "$base/state" "$base/artifacts"
-  find "$base/keys" -type f -exec chmod 0600 {} +
-  install -d -o "$PROVIDER_USER" -g "$RUNNER_USER" -m 2750 "$base/work"
-
   # The service sits in a leaf: a cgroup with processes cannot hand controllers
   # down. The provider account owns the rest, so it can create and remove job
   # cgroups and move a new runner into one, and nothing else.
@@ -136,16 +190,37 @@ prepare() {
   echo "+memory +pids" >"$CGROUP/cgroup.subtree_control"
   chown "$PROVIDER_USER:$PROVIDER_USER" "$CGROUP" "$CGROUP/cgroup.procs" \
     "$CGROUP/cgroup.threads" "$CGROUP/cgroup.subtree_control"
+  # Model servers put their sockets here, and the provider connects to them. The
+  # runner's account cannot even enter.
+  install -d -o "$MODEL_USER" -g "$PROVIDER_USER" -m 2710 "$MODEL_DIR"
 
   network_policy
   (
     umask 077
     inbound_state >"$base/inbound.policy"
   )
+}
+
+prepare() {
+  local base=$1
+  inbound_ports
+  account "$PROVIDER_USER"
+  account "$RUNNER_USER"
+  account "$MODEL_USER"
+
+  install -d -o "$PROVIDER_USER" -g "$PROVIDER_USER" -m 0700 "$base/keys" "$base/state" "$base/artifacts"
+  chown -R "$PROVIDER_USER:$PROVIDER_USER" "$base/keys" "$base/state" "$base/artifacts"
+  chmod -R go-rwx "$base/keys" "$base/state" "$base/artifacts"
+  find "$base/keys" -type f -exec chmod 0600 {} +
+  install -d -o "$PROVIDER_USER" -g "$RUNNER_USER" -m 2750 "$base/work"
+
+  restore "$base"
 
   echo "RUNNER_UID=$(id -u "$RUNNER_USER")"
   echo "RUNNER_GID=$(id -g "$RUNNER_USER")"
   echo "PROVIDER_UID=$(id -u "$PROVIDER_USER")"
+  echo "MODEL_UID=$(id -u "$MODEL_USER")"
+  echo "MODEL_DIR=$MODEL_DIR"
   echo "CGROUP_ROOT=$CGROUP"
 }
 
@@ -161,6 +236,16 @@ run() {
   inbound_ports
   check_policies "$base"
   echo $$ >"$CGROUP/service/cgroup.procs"
+  # The same process from here to the service: its pid does not change.
+  exec unshare --mount --ipc --propagation private \
+    bash "$(realpath "$0")" confined "$base" "$service" "$config" "$@"
+}
+
+# Second half of `run`, in its own mount and IPC namespaces.
+confined() {
+  local base=$1 service=$2 config=$3
+  shift 3
+  private_view "$base"
   # Job directories inherit group runner from work/; 027 lets it read them.
   umask 027
   # CAP_SETUID and CAP_SETGID are what it takes to start a runner under another
@@ -178,6 +263,16 @@ prepare)
   [ $# = 2 ] || die "usage: $0 prepare <base>"
   prepare "$2"
   ;;
+restore)
+  [ $# = 2 ] || die "usage: $0 restore <base>"
+  restore "$2"
+  ;;
+confined)
+  # Only `run` starts this. Anywhere else it would hide the host from itself.
+  [ "$(stat -L -c %i /proc/self/ns/mnt)" != "$(stat -L -c %i /proc/1/ns/mnt)" ] || die "use run"
+  shift
+  confined "$@"
+  ;;
 run)
   [ $# -ge 5 ] || die "usage: $0 run <base> <service> <config> --dev|--genesis <file>"
   # Everything after `run`: base, service, config, then the network arguments.
@@ -185,6 +280,6 @@ run)
   run "$@"
   ;;
 *)
-  die "usage: $0 prepare|run ..."
+  die "usage: $0 prepare|restore|run ..."
   ;;
 esac

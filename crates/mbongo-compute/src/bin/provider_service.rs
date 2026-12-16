@@ -16,7 +16,7 @@
 //! Remote exposure and TLS are the provider's responsibility.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +48,9 @@ struct Cli {
     /// The network the anchoring transactions are signed for.
     #[command(flatten)]
     network: NetworkArgs,
+    /// Prints this provider's executor address and exits.
+    #[arg(long)]
+    identity: bool,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +63,10 @@ struct RuntimeEntry {
     command: Vec<String>,
     #[serde(default)]
     pass_env: Vec<String>,
+    /// The Unix socket of a model server that stays loaded. Each job gets one
+    /// open connection to it, and can open no other. Needs `isolation` with
+    /// the network denied.
+    model_socket: Option<PathBuf>,
 }
 
 /// The runner's network. It has no default either.
@@ -91,6 +98,8 @@ enum Isolation {
         /// Further paths a runner must not read.
         #[serde(default)]
         denied_paths: Vec<PathBuf>,
+        /// The account of the model servers.
+        model_uid: Option<u32>,
     },
 }
 
@@ -113,7 +122,7 @@ struct Config {
 
 /// Runs after the state is open: the lock is held, so the jobs a crash left
 /// behind are this service's own.
-fn contain(config: &Config) -> Result<Option<Arc<Containment>>, String> {
+fn contain(config: &Config, config_file: &Path) -> Result<Option<Arc<Containment>>, String> {
     let Isolation::Required {
         runner_uid,
         runner_gid,
@@ -122,13 +131,23 @@ fn contain(config: &Config) -> Result<Option<Arc<Containment>>, String> {
         max_pids,
         network,
         denied_paths,
+        model_uid,
     } = &config.isolation
     else {
+        if config.runtimes.iter().any(|r| r.model_socket.is_some()) {
+            return Err(
+                "ISOLATION_REFUSED=MODEL_SOCKET: a model socket needs isolation".to_owned(),
+            );
+        }
         return Ok(None);
     };
     let mut denied = denied_paths.clone();
     let state = std::fs::read_dir(&config.state_dir).map_err(|e| format!("state: {}", e.kind()))?;
     denied.extend(state.filter_map(Result::ok).map(|e| e.path()));
+    let mut expected = vec![std::env::current_exe().unwrap_or_default()];
+    expected.extend(std::fs::canonicalize(config_file).ok());
+    let programs = config.runtimes.iter().flat_map(|r| &r.command).map(PathBuf::from);
+    expected.extend(programs.filter(|p| p.is_absolute()));
     let containment = Containment::establish(ContainmentConfig {
         runner_uid: *runner_uid,
         runner_gid: *runner_gid,
@@ -143,6 +162,9 @@ fn contain(config: &Config) -> Result<Option<Arc<Containment>>, String> {
         work_dir: config.work_dir.clone(),
         denied_paths: denied,
         network_denied: *network == RunnerNetwork::Denied,
+        model_sockets: config.runtimes.iter().filter_map(|r| r.model_socket.clone()).collect(),
+        model_uid: *model_uid,
+        expected_paths: expected,
     })
     .map_err(|e| e.to_string())?;
     println!("ISOLATION_PROBE_PATHS={}", containment.probed_paths());
@@ -191,7 +213,7 @@ async fn stop_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
+async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<(), String> {
     if !config.bind.ip().is_loopback() {
         return Err(format!(
             "refusing to bind {}: this service binds loopback only",
@@ -206,9 +228,10 @@ async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
     let mut provider_config = ProviderConfig::default();
     let durable = DurableStore::open(&config.state_dir, &state_key, provider_config.retention)
         .map_err(|e| e.to_string())?;
-    let containment = contain(&config)?;
+    let containment = contain(&config, config_file)?;
     provider_config.contained = containment.as_ref().map(|c| c.proof());
     let network = provider_config.contained.is_some_and(|p| p.network_denied());
+    let models = config.runtimes.iter().filter(|r| r.model_socket.is_some()).count();
     let store = Arc::new(ProviderStore::new(config.artifact_dir));
     let mut runtimes: Vec<Arc<dyn RuntimeAdapter>> = Vec::new();
     for r in config.runtimes {
@@ -223,6 +246,7 @@ async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
                 command: r.command,
                 pass_env: r.pass_env,
                 work_dir: config.work_dir.clone(),
+                model_socket: r.model_socket,
             },
             Arc::clone(&store) as Arc<dyn JobSource>,
         );
@@ -263,6 +287,8 @@ async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
     println!("KEY_ISOLATION_ENFORCED={enforced}");
     println!("MEMORY_LIMIT_ENFORCED={enforced}");
     println!("RUNNER_NETWORK={}", if network { "DENIED" } else { "OPEN" });
+    println!("RUNNER_SOCKETS={}", if network { "DENIED" } else { "OPEN" });
+    println!("MODEL_SERVERS={models}");
     println!("STATE=DURABLE");
     println!("EXECUTION=AT_LEAST_ONCE (one receipt per task; a runner may run twice)");
     let ticker = {
@@ -299,9 +325,12 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let config = std::fs::read(&cli.config)
         .map_err(|e| format!("config: {}", e.kind()))
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("config: {e}")));
+        .and_then(|b| serde_json::from_slice::<Config>(&b).map_err(|e| format!("config: {e}")));
     let result = match (config, cli.network.chain_id()) {
-        (Ok(c), Ok(chain_id)) => serve(c, chain_id).await,
+        (Ok(c), Ok(_)) if cli.identity => load_key_file(&c.executor_key_file).map(|key| {
+            println!("0x{}", hex::encode(key.address().0));
+        }),
+        (Ok(c), Ok(chain_id)) => serve(c, &cli.config, chain_id).await,
         (Err(e), _) | (_, Err(e)) => Err(e),
     };
     match result {
