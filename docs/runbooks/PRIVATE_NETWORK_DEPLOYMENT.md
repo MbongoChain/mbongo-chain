@@ -165,7 +165,8 @@ The local test ran on one machine, on 2026-12-14.
 ## 13. First run on separate machines, 2026-12-15
 
 **Milestone: 2026-12-15 is the first day MbongoChain ran as an operational private network on separate machines,** with
-a producer and two followers on two continents.
+a producer in France and two followers in Canada, one on Linux and one on native Windows. On 2026-12-16 the owner
+acknowledged it as operational. That is not S4 acceptance, and it accepts no further security risk.
 
 The network `mbongo-private-1`, commit `36888ab6`, the same verified genesis and binaries on every node. Addresses and
 certificates are in the network's private configuration repository, not here. **This is operational evidence, not
@@ -173,9 +174,9 @@ S4 acceptance.**
 
 | Machine | Role | State |
 |---|---|---|
-| Cloud VPS in Europe, Ubuntu 24.04, 6 vCPU, 12 GB | Producer | Running as a system service |
-| Laptop in North America, Ubuntu 24.04 under WSL2 | `mbongo-follower-01` | Connected |
-| Second computer, native Windows, behind follower-01's public address | `mbongo-follower-02` | Connected, under its own standard account |
+| Cloud VPS in France, Ubuntu 24.04, 6 vCPU, 12 GB | Producer | Running as a system service |
+| Laptop in Canada, Ubuntu 24.04 under WSL2 | `mbongo-follower-01` | Connected |
+| Second computer in Canada, native Windows | `mbongo-follower-02` | Connected, under its own standard account |
 
 ### 13.1 Multi-host blockchain operation
 
@@ -271,7 +272,8 @@ AC2 and AC3 stay deferred, not met.
 - **A6 was also exceeded outside that acceptance.** In CI run 49631138662 (the deployed code, with documentation changes
   only), 24 hostile sources used 1.016 and 1.007 cores above normal use in 2 of 3 runs, against a limit of 1 core.
   Blocks were not slowed. The other CI runs read for this code gave 0.61 to 0.63 at 24 sources. The cause is not
-  established. This is **unresolved, not accepted,** and kept for S4. This network's rule lets in one address.
+  established. This is **unresolved, and the owner does not accept it** (2026-12-16). It is kept for S4, and no
+  threshold was changed. This network's rule lets in far fewer than 24 sources.
 - On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
   milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
 - Forwarding has had no human security audit.
