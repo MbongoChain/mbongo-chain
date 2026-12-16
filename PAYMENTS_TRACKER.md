@@ -1,5 +1,14 @@
 ﻿# Mbongo Chain - Contributor Payments Tracker
 
+> **Notice, 2026-12-16 (maintainer decision). New bounties denominated in MBO are suspended.** None is offered, and no
+> new entry is added while this notice stands.
+>
+> - **Earned entries are kept as they are.** This notice does not cancel, reduce or change what a contributor earned.
+> - **Nothing has been issued, paid or settled.** No MBO token exists. The balances of the private test network are
+>   experimental, and are not a settlement of any entry.
+> - **No date or terms of settlement are decided.** Where the text below speaks of a token generation event (TGE), a
+>   launch or vesting, it records what was written at the time.
+
 > **Document:** Official record of contributor compensation
 
 > **Last Updated:** 2025-12-15
