@@ -1,9 +1,9 @@
 export const SITE = {
-  name: "MbongoChain",
-  organization: "Mbongo Labs",
+  name: "Mbongo Labs",
+  protocol: "MbongoChain",
   tagline: "Infrastructure for the intelligent economy.",
   description:
-    "MbongoChain is an experimental Rust blockchain by Mbongo Labs for verifiable compute. Work runs off-chain. The chain records which task was asked for, and a signed receipt for its result.",
+    "Mbongo Labs builds MbongoChain, an experimental blockchain for verifiable compute. Work runs off-chain. The chain records which task was asked for, and a signed receipt for its result.",
   domain: "mbongochain.org",
 };
 
@@ -17,6 +17,8 @@ export const GITHUB = {
     "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md#13-first-run-on-separate-machines-2026-12-15",
   vision:
     "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/strategy/MBONGO_LABS_VISION.md",
+  inferenceNotes:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/product/AI_INFERENCE_DEMONSTRATION_2026-12-16.md",
   contributing:
     "https://github.com/MbongoChain/mbongo-chain/blob/main/CONTRIBUTING.md",
   readme: "https://github.com/MbongoChain/mbongo-chain/blob/main/README.md",
@@ -28,9 +30,9 @@ export const GITHUB = {
     bountyLedger:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/BOUNTY_LEDGER_PUBLIC.md",
     vision:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/vision.md",
-    architecture:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/architecture_master_overview.md",
+      "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/VISION_v2.md",
+    index:
+      "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/INDEX.md",
     gettingStarted:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/getting_started.md",
   },
@@ -40,6 +42,6 @@ export const NAV_LINKS = [
   { href: "/", label: "Home" },
   { href: "/roadmap/", label: "Roadmap" },
   { href: "/contribute/", label: "Contribute" },
-  { href: "/bounties/", label: "Bounties" },
+  { href: "/bounties/", label: "Contribution record" },
   { href: "/docs/", label: "Docs" },
 ] as const;

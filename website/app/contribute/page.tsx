@@ -54,7 +54,7 @@ export default function ContributePage() {
           Contribute
         </h1>
         <p className="text-lg text-slate-600 dark:text-slate-400 max-w-2xl">
-          Mbongo Chain welcomes contributors across all skill levels.{" "}
+          MbongoChain welcomes contributors across all skill levels.{" "}
           <strong className="text-slate-900 dark:text-slate-100">
             Rust is required only for core protocol work.
           </strong>
