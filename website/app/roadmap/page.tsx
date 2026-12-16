@@ -27,14 +27,14 @@ const phases = [
     description:
       "Active development targeting the dev branch. Open for contributions.",
     items: [
-      "CLI tooling for node management and wallet operations",
+      "CLI tooling for node management",
       "Testing framework and QA pipeline",
       "CI/CD and infrastructure automation",
-      "Testnet deployment and orchestration",
+      "Private network on separate machines: first run on December 15, 2026",
       "Verification receipts for off-chain compute",
       "Deterministic replay harness",
-      "Explorer for verification inspection",
-      "SDK scaffolding (TypeScript, Python)",
+      "Read-only Explorer for blocks, transactions, compute tasks and receipts",
+      "TypeScript SDK",
     ],
   },
   {
@@ -108,7 +108,7 @@ export default function RoadmapPage() {
           Roadmap
         </h1>
         <p className="text-lg text-slate-600 dark:text-slate-400 max-w-2xl">
-          Development phases for Mbongo Chain. No fixed dates beyond completed
+          Development phases for MbongoChain. No fixed dates beyond completed
           milestones. Scope is defined by the repository.
         </p>
       </header>

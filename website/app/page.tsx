@@ -1,6 +1,29 @@
 import Link from "next/link";
 import { SITE, GITHUB } from "./constants";
 
+/** Facts recorded in section 13 of docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md. */
+const MILESTONE = [
+  { value: "3", label: "nodes on separate machines, in France and Canada, on Linux and Windows" },
+  { value: "25 of 25", label: "test transfers included" },
+  { value: "8", label: "reference compute workflows, each with a receipt anchored on-chain" },
+];
+
+const EXPLORER = [
+  "Network identity, checked against the operator's own configuration",
+  "Blocks, with their producer, hashes and transactions",
+  "Transactions, with a hash computed by the Explorer itself",
+  "Compute tasks, and the receipts anchored for them",
+];
+
+const DIRECTIONS = [
+  { title: "Post-quantum cryptography", status: "Research", desc: "Nothing in MbongoChain is quantum-resistant today. A design needs an accepted RFC first." },
+  { title: "AI inference", status: "In development", desc: "A CPU inference worker exists for one structured extraction task. Wider use is the next step." },
+  { title: "Brok AI", status: "Concept", desc: "A conversational AI application meant to run on this compute layer. Not built yet." },
+  { title: "Wallet", status: "Deferred", desc: "It waits for an approved post-quantum design. There is no MbongoChain wallet today." },
+  { title: "Developer and provider tools", status: "In development", desc: "A TypeScript SDK, a job client and a provider service exist. Simpler ways to use them do not yet." },
+  { title: "GPU, memory and storage", status: "Research", desc: "Compute runs on CPU today. Other resources are directions, not features." },
+];
+
 export default function HomePage() {
   return (
     <>
@@ -13,12 +36,16 @@ export default function HomePage() {
               <span className="animate-pulse-dot absolute inline-flex h-full w-full rounded-full bg-mbongo-500 opacity-75" />
               <span className="relative inline-flex h-2 w-2 rounded-full bg-mbongo-500" />
             </span>
-            Phase 2 Active
+            Experimental private network
           </div>
 
           <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-slate-900 dark:text-slate-100 mb-6 text-balance">
             {SITE.name}
           </h1>
+
+          <p className="text-xl sm:text-2xl font-medium text-slate-800 dark:text-slate-200 mb-4">
+            {SITE.organization}: {SITE.tagline}
+          </p>
 
           <p className="text-lg sm:text-xl text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-10 leading-relaxed">
             {SITE.description}
@@ -53,65 +80,69 @@ export default function HomePage() {
 
       {/* Content sections */}
       <article className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 pb-16 sm:pb-24">
-        {/* What is Mbongo Chain */}
+        {/* Mbongo Labs and MbongoChain */}
         <section className="mb-16">
           <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
-            What is Mbongo Chain
+            Mbongo Labs and MbongoChain
           </h2>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-4">
+            {SITE.organization} works on open, verifiable infrastructure for computing and artificial
+            intelligence. {SITE.name} is its foundation: a blockchain written in Rust that records commitments and
+            receipts. It does not run AI models or other workloads itself.
+          </p>
           <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
-            Mbongo Chain is a Rust-native Layer-1 blockchain designed for
-            verifiable compute. Instead of executing heavy workloads directly
-            on-chain, Mbongo verifies off-chain computation through deterministic
-            receipts and replay validation. The protocol combines Proof of Stake
-            with Proof of Useful Work concepts to secure verification of AI
-            inference and other compute workloads.
+            Someone asks for a task, a provider runs it off-chain, and the provider signs a receipt that is anchored on
+            the chain. Anyone who reads the chain can check who signed that receipt, and for which task.
           </p>
         </section>
 
-        {/* Current Status */}
+        {/* Milestone */}
         <section className="mb-16">
           <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
-            Current Status
+            December 15, 2026: first private network on separate machines
           </h2>
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-5">
-              <div className="flex items-center gap-2 mb-2">
-                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-mbongo-100 dark:bg-mbongo-950/40">
-                  <svg
-                    className="h-3 w-3 text-mbongo-600 dark:text-mbongo-400"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={3}
-                  >
-                    <polyline points="20 6 9 17 4 12" />
-                  </svg>
-                </span>
-                <h3 className="font-medium text-slate-900 dark:text-slate-100">
-                  Phase 1 — Foundation
-                </h3>
+          <div className="grid sm:grid-cols-3 gap-4 mb-4">
+            {MILESTONE.map((item) => (
+              <div key={item.label} className="rounded-lg border border-slate-200 dark:border-slate-800 p-5">
+                <p className="text-2xl font-semibold text-mbongo-600 dark:text-mbongo-400">{item.value}</p>
+                <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">{item.label}</p>
               </div>
-              <p className="text-sm text-slate-500 dark:text-slate-500">
-                Complete. Core data structures, transactions, cryptography,
-                accounts, and state storage are implemented and merged.
-              </p>
-            </div>
-            <div className="rounded-lg border-2 border-mbongo-500/30 dark:border-mbongo-500/20 bg-mbongo-50/50 dark:bg-mbongo-950/10 p-5">
-              <div className="flex items-center gap-2 mb-2">
-                <span className="relative flex h-2.5 w-2.5">
-                  <span className="animate-pulse-dot absolute inline-flex h-full w-full rounded-full bg-mbongo-500 opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-mbongo-500" />
-                </span>
-                <h3 className="font-medium text-slate-900 dark:text-slate-100">
-                  Phase 2 — Active
-                </h3>
-              </div>
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                Tooling, testing, infrastructure, and verifiable compute. All
-                contributions target the <code>dev</code> branch.
-              </p>
-            </div>
+            ))}
           </div>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
+            This network is private and experimental, with one block producer and test balances only. There is no
+            public testnet, no mainnet and no token sale. It has had no independent security audit, and the
+            project&apos;s full acceptance criteria are not met yet.{" "}
+            <a href={GITHUB.milestone} target="_blank" rel="noopener noreferrer" className="text-mbongo-600 dark:text-mbongo-400 hover:underline">
+              Read the evidence and what is still open
+            </a>
+            .
+          </p>
+        </section>
+
+        {/* Explorer */}
+        <section className="mb-16">
+          <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
+            Mbongo Explorer
+          </h2>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-4">
+            The Explorer is a read-only web interface. It already reads the private network and shows:
+          </p>
+          <ul className="space-y-2 mb-4">
+            {EXPLORER.map((item) => (
+              <li key={item} className="flex items-start gap-2 text-sm text-slate-600 dark:text-slate-400">
+                <span className="mt-1.5 h-1.5 w-1.5 rounded-full shrink-0 bg-mbongo-500" />
+                {item}
+              </li>
+            ))}
+          </ul>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
+            There is no public instance. You can run it against your own node from{" "}
+            <a href={GITHUB.explorer} target="_blank" rel="noopener noreferrer" className="text-mbongo-600 dark:text-mbongo-400 hover:underline">
+              its source
+            </a>
+            .
+          </p>
         </section>
 
         {/* Why it exists */}
@@ -123,7 +154,7 @@ export default function HomePage() {
             {[
               {
                 title: "Compute",
-                desc: "AI inference and scientific compute are increasingly performed off-chain. Mbongo enables verifiable results by allowing independent nodes to verify computation receipts deterministically.",
+                desc: "AI inference and scientific compute are increasingly performed off-chain. MbongoChain records what was asked and who signed for the result, so that a client can check both.",
                 icon: (
                   <svg
                     className="h-5 w-5"
@@ -164,7 +195,7 @@ export default function HomePage() {
               },
               {
                 title: "Correctness",
-                desc: "Deterministic execution and receipt verification ensure that off-chain compute results can be independently validated.",
+                desc: "Every node checks receipts with the same deterministic rules. A valid receipt does not prove that the result is right.",
                 icon: (
                   <svg
                     className="h-5 w-5"
@@ -203,30 +234,30 @@ export default function HomePage() {
             How Verification Works
           </h2>
           <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-6">
-            Mbongo Chain verifies off-chain computation using deterministic
-            receipts and validator verification.
+            A receipt proves who signed for a result and for which task. It does not
+            prove that the result is correct.
           </p>
           <div className="grid sm:grid-cols-2 gap-6">
             {[
               {
                 step: "1",
-                title: "Off-chain compute",
-                desc: "AI inference or other compute workloads run off-chain. These workloads may include machine learning inference, simulations, or other deterministic compute tasks.",
+                title: "Task on-chain",
+                desc: "A client commits a task to the chain: who may run it, and a fingerprint of the private input. The input itself stays off-chain.",
               },
               {
                 step: "2",
-                title: "Compute receipt",
-                desc: "The compute node generates a deterministic receipt describing the execution and its result.",
+                title: "Work off-chain",
+                desc: "The named provider runs the task on its own machine, then signs a receipt with a fingerprint of the result.",
               },
               {
                 step: "3",
-                title: "Validator verification",
-                desc: "Independent validators verify the receipt using deterministic replay or equivalent verification methods.",
+                title: "Receipt on-chain",
+                desc: "Nodes check the signature and that the receipt belongs to the task, then record it. They do not run the work again.",
               },
               {
                 step: "4",
-                title: "Settlement on-chain",
-                desc: "Once verification succeeds, the result can be finalized and recorded on Mbongo Chain.",
+                title: "Check by the client",
+                desc: "The client compares the result it received with the fingerprint in the receipt. Payment for compute does not exist yet.",
               },
             ].map((item) => (
               <div
@@ -247,6 +278,33 @@ export default function HomePage() {
           </div>
         </section>
 
+        {/* Directions */}
+        <section className="mb-16">
+          <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
+            Future directions
+          </h2>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl mb-6">
+            These are directions, not promises or dates. See the{" "}
+            <a href={GITHUB.vision} target="_blank" rel="noopener noreferrer" className="text-mbongo-600 dark:text-mbongo-400 hover:underline">
+              proposed vision
+            </a>
+            .
+          </p>
+          <div className="grid sm:grid-cols-2 gap-4">
+            {DIRECTIONS.map((item) => (
+              <div key={item.title} className="rounded-lg border border-slate-200 dark:border-slate-800 p-5">
+                <div className="flex items-center justify-between gap-3 mb-2">
+                  <h3 className="font-medium text-slate-900 dark:text-slate-100">{item.title}</h3>
+                  <span className="shrink-0 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 px-3 py-1 text-xs font-medium">
+                    {item.status}
+                  </span>
+                </div>
+                <p className="text-sm text-slate-600 dark:text-slate-400">{item.desc}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
         {/* Tech summary */}
         <section>
           <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 mb-4">
@@ -258,7 +316,7 @@ export default function HomePage() {
                 { label: "core protocol implementation", value: "Rust" },
                 { label: "hashing", value: "BLAKE3" },
                 { label: "signatures", value: "Ed25519" },
-                { label: "consensus and verification model", value: "PoS + Verifiable Compute" },
+                { label: "block production today", value: "One signing authority" },
               ].map((item) => (
                 <div key={item.label}>
                   <p className="text-lg font-semibold font-mono text-mbongo-600 dark:text-mbongo-400">

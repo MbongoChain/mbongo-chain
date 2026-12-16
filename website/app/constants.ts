@@ -1,7 +1,9 @@
 export const SITE = {
-  name: "Mbongo Chain",
+  name: "MbongoChain",
+  organization: "Mbongo Labs",
+  tagline: "Infrastructure for the intelligent economy.",
   description:
-    "A Rust-native Layer-1 focused on deterministic verification of off-chain compute. Mbongo Chain verifies AI inference and other off-chain computation using cryptographic receipts and deterministic replay. No hype. Just verifiable compute.",
+    "MbongoChain is an experimental Rust blockchain by Mbongo Labs for verifiable compute. Work runs off-chain. The chain records which task was asked for, and a signed receipt for its result.",
   domain: "mbongochain.org",
 };
 
@@ -10,6 +12,11 @@ export const GITHUB = {
   issues: "https://github.com/MbongoChain/mbongo-chain/issues",
   issuesPhase2:
     "https://github.com/MbongoChain/mbongo-chain/issues?q=is%3Aissue+label%3Aphase-2",
+  explorer: "https://github.com/MbongoChain/mbongo-chain/tree/dev/mbongo-explorer",
+  milestone:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md#13-first-run-on-separate-machines-2026-12-15",
+  vision:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/strategy/MBONGO_LABS_VISION.md",
   contributing:
     "https://github.com/MbongoChain/mbongo-chain/blob/main/CONTRIBUTING.md",
   readme: "https://github.com/MbongoChain/mbongo-chain/blob/main/README.md",
