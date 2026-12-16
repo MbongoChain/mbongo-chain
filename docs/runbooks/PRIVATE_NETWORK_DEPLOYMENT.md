@@ -9,7 +9,7 @@ bound receipts. It uses existing capabilities only, through the scripts in
 |---|---|
 | **For** | The **private experimental MVP**: identified operators, no public network, no real financial assets or third-party funds. These restrictions are required (operator guide, section 11) |
 | **Not** | A human security audit. Forwarding has had none; one is required before any public or real-financial use |
-| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes, **two items still open** (section 13). S4 is not accepted |
+| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes, **the authority key backup still open** (section 13). S4 is not accepted |
 | **Read first** | [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md), section 11, and [`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md) |
 
 > Every key here is a **test key**. `network.mjs` makes new ones for each network. Never fund them with anything
@@ -175,22 +175,28 @@ S4 acceptance.**
 |---|---|---|
 | Cloud VPS in Europe, Ubuntu 24.04, 6 vCPU, 12 GB | Producer | Running as a system service |
 | Laptop in North America, Ubuntu 24.04 under WSL2 | `mbongo-follower-01` | Connected |
-| Second computer, native Windows, behind follower-01's public address | `mbongo-follower-02` | Connected, see 13.4 |
+| Second computer, native Windows, behind follower-01's public address | `mbongo-follower-02` | Connected, under its own standard account |
 
 ### 13.1 Multi-host blockchain operation
 
 - **Synchronization:** the producer and follower-01 reported the same `height` and `head_hash` at each comparison
   (heights 11, 52, 172 and 247).
-- **follower-02:** its operator reported the expected chain id, synchronization to height 5927 and five accepted
-  forwards. From the producer's side, two peers are connected, against one before.
-- **Common block:** at heights 5927 and 6096, the producer and follower-01 gave the same block hash. **follower-02's
-  hash at a common height is not recorded yet.** Its RPC and REST listen on loopback only, so it must be read there.
+- **follower-02:** its operator reported the expected chain id, source commit, binary and certificate fingerprints
+  ([report](https://github.com/MbongoChain/mbongo-chain/pull/329#issuecomment-7759337627)). From the producer's side,
+  two peers are connected, against one before.
+- **Three nodes, one chain:** at height 5927 and at height 6606, the block hash reported by follower-02 is the one read
+  on the producer and on follower-01. The second was taken after follower-02's restart.
 - **Transactions, 25 of 25 test transfers included:** 20 through follower-01 and 5 through follower-02. All read as
-  `included` on the producer and on follower-01. The five are together in block 5924, with the expected hashes, and
-  follower-01's counter of accepted forwards did not move, so they did not pass through it. They were signed
-  beforehand on the administration computer: no account seed went to follower-02.
+  `included` on the producer and on follower-01, and follower-02 reports its five as `included`. The five are
+  together in block 5924, with the expected hashes, and follower-01's counter of accepted forwards did not move, so
+  they did not pass through it. They were signed beforehand on the administration computer: no account seed went to
+  follower-02.
 - **Producer restart:** the service was restarted without `--producer-start-alone`. It reported `catching_up`, then
   produced again on the existing chain. A restart of the whole machine was not tested.
+- **Follower restart:** follower-02 was stopped and started again under another account. Its operator reported that it
+  opened its data directory as an existing chain, synchronized from there, and still gave the five transfers as
+  `included`. Its RPC and REST listen on loopback only. Windows Firewall blocks inbound connections to its P2P port:
+  it connects out to the producer.
 - **Firewall, from outside:** a cloud runner that is not a listed follower reached port 22 (the positive control), and
   could not connect to 9955, 30333, 9944 or 8080. From follower-01's listed address, 9955 and 30333 were open. The
   check covered IPv4 only; the node listens on no IPv6 address.
@@ -217,12 +223,14 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 - **Order.** Section 7 says not to go on before the outsider check passes. The 20 transfers were sent first. The check
   passed afterwards: first from an unlisted source inside the VPS, then from outside. The firewall rule itself was in
   place, and read back, before the producer started.
-- **follower-02's Windows account.** It runs under the computer's existing user account, not under an account of its own
-  as the operator guide (section 3.5) requires. Every program in that account can therefore read the follower's TLS key,
-  and on Windows the node checks no permission. **Still open:** use a dedicated standard account and check the access
-  lists. The key lets its holder forward transactions as follower-02. It gives no authority to produce blocks.
-- **follower-02's `endpoint.json`.** Its operator reported correcting where the file was: it now sits with
-  the files it names. This is an existing protection, not a defect: `trust_anchors`, `certificate` and `key` must be
+- **follower-02's Windows account. Corrected.** It first ran under the computer's existing user account, not under an
+  account of its own as the operator guide (section 3.5) requires. It synchronized and forwarded the five transfers that
+  way, and every program in that account could read the follower's TLS key meanwhile. It now runs under a dedicated
+  standard account, not an administrator's. Its operator read the access lists back: the key file lists that account
+  only, with `Read`; the configuration and data directories list that account and administrators; neither `Users` nor
+  `Everyone` appears. These lists are the operator's report: no one else read them. The TLS key was not replaced.
+- **follower-02's `endpoint.json`.** Its operator reported correcting where the file was: it now sits with the files it
+  names. This is an existing protection, not a defect: `trust_anchors`, `certificate` and `key` must be
   beside `endpoint.json` or below it. An absolute path, a drive or `..` is refused ("the files it names must sit beside
   it"), and the node stops before it opens its data. A name in that file thus cannot point the node at a file
   elsewhere on the machine. No code was changed.
@@ -241,9 +249,9 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 | Compute with a client on one machine and a provider on another | **Not shown** |
 | Encrypted authority key backup, recoverability verified | **Open** |
 | Producer certificate and endpoints published in the private configuration repository, after review | Done |
-| follower-02 connected; 5 transfers through it, included | Done; inclusion read on the producer and follower-01 |
-| Three nodes at one height and hash | **Open:** two confirmed, follower-02's hash is missing |
-| follower-02 under a dedicated Windows account, access lists checked | **Open** |
+| follower-02 connected; 5 transfers through it, included | Done |
+| Three nodes at one height and hash | Done, heights 5927 and 6606 |
+| follower-02 under a dedicated standard Windows account, access lists checked | Done, as its operator reports |
 
 **S4 (#208) still requires,** among others: evidence for each criterion in force, AC1 and AC4 to AC11
 ([specification](../product/MVP_v0.2_NETWORK_READINESS.md), section 6). In particular, none of these was run here:
@@ -256,9 +264,14 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 
 AC2 and AC3 stay deferred, not met.
 
-**Security residuals, unchanged by this run:**
+**Security residuals:**
 - The two risks the owner accepted for the private experimental MVP (operator guide, section 11): allowed hosts that
-  turn hostile can keep followers from starting, and the producer's CPU criterion A6 is **not met**, risk accepted.
+  turn hostile can keep followers from starting, and the producer's CPU criterion A6 is **not met** at 64 allowed hostile
+  sources, risk accepted. That acceptance covers 64 sources only, up to 1.14 cores above normal use.
+- **A6 was also exceeded outside that acceptance.** In CI run 49631138662 (the deployed code, with documentation changes
+  only), 24 hostile sources used 1.016 and 1.007 cores above normal use in 2 of 3 runs, against a limit of 1 core.
+  Blocks were not slowed. The other CI runs read for this code gave 0.61 to 0.63 at 24 sources. The cause is not
+  established. This is **unresolved, not accepted,** and kept for S4. This network's rule lets in one address.
 - On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
   milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
 - Forwarding has had no human security audit.
