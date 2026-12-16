@@ -139,18 +139,19 @@ show() {
     mkdir -p "$(dirname "$VIEW$path")"
     : >"$VIEW$path"
   fi
-  mount --bind "$path" "$VIEW$path"
-  [ "$mode" = rw ] || mount -o remount,bind,ro,nosuid "$VIEW$path"
+  mount -n --bind "$path" "$VIEW$path"
+  [ "$mode" = rw ] || mount -n -o remount,bind,ro,nosuid "$VIEW$path"
 }
 
-# Runs in a mount namespace of its own. What is not listed here does not exist
+# Runs in a mount namespace of its own. `-n`: mount must not write to /run. What
+# is not listed here does not exist
 # for the service and its runners: no /run, so no D-Bus, resolver or container
 # socket; no /tmp, /var or /dev/shm to leave files in; no home directory.
 private_view() {
   local base=$1 path
   umask 022
   mkdir -p "$VIEW"
-  mount -t tmpfs -o mode=0755,nosuid,nodev,size=4m tmpfs "$VIEW"
+  mount -n -t tmpfs -o mode=0755,nosuid,nodev,size=4m tmpfs "$VIEW"
   for path in /usr /bin /sbin /lib /lib32 /lib64 /libx32; do
     if [ -L "$path" ]; then
       cp -P "$path" "$VIEW$path"
@@ -162,7 +163,7 @@ private_view() {
   for path in passwd group nsswitch.conf ld.so.cache hosts; do
     [ ! -e "/etc/$path" ] || cp -L "/etc/$path" "$VIEW/etc/$path"
   done
-  mount -t proc -o nosuid,nodev,noexec proc "$VIEW/proc"
+  mount -n -t proc -o nosuid,nodev,noexec proc "$VIEW/proc"
   for path in null zero full random urandom; do show rw "/dev/$path"; done
   ln -s /proc/self/fd "$VIEW/dev/fd"
   show rw "$base"
@@ -173,9 +174,9 @@ private_view() {
   done <<<"$PROGRAMS:"
   cd "$VIEW"
   pivot_root . .
-  umount -l .
+  umount -n -l .
   cd /
-  mount -o remount,ro,mode=0755,nosuid,nodev tmpfs /
+  mount -n -o remount,ro,mode=0755,nosuid,nodev tmpfs /
 }
 
 # What lives in the kernel and not on a disk.
