@@ -183,7 +183,7 @@ S4 acceptance.**
 - **Synchronization:** the producer and follower-01 reported the same `height` and `head_hash` at each comparison
   (heights 11, 52, 172 and 247).
 - **follower-02:** its operator reported the expected chain id, source commit, binary and certificate fingerprints
-  ([report](https://github.com/MbongoChain/mbongo-chain/pull/329#issuecomment-7759337627)). From the producer's side,
+  ([report](https://github.com/MbongoChain/mbongo-chain/pull/329#issuecomment-7760585089)). From the producer's side,
   two peers are connected, against one before.
 - **Three nodes, one chain:** at height 5927 and at height 6606, the block hash reported by follower-02 is the one read
   on the producer and on follower-01. The second was taken after follower-02's restart.
