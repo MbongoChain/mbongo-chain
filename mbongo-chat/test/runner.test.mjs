@@ -1,0 +1,83 @@
+// The runner, alone, against a stand-in model server.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { canonical } from "../canonical.mjs";
+import { chatInput, chatJob } from "../job.mjs";
+
+const MODEL = { id: "m", sha256: "ab".repeat(32) };
+const dir = mkdtempSync(path.join(os.tmpdir(), "runner-"));
+writeFileSync(path.join(dir, "key"), "server-key\n");
+let server, url, reply, seen;
+
+before(async () => {
+  server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v1/models") return res.end(JSON.stringify({ data: [{ id: "m" }] }));
+    if (req.headers.authorization !== "Bearer server-key") return res.writeHead(401).end("{}");
+    seen = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.end(JSON.stringify(reply));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  url = `http://127.0.0.1:${server.address().port}`;
+});
+after(() => { server.close(); rmSync(dir, { recursive: true }); });
+
+function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.join(dir, "key"), responseSchema } = {}) {
+  writeFileSync(path.join(dir, "job.json"), chatJob(asked, { maxTokens: 9, seed: 1, temperatureMilli: 700, topPMilli: 800, responseSchema }));
+  seen = undefined;
+  const args = [fileURLToPath(new URL("../runner.mjs", import.meta.url)), address, sha, ...(keyFile ? [keyFile] : [])];
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { env: { MBONGO_JOB_DIR: dir, SystemRoot: process.env.SystemRoot ?? "" } });
+    const out = [];
+    let err = "";
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (code) => resolve({ code, out: Buffer.concat(out).toString("utf8"), err: err.trim() }));
+    const body = Buffer.from(chatInput([{ role: "user", content: "hi" }], "5a17"));
+    child.stdin.on("error", () => {});
+    child.stdin.end(Buffer.concat([Buffer.from(`mbongo-runner:v1 ${"0".repeat(64)} ${body.length}\n`), body]));
+  });
+}
+const refused = (result, reason) => assert.deepEqual(result, { code: 1, out: "", err: reason });
+
+test("an answer comes back framed, in canonical JSON, with the salt", async () => {
+  reply = { choices: [{ finish_reason: "stop", message: { content: 'é "x"\nend' } }], usage: { prompt_tokens: 3, completion_tokens: 4 } };
+  const { code, out } = await run();
+  assert.equal(code, 0);
+  const [header, body] = [out.slice(0, out.indexOf("\n")), out.slice(out.indexOf("\n") + 1)];
+  assert.equal(header, `mbongo-runner:v1 ok ${Buffer.byteLength(body)}`);
+  const answer = JSON.parse(body);
+  assert.equal(canonical(answer), body);
+  assert.equal(answer.choices[0].message.content, 'é "x"\nend');
+  assert.equal(answer.salt, "5a17");
+  assert.deepEqual(answer.usage, { completion_tokens: 4, prompt_tokens: 3 });
+  assert.deepEqual([seen.temperature, seen.top_p, seen.max_tokens, seen.seed, seen.response_format], [0.7, 0.8, 9, 1, undefined]);
+});
+test("a schema reaches the server", async () => {
+  await run({ responseSchema: '{"type":"object","additionalProperties":false}' });
+  assert.deepEqual(seen.response_format.json_schema.schema, { type: "object", additionalProperties: false });
+});
+test("another model file is refused before any request", async () => {
+  refused(await run({ sha: "cd".repeat(32) }), "the job asks for another model file");
+});
+test("a model the server does not list is refused", async () => {
+  refused(await run({ asked: { ...MODEL, id: "other" } }), "the server does not list this model");
+});
+test("a missing key and a malformed answer are failures", async () => {
+  refused(await run({ keyFile: null }), "the server answered 401");
+  reply = { choices: [] };
+  refused(await run(), "the server returned no text");
+});
+test("a server outside this machine is refused", async () => {
+  for (const address of ["http://192.0.2.1:80", "http://localhost.example:80", "https://127.0.0.1:1"]) {
+    refused(await run({ address }), "the server must be on loopback");
+  }
+});

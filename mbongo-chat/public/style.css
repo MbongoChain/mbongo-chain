@@ -1,0 +1,96 @@
+/* The colours of the Mbongo Labs website (website/app/globals.css and tailwind.config.ts). */
+:root {
+  color-scheme: light dark;
+  --text: #0f172a; --soft: #526077; --page: #ffffff; --panel: #f8fafc; --line: #e2e8f0;
+  --green: #15803d; --on-green: #ffffff; --tint: #f0fdf4; --red: #b91c1c;
+  --mono: "JetBrains Mono", "Fira Code", Consolas, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #f1f5f9; --soft: #94a3b8; --page: #0b1120; --panel: #111827; --line: #1e293b;
+    --green: #4ade80; --on-green: #052e16; --tint: #0f2a1c; --red: #fca5a5;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body { font: 16px/1.6 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text); background: var(--page); }
+[hidden] { display: none !important; }
+.hidden { position: fixed; top: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--page); cursor: pointer; }
+button:hover { border-color: var(--soft); }
+button:disabled { opacity: .5; cursor: default; }
+.primary { background: var(--green); border-color: var(--green); color: var(--on-green); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+a { color: var(--green); }
+.error { color: var(--red); }
+
+#sign-in { min-height: 100%; display: grid; place-items: center; padding: 24px; }
+#key-form { width: 100%; max-width: 380px; display: grid; gap: 12px; }
+#key-form h1 { font-size: 28px; letter-spacing: -.02em; }
+#key-form p { color: var(--soft); }
+#key-form .error { color: var(--red); min-height: 1.6em; }
+#key { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+
+#app { height: 100%; display: grid; grid-template-columns: 264px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+#side { display: flex; flex-direction: column; gap: 16px; padding: 18px 14px; background: var(--panel); border-right: 1px solid var(--line); min-height: 0; }
+.brand { padding: 0 6px; font-weight: 700; letter-spacing: -.01em; }
+.brand span { display: block; font-size: 13px; font-weight: 400; color: var(--soft); letter-spacing: 0; }
+#conversations { flex: 1; overflow-y: auto; list-style: none; padding: 2px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; align-content: start; }
+#conversations button { width: 100%; text-align: left; border-color: transparent; background: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#conversations button[aria-current] { background: var(--page); border-color: var(--line); }
+.note { font-size: 13px; color: var(--soft); padding: 0 6px; }
+
+#chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; height: 100%; }
+#chat header { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); font-size: 14px; }
+#chat header label { color: var(--soft); }
+#model { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--page); min-width: 0; }
+#network { margin-left: auto; color: var(--soft); text-align: right; }
+#network.down { color: var(--red); }
+#menu { display: none; padding: 5px 10px; }
+
+#messages { overflow-y: auto; padding: 28px 24px; }
+#messages:focus { outline: none; }
+#messages > * { max-width: 760px; margin: 0 auto 26px; }
+.empty { padding-top: 14vh; }
+.empty h2 { font-size: 26px; letter-spacing: -.02em; line-height: 1.25; margin-bottom: 8px; }
+.empty p { color: var(--soft); max-width: 56ch; }
+.user { display: flex; justify-content: flex-end; }
+.user > div { max-width: 85%; padding: 10px 14px; border-radius: 12px; background: var(--tint); white-space: pre-wrap; overflow-wrap: anywhere; }
+.text { overflow-wrap: anywhere; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.text p { white-space: pre-wrap; }
+.text :is(h3, h4) { font-size: 16px; }
+.text :is(ul, ol) { padding-left: 24px; }
+.text code { font-family: var(--mono); font-size: 14px; background: var(--panel); border-radius: 4px; padding: 1px 4px; }
+.text pre { overflow-x: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.text pre code { padding: 0; background: none; }
+
+.progress { color: var(--soft); font-variant-numeric: tabular-nums; }
+.receipt { margin-top: 14px; font-size: 14px; color: var(--soft); }
+.receipt summary { cursor: pointer; width: fit-content; }
+.receipt .ok { color: var(--green); font-weight: 600; }
+.receipt dl { margin-top: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 6px 14px; }
+.receipt dd { color: var(--text); overflow-wrap: anywhere; }
+.receipt .mono { font-family: var(--mono); font-size: 13px; }
+.receipt ul { padding-left: 18px; }
+.failure { border: 1px solid var(--red); border-radius: 10px; padding: 12px 14px; }
+.failure button { margin-top: 10px; }
+
+#composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 10px; width: 100%; max-width: 808px; margin: 0 auto; padding: 12px 24px 14px; }
+#prompt { resize: none; max-height: 200px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#composer button { align-self: end; min-height: 46px; }
+#composer p { grid-column: 1 / -1; font-size: 13px; color: var(--soft); }
+
+@media (max-width: 760px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  #side { display: none; }
+  #app.open { grid-template-rows: auto minmax(0, 1fr); }
+  #app.open #side { display: flex; max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); }
+  #menu { display: block; }
+  #chat header { padding: 10px 16px; flex-wrap: wrap; }
+  #chat header label { display: none; }
+  #messages { padding: 20px 16px; }
+  #composer { padding: 10px 16px 12px; }
+  .receipt dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .receipt dd { margin-bottom: 8px; }
+}
