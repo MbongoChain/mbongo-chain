@@ -46,21 +46,29 @@ node "$HERE/acceptance.mjs" "$PROGRAMS" "$WORK" "$EXECUTOR" "$SHA256" || fail "a
 [ "$PID" != "$(systemctl show -p MainPID --value mbongo-model)" ] || fail "the engine was not restarted"
 
 step "other accounts and the model server"
-for user in nobody mbongo-runner; do
-  if setpriv --reuid="$user" --regid="$user" --clear-groups curl -s -m 5 --unix-socket $SOCKET http://model/health; then fail "$user reached the model server"; fi
-  echo "$user: refused"
+# 7 is curl's "could not connect": any other failure would prove nothing. The
+# provider's account is the control: the same command must work for it.
+for user in mbongo-provider mbongo-runner nobody; do
+  code=0
+  setpriv --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --clear-groups \
+    curl -s -m 5 -o /dev/null --unix-socket $SOCKET http://model/health || code=$?
+  case "$user:$code" in
+  mbongo-provider:0) echo "$user: connected, as it must" ;;
+  mbongo-runner:7 | nobody:7) echo "$user: refused" ;;
+  *) fail "$user got $code from the model socket" ;;
+  esac
 done
 
 step "what the model server can see and reach"
 PID=$(systemctl show -p MainPID --value mbongo-model)
 # The server has no shell to run: this enters its namespaces under its account.
-SEEN=$(nsenter -t "$PID" -m -n setpriv --reuid=mbongo-model --regid=mbongo-model --clear-groups --no-new-privs /bin/bash -c '
+SEEN=$(nsenter -t "$PID" -m -n setpriv --reuid="$(id -u mbongo-model)" --regid="$(id -g mbongo-model)" --clear-groups --no-new-privs /bin/bash -c '
   echo "root: $(ls / | paste -sd " ")"; echo "run: $(ls /run | paste -sd " ")"
   for f in /srv/mbongo/keys /srv/mbongo/state /srv/mbongo/work /home /etc/shadow /tmp; do [ -e $f ] && echo "VISIBLE $f"; done
   for a in 127.0.0.1/9944 127.0.0.1/8760 127.0.0.1/22 1.1.1.1/443; do (exec 3<>/dev/tcp/$a) 2>/dev/null && echo "REACHED $a"; done
   : >>/srv/mbongo/models/'"$SHA256"'.gguf 2>/dev/null && echo "WRITTEN model"; echo end')
 echo "$SEEN"
-if grep -qE 'VISIBLE|REACHED|WRITTEN' <<<"$SEEN" || ! grep -qx 'run: mbongo-model' <<<"$SEEN"; then fail "the model server sees too much"; fi
+if grep -qE 'VISIBLE|REACHED|WRITTEN' <<<"$SEEN" || ! grep -qx 'run: mbongo-model' <<<"$SEEN" || ! grep -qx end <<<"$SEEN"; then fail "the model server sees too much"; fi
 ss -Hltnp | grep llama-server && fail "the engine listens on TCP"
 grep -E '^(NoNewPrivs|Seccomp|CapEff):' "/proc/$PID/status"
 
