@@ -9,7 +9,7 @@ bound receipts. It uses existing capabilities only, through the scripts in
 |---|---|
 | **For** | The **private experimental MVP**: identified operators, no public network, no real financial assets or third-party funds. These restrictions are required (operator guide, section 11) |
 | **Not** | A human security audit. Forwarding has had none; one is required before any public or real-financial use |
-| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, **two of three nodes so far** (section 13). S4 is not accepted |
+| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes, **two items still open** (section 13). S4 is not accepted |
 | **Read first** | [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md), section 11, and [`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md) |
 
 > Every key here is a **test key**. `network.mjs` makes new ones for each network. Never fund them with anything
@@ -162,10 +162,10 @@ The local test ran on one machine, on 2026-12-14.
   - all nodes at the same height and head.
 - **Not shown:** anything about separate machines, real network paths, other hardware, or load. Those are S4.
 
-## 13. First run on separate machines, 2026-12-15 (in progress)
+## 13. First run on separate machines, 2026-12-15
 
 **Milestone: 2026-12-15 is the first day MbongoChain ran as an operational private network on separate machines,** with
-a producer and one follower on two continents.
+a producer and two followers on two continents.
 
 The network `mbongo-private-1`, commit `36888ab6`, the same verified genesis and binaries on every node. Addresses and
 certificates are in the network's private configuration repository, not here. **This is operational evidence, not
@@ -175,13 +175,20 @@ S4 acceptance.**
 |---|---|---|
 | Cloud VPS in Europe, Ubuntu 24.04, 6 vCPU, 12 GB | Producer | Running as a system service |
 | Laptop in North America, Ubuntu 24.04 under WSL2 | `mbongo-follower-01` | Connected |
-| Second computer, native Windows | `mbongo-follower-02` | **Not connected yet** |
+| Second computer, native Windows, behind follower-01's public address | `mbongo-follower-02` | Connected, see 13.4 |
 
 ### 13.1 Multi-host blockchain operation
 
 - **Synchronization:** the producer and follower-01 reported the same `height` and `head_hash` at each comparison
   (heights 11, 52, 172 and 247).
-- **Transactions:** 20 of 20 transfers sent through follower-01 were included, and read as `included` on both nodes.
+- **follower-02:** its operator reported the expected chain id, synchronization to height 5927 and five accepted
+  forwards. From the producer's side, two peers are connected, against one before.
+- **Common block:** at heights 5927 and 6096, the producer and follower-01 gave the same block hash. **follower-02's
+  hash at a common height is not recorded yet.** Its RPC and REST listen on loopback only, so it must be read there.
+- **Transactions, 25 of 25 test transfers included:** 20 through follower-01 and 5 through follower-02. All read as
+  `included` on the producer and on follower-01. The five are together in block 5924, with the expected hashes, and
+  follower-01's counter of accepted forwards did not move, so they did not pass through it. They were signed
+  beforehand on the administration computer: no account seed went to follower-02.
 - **Producer restart:** the service was restarted without `--producer-start-alone`. It reported `catching_up`, then
   produced again on the existing chain. A restart of the whole machine was not tested.
 - **Firewall, from outside:** a cloud runner that is not a listed follower reached port 22 (the positive control), and
@@ -210,8 +217,17 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 - **Order.** Section 7 says not to go on before the outsider check passes. The 20 transfers were sent first. The check
   passed afterwards: first from an unlisted source inside the VPS, then from outside. The firewall rule itself was in
   place, and read back, before the producer started.
+- **follower-02's Windows account.** It runs under the computer's existing user account, not under an account of its own
+  as the operator guide (section 3.5) requires. Every program in that account can therefore read the follower's TLS key,
+  and on Windows the node checks no permission. **Still open:** use a dedicated standard account and check the access
+  lists. The key lets its holder forward transactions as follower-02. It gives no authority to produce blocks.
+- **follower-02's `endpoint.json`.** Its operator reported correcting where the file was: it now sits with
+  the files it names. This is an existing protection, not a defect: `trust_anchors`, `certificate` and `key` must be
+  beside `endpoint.json` or below it. An absolute path, a drive or `..` is refused ("the files it names must sit beside
+  it"), and the node stops before it opens its data. A name in that file thus cannot point the node at a file
+  elsewhere on the machine. No code was changed.
 - **Authority key backup.** The encrypted recovery copy was not complete when the key was put on the producer and the
-  network started. **Still open.** The original was kept.
+  network started. **Still open:** no encrypted copy exists yet, so none has been verified. The original was kept.
 - **Follower-01's host.** WSL stops an idle distribution, so the follower depends on a session being kept open. It does
   not come back by itself after a restart of that computer.
 
@@ -219,13 +235,15 @@ provider service listens on loopback only and leaves remote exposure and TLS to 
 
 | Item | Status |
 |---|---|
-| Producer and one follower on separate machines, transfers, producer service restart | Done |
+| Producer and two followers on separate machines, 25 of 25 transfers, producer service restart | Done |
 | Firewall check from outside, ports 9955 and 30333 | Done |
-| Compute with bound receipts, on the VPS and on another machine | Done, within the limits of 13.3 |
+| Compute with bound receipts: 5 flows on the VPS, 3 on another machine | Done, within the limits of 13.3 |
 | Compute with a client on one machine and a provider on another | **Not shown** |
 | Encrypted authority key backup, recoverability verified | **Open** |
 | Producer certificate and endpoints published in the private configuration repository, after review | Done |
-| follower-02 connected; three nodes at one height and hash; transfers through it, included on all three | **Open** |
+| follower-02 connected; 5 transfers through it, included | Done; inclusion read on the producer and follower-01 |
+| Three nodes at one height and hash | **Open:** two confirmed, follower-02's hash is missing |
+| follower-02 under a dedicated Windows account, access lists checked | **Open** |
 
 **S4 (#208) still requires,** among others: evidence for each criterion in force, AC1 and AC4 to AC11
 ([specification](../product/MVP_v0.2_NETWORK_READINESS.md), section 6). In particular, none of these was run here:
