@@ -63,12 +63,13 @@ step "what the model server can see and reach"
 PID=$(systemctl show -p MainPID --value mbongo-model)
 # The server has no shell to run: this enters its namespaces under its account.
 SEEN=$(nsenter -t "$PID" -m -n setpriv --reuid="$(id -u mbongo-model)" --regid="$(id -g mbongo-model)" --clear-groups --no-new-privs /bin/bash -c '
-  echo "root: $(ls / | paste -sd " ")"; echo "run: $(ls /run | paste -sd " ")"
+  echo "root: $(ls / | paste -sd " ")"; echo "in /run: $(find /run -mindepth 1 | sort | paste -sd " ")"
+  echo "sockets: $(find / -xdev -type s 2>/dev/null; find /run -type s)"
   for f in /srv/mbongo/keys /srv/mbongo/state /srv/mbongo/work /home /etc/shadow /tmp; do [ -e $f ] && echo "VISIBLE $f"; done
   for a in 127.0.0.1/9944 127.0.0.1/8760 127.0.0.1/22 1.1.1.1/443; do (exec 3<>/dev/tcp/$a) 2>/dev/null && echo "REACHED $a"; done
-  : >>/srv/mbongo/models/'"$SHA256"'.gguf 2>/dev/null && echo "WRITTEN model"; echo end')
+  for f in /srv/mbongo/models/'"$SHA256"'.gguf /srv/mbongo/engine/x /run/x; do (: >>$f) 2>/dev/null && echo "WRITTEN $f"; done; echo end')
 echo "$SEEN"
-if grep -qE 'VISIBLE|REACHED|WRITTEN' <<<"$SEEN" || ! grep -qx 'run: mbongo-model' <<<"$SEEN" || ! grep -qx end <<<"$SEEN"; then fail "the model server sees too much"; fi
+if grep -qE 'VISIBLE|REACHED|WRITTEN' <<<"$SEEN" || ! grep -qx "sockets: $SOCKET" <<<"$SEEN" || ! grep -qx end <<<"$SEEN"; then fail "the model server sees too much"; fi
 ss -Hltnp | grep llama-server && fail "the engine listens on TCP"
 grep -E '^(NoNewPrivs|Seccomp|CapEff):' "/proc/$PID/status"
 
