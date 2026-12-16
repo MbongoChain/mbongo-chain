@@ -9,7 +9,7 @@ bound receipts. It uses existing capabilities only, through the scripts in
 |---|---|
 | **For** | The **private experimental MVP**: identified operators, no public network, no real financial assets or third-party funds. These restrictions are required (operator guide, section 11) |
 | **Not** | A human security audit. Forwarding has had none; one is required before any public or real-financial use |
-| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes, **the authority key backup still open** (section 13). S4 is not accepted |
+| **Tested** | The whole sequence below, on **one machine**: three nodes on loopback in a Linux container, with an outsider in its own network namespace (2026-12-14). First run on separate machines: 2026-12-15, three nodes (section 13). S4 is not accepted |
 | **Read first** | [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md), section 11, and [`AUTHENTICATED_FORWARDING.md`](AUTHENTICATED_FORWARDING.md) |
 
 > Every key here is a **test key**. `network.mjs` makes new ones for each network. Never fund them with anything
@@ -256,7 +256,9 @@ the service keeps its state in memory. This profile extracts CV data: it is not 
   it"), and the node stops before it opens its data. A name in that file thus cannot point the node at a file
   elsewhere on the machine. No code was changed.
 - **Authority key backup.** The encrypted recovery copy was not complete when the key was put on the producer and the
-  network started. **Still open:** no encrypted copy exists yet, so none has been verified. The original was kept.
+  network started. **Corrected on 2026-12-16:** the owner made an encrypted copy (gpg, AES-256), and a test decryption
+  gave back the genesis authority key. The original was kept. A copy kept offline, away from that computer, is still to
+  be made.
 - **Follower-01's host.** WSL stops an idle distribution, so the follower depends on a session being kept open. It does
   not come back by itself after a restart of that computer. On 2026-12-16 it stopped when the computer slept, and caught
   up once it was started again.
@@ -270,7 +272,8 @@ the service keeps its state in memory. This profile extracts CV data: it is not 
 | Compute with bound receipts: 5 flows on the VPS, 3 on another machine | Done, within the limits of 13.3 |
 | Real AI inference with a verified receipt, on one machine | Done, one run, 2026-12-16 |
 | Compute with a client on one machine and a provider on another | **Not shown** |
-| Encrypted authority key backup, recoverability verified | **Open** |
+| Encrypted authority key backup, recoverability verified | Done, 2026-12-16 |
+| Offline copy of that backup | **Open** |
 | Producer certificate and endpoints published in the private configuration repository, after review | Done |
 | follower-02 connected; 5 transfers through it, included | Done |
 | Three nodes at one height and hash | Done, heights 5927 and 6606 |
