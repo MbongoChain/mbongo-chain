@@ -45,7 +45,7 @@ Run on 2026-12-16 on Windows 11, with programs built from the sources of the dep
 | Generic job: `provider_service` and `job_client` | Yes | Yes: task in block 9990, receipt in block 9992 |
 | AI workflow | Yes | Yes, through example 04: task in block 10012, receipt in block 10027 |
 | Receipts visible in Mbongo Explorer | Not run | Yes |
-| Consumer and provider on **two machines** | Not run | **Not run.** See [Compute consumer](COMPUTE_CONSUMER.md#two-machines) |
+| AI workflow, with the consumer and the provider on **two machines** | Not run | Yes: task in block 11636, receipt in block 11653. See [Compute consumer](COMPUTE_CONSUMER.md#two-machines) |
 
 **Windows and Linux.** Each guide says where it was followed. CI builds and tests the same programs on Linux, but no guide was
 followed there from start to finish.
