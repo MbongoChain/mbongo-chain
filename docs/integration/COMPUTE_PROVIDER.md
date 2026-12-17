@@ -11,7 +11,7 @@ There are two ways to start:
 ## Serve a model on Linux
 
 One computer, with its own node already running and synchronized. Ubuntu 24.04 with systemd is what was tested. You need root, Node.js
-20.19 or later, `nftables` and `curl`, and about 8 GB of memory for the model below.
+20.19 or later, `nftables`, `curl` and `libgomp1`, and about 8 GB of memory for the model below.
 
 **Before you start:** the installation sets a firewall that drops every new incoming connection, except to the ports you list. **List your SSH
 port, or you lock yourself out.**
@@ -91,7 +91,18 @@ an answer. From another computer, use an SSH tunnel: `ssh -L 8770:127.0.0.1:8770
 
 ### On WSL2
 
-@@WSL@@
+Tested on one Windows 11 computer, with Ubuntu 24.04 and systemd under WSL2 (kernel 6.6, 2026-12-16), next to a running follower. **The isolation
+starts, and holds.** From inside a job, keys, state, network, local services, `/mnt`, `/run/WSL` and `/init` were all out of reach. The last three
+matter here: through them, an ordinary account of the same WSL can read Windows files and start Windows programs.
+
+| | |
+|---|---|
+| Ports | `MBONGO_INBOUND_ALLOW=none`. Windows still reaches the provider and its console, on `127.0.0.1` |
+| Engine | Unpack its archive inside WSL. Unpacked from Windows, it loses its links and does not start |
+| Firewall | All WSL distributions share one network, so the rules apply to them all. Others were not tested next to it |
+| Memory | WSL gives Linux half of the computer's. The model needs about 4 GB of it |
+| Windows | Whoever controls your Windows session controls this provider, keys included. It is not isolated from Windows, only jobs are isolated from it |
+| It runs while | Windows runs and WSL is up. Nothing starts it after a Windows restart |
 
 To serve another machine, add [a TLS server in front](#before-serving-another-machine). **Synthetic and non-sensitive requests only, for
 now: you can read every conversation.**

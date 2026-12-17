@@ -7,6 +7,8 @@ import { canonical } from "../../mbongo-chat/canonical.mjs";
 import { createCompute } from "../../mbongo-chat/compute.mjs";
 
 const [programs, work, executor, sha256, only] = process.argv.slice(2);
+// The dev network, unless these two name another one.
+const { MBONGO_GENESIS: genesis = null, MBONGO_CHAIN_ID: chain = "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4" } = process.env;
 const requests = path.join(work, "requests");
 mkdirSync(requests, { recursive: true });
 const base = {
@@ -14,7 +16,7 @@ const base = {
   client_key_file: path.join(work, "client.key"), job_client: path.join(programs, "job_client"), executor,
 };
 const compute = createCompute({
-  ...base, chain_id: "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", genesis: null, explorer_url: null,
+  ...base, chain_id: chain, genesis, explorer_url: null,
   model: { id: "qwen3-4b-instruct-2507-q4_k_m", sha256 }, work_dir: requests, timeout_secs: 240,
 });
 const engine = () => execFileSync("systemctl", ["show", "-p", "MainPID", "--value", "mbongo-model"], { encoding: "utf8" }).trim();
@@ -44,7 +46,7 @@ console.log(`${questions.length} requests, one engine process`);
 // The engine dies while it answers. The request still ends with a verified answer.
 const interrupted = ask("Count from one to thirty in words.", 120);
 await new Promise((r) => setTimeout(r, 6000));
-execFileSync("systemctl", ["kill", "-s", "KILL", "mbongo-model"]);
+execFileSync("systemctl", ["kill", "--kill-whom=main", "-s", "KILL", "mbongo-model"]);
 console.log("engine killed during a request");
 await interrupted;
 assert.notEqual(engine(), loaded);
@@ -59,7 +61,7 @@ function job(params, limits = { max_wall_ms: 60_000, max_memory_mib: 256 }) {
     determinism: "NON_DETERMINISTIC", confidentiality: ["PUBLIC"], params,
   });
   const run = spawnSync(base.job_client, [
-    "--dev", "--provider", base.provider_url, "--executor", executor.slice(2), "--key-file", base.client_key_file,
+    ...(genesis ? ["--genesis", genesis] : ["--dev"]), "--provider", base.provider_url, "--executor", executor.slice(2), "--key-file", base.client_key_file,
     "--job-spec", file("attack.json", spec), "--input", file("attack.input", "[1]"),
   ], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
