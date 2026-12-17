@@ -45,11 +45,11 @@ bash "$PROVIDER" start
 bash "$PROVIDER" calibrate
 
 step "nobody is accepted until the operator says so, and no longer than that"
-declaration | grep -q "CONSUMER_NOT_AUTHORIZED" || fail "an account that was never accepted"
+[[ $(declaration || true) == *CONSUMER_NOT_AUTHORIZED* ]] || fail "an account that was never accepted"
 bash "$PROVIDER" allow "$CLIENT" acceptance max_open_tasks=2 max_wall_ms=180000
 declaration >"$WORK/declaration.json" || fail "an accepted account"
 bash "$PROVIDER" revoke "$CLIENT"
-declaration | grep -q "CONSUMER_NOT_AUTHORIZED" || fail "a revoked account"
+[[ $(declaration || true) == *CONSUMER_NOT_AUTHORIZED* ]] || fail "a revoked account"
 bash "$PROVIDER" allow "$CLIENT" acceptance max_open_tasks=2 max_wall_ms=180000
 bash "$PROVIDER" consumers
 # One program serves requests here. No other can take a task for this executor.
