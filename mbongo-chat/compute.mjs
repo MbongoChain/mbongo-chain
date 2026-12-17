@@ -76,31 +76,57 @@ export function recordsInBlock(block) {
 export function classify(line) {
   if (/^verification failed/.test(line)) return new ComputeError("receipt_verification_failed", "The answer is withheld, because it or its receipt did not pass verification.");
   if (/JOB_LIMIT_WALL_TIME|^timed out/.test(line)) return new ComputeError("timeout", "The provider did not finish in time.");
+  if (/CONSUMER_/.test(line)) return new ComputeError("provider_refused", "The provider does not accept this gateway’s account, or its limits are reached.");
   if (/^provider unavailable|PROVIDER_/.test(line)) return new ComputeError("provider_unavailable", "The provider cannot be reached.");
   if (/^chain/.test(line)) return new ComputeError("node_unavailable", "The node cannot be reached, or did not accept the task.");
   return new ComputeError("inference_failed", "The provider could not run this request.");
 }
 
-export function createCompute(config) {
+/** What the consumer's own node says. Nothing is submitted unless it is ready. */
+export function createNode(config) {
   const client = new MbongoClient(config.rpc_url);
   const chainId = Buffer.from(config.chain_id.replace(/^0x/, ""), "hex");
-  const executor = Buffer.from(config.executor.replace(/^0x/, ""), "hex");
-  const network = config.genesis ? ["--genesis", config.genesis] : ["--dev"];
+  return {
+    client,
+    async status() {
+      try {
+        await client.verifyChain(chainId);
+        const status = await (await fetch(`${config.rest_url}/status`, { signal: AbortSignal.timeout(3000) })).json();
+        return { ready: status.ready && status.accepts_transactions, height: status.height };
+      } catch { return { ready: false, height: null }; }
+    },
+  };
+}
 
-  /** Nothing is submitted unless the node and the provider both answer. */
-  async function available() {
-    let node = false, provider = false, height = null;
-    try {
-      await client.verifyChain(chainId);
-      const status = await (await fetch(`${config.rest_url}/status`, { signal: AbortSignal.timeout(3000) })).json();
-      node = status.ready && status.accepts_transactions;
-      height = status.height;
-    } catch { /* reported as not available */ }
-    try {
-      await fetch(`${config.provider_url}/v1/capabilities`, { signal: AbortSignal.timeout(3000) });
-      provider = true; // any answer: the request is not signed
-    } catch { /* reported as not available */ }
-    return { node, provider, height };
+/** Runs job_client. Resolves with its exit code and what it printed, and never rejects. */
+function jobClient(config, args) {
+  const provider = config.endpoint_file ? ["--provider-endpoint", config.endpoint_file] : ["--provider", config.provider_url, "--executor", config.executor.replace(/^0x/, "")];
+  const child = spawn(config.job_client, [...(config.genesis ? ["--genesis", config.genesis] : ["--dev"]), ...provider, "--key-file", config.client_key_file, ...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (d) => { stdout += d; });
+  child.stderr.on("data", (d) => { stderr += d; });
+  const ended = new Promise((resolve) => {
+    child.on("error", () => resolve({ exit: -1, stdout, line: "" }));
+    child.on("close", (exit) => resolve({ exit, stdout, line: stderr.split("\n").filter((l) => l.startsWith("error: ")).pop()?.slice(7).trim() ?? "" }));
+  });
+  return { ended, kill: () => child.kill() };
+}
+
+const PROBE_MS = 5000;
+const PROBES = 3; // failures in a row, before a request is taken elsewhere
+
+/** One provider, through one account of this gateway. */
+export function createCompute(config) {
+  const node = createNode(config);
+  const { client } = node;
+  const executor = Buffer.from(config.executor.replace(/^0x/, ""), "hex");
+
+  /** What the provider declares, signed and current, and whether it can serve one of these models now. Null: it does not answer. */
+  async function declaration(models = [config.model]) {
+    const wanted = models.flatMap((m) => ["--model", `${m.id}@${m.sha256}`]);
+    const { exit, stdout, line } = await jobClient(config, ["--declaration", ...wanted, "--timeout-secs", "5"]).ended;
+    if (exit === 0) return JSON.parse(stdout);
+    return /CONSUMER_/.test(line) ? { refused: line } : null;
   }
 
   /** Reads new blocks until `found` holds this request's task, then its receipt. */
@@ -126,13 +152,16 @@ export function createCompute(config) {
     receipt: found.receipt ? link(found.receipt) : null,
   });
 
-  async function infer(request, onStatus = () => {}) {
+  /** `elsewhere`: another provider could answer, so this one is left if it stops answering. Otherwise it is waited for. */
+  async function infer(request, onStatus = () => {}, { elsewhere = false } = {}) {
     const started = performance.now();
-    const ready = await available();
-    if (!ready.node) throw new ComputeError("node_unavailable", "The node is not ready.");
-    if (!ready.provider) throw new ComputeError("provider_unavailable", "The provider cannot be reached.");
+    const model = request.model ?? config.model;
+    if (!(await node.status()).ready) throw new ComputeError("node_unavailable", "The node is not ready.");
+    const told = await declaration([model]);
+    if (told?.refused) throw classify(told.refused);
+    if (!told?.eligible) throw new ComputeError("provider_unavailable", told ? "The provider cannot serve this model now." : "The provider cannot be reached.");
 
-    const spec = Buffer.from(chatJob(config.model, request));
+    const spec = Buffer.from(chatJob(model, request));
     const input = Buffer.from(chatInput(request.messages, randomBytes(32).toString("hex")));
     const commitment = inputCommitment(input);
     const found = { next: (await client.getBlockHeight()) + 1n };
@@ -141,33 +170,34 @@ export function createCompute(config) {
       writeFileSync(path.join(dir, "job.json"), spec, { mode: 0o600 });
       writeFileSync(path.join(dir, "input.json"), input, { mode: 0o600 });
       onStatus({ status: "submitting" });
-      const child = spawn(config.job_client, [
-        ...network, "--provider", config.provider_url, "--executor", config.executor.replace(/^0x/, ""),
-        "--rpc-url", config.rpc_url, "--rest-url", config.rest_url, "--key-file", config.client_key_file,
+      const job = jobClient(config, [
+        "--rpc-url", config.rpc_url, "--rest-url", config.rest_url,
         "--job-spec", path.join(dir, "job.json"), "--input", path.join(dir, "input.json"),
         "--timeout-secs", String(config.timeout_secs),
-      ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-      let stdout = "", stderr = "", exit;
-      child.stdout.on("data", (d) => { stdout += d; });
-      child.stderr.on("data", (d) => { stderr += d; });
-      child.on("error", () => { exit ??= -1; });
-      child.on("close", (code) => { exit ??= code; });
-
-      let told = false;
-      while (exit === undefined) {
-        await sleep(300);
-        try { await scan(found, commitment); } catch { /* job_client reports a node that stays away */ }
-        if (found.task && !told) {
-          told = true;
-          onStatus({ status: "running", ...evidence(found) });
+      ]);
+      let result, gone = 0, left = false, running = false;
+      job.ended.then((r) => { result = r; });
+      const watch = elsewhere ? setInterval(async () => {
+        gone = (await declaration([model]))?.eligible ? 0 : gone + 1;
+        if (gone >= PROBES && !result) { left = true; job.kill(); }
+      }, PROBE_MS) : null;
+      try {
+        while (!result) {
+          await sleep(300);
+          try { await scan(found, commitment); } catch { /* job_client reports a node that stays away */ }
+          if (found.task && !running) {
+            running = true;
+            onStatus({ status: "running", ...evidence(found) });
+          }
         }
-      }
-      if (exit !== 0) {
-        const line = stderr.split("\n").filter((l) => l.startsWith("error: ")).pop()?.slice(7).trim() ?? "";
-        const error = classify(line);
+      } finally { clearInterval(watch); }
+      if (left) throw new ComputeError("provider_unavailable", "The provider stopped answering.", evidence(found));
+      if (result.exit !== 0) {
+        const error = classify(result.line);
         error.evidence = evidence(found);
         throw error;
       }
+      const { stdout } = result;
 
       onStatus({ status: "verifying", ...evidence(found) });
       const output = Buffer.from(JSON.parse(stdout).output, "hex");
@@ -200,7 +230,7 @@ export function createCompute(config) {
       rmSync(dir, { recursive: true, force: true });
     }
   }
-  return { available, infer };
+  return { node, declaration, infer };
 }
 
 export const readKey = (file) => readFileSync(file, "utf8").trim();
