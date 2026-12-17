@@ -77,15 +77,16 @@ const compute = (executor) => createCompute({
 });
 
 // The provider's account must exist before it can anchor a receipt. On the dev network, the public account funds it.
-const operator = (...args) => execFileSync(program("mvp_service"), ["--rpc-url", config.rpc_url, "--rest-url", config.rest_url, ...network, ...args], {
-  encoding: "utf8", env: { ...process.env, MBONGO_MVP_EXECUTOR_KEY_FILE: config.executor_key_file },
+const operator = (keyFile, ...args) => execFileSync(program("mvp_service"), ["--rpc-url", config.rpc_url, "--rest-url", config.rest_url, ...network, ...args], {
+  encoding: "utf8", env: { ...process.env, MBONGO_MVP_EXECUTOR_KEY_FILE: keyFile },
 });
-const executor = operator("executor-address").trim();
+const address = (keyFile) => operator(keyFile, "executor-address").trim();
+const executor = address(config.executor_key_file);
 if (!(await compute(executor).available()).node) stop(`the node at ${config.rpc_url} is not ready, or is on another network`);
 const account = await (await fetch(`${config.rest_url}/accounts/${executor}`)).json();
 if (!(Number(account.balance) > 0)) {
   if (config.genesis) stop(`the provider's account does not exist yet: ${executor}`);
-  operator("fund-executor", "--funder-key-file", config.client_key_file);
+  operator(config.executor_key_file, "fund-executor", "--funder-key-file", config.client_key_file);
 }
 
 let stopping = false;
@@ -136,6 +137,8 @@ keep("model-server", config.model_server, [
 await until("the model server", async () => (await fetch(`${modelUrl}/health`)).ok, 120);
 console.log(`model server: ${MODEL.name} loaded`);
 
+// The provider accepts this gateway's account, and nobody else.
+writeFileSync(at("consumers.json"), JSON.stringify({ consumers: [{ name: "Mbongo Chat", account: address(config.client_key_file) }] }, null, 2) + "\n");
 writeFileSync(at("provider.json"), JSON.stringify({
   bind: `127.0.0.1:${config.provider_port}`,
   rpc_url: config.rpc_url,
@@ -146,6 +149,7 @@ writeFileSync(at("provider.json"), JSON.stringify({
   artifact_dir: at("artifacts"),
   work_dir: at("work"),
   isolation: { mode: "none" }, // isolates nothing: this machine only, see README.md
+  consumers_file: at("consumers.json"),
   runtimes: [{
     ...RUNTIME,
     binary_sha256: null, // it would pin Node.js, not the model server

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mbongo provider console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Cpath d='M8 23V9l8 8 8-8v14' fill='none' stroke='%234ade80' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main id="sign-in" hidden>
+    <form id="key-form">
+      <h1>Provider console</h1>
+      <label for="key">Console key</label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false" required>
+      <p id="key-error" class="bad" role="alert"></p>
+      <button>Open</button>
+    </form>
+  </main>
+  <main id="app" hidden>
+    <header>
+      <h1>Mbongo provider</h1>
+      <p id="state" role="status"></p>
+      <p id="updated"></p>
+    </header>
+    <section aria-labelledby="h-identity"><h2 id="h-identity">Identity and connection</h2><dl id="identity"></dl></section>
+    <section aria-labelledby="h-computer"><h2 id="h-computer">This computer</h2>
+      <div class="charts">
+        <figure><figcaption>Processor in use <b id="cpu-now"></b></figcaption><div id="cpu" class="chart"></div></figure>
+        <figure><figcaption>Memory in use <b id="memory-now"></b></figcaption><div id="memory" class="chart"></div></figure>
+      </div>
+      <dl id="computer"></dl>
+      <table id="parts"></table>
+    </section>
+    <section aria-labelledby="h-models"><h2 id="h-models">Models and calibration</h2><table id="models"></table><p id="calibration"></p></section>
+    <section aria-labelledby="h-tasks"><h2 id="h-tasks">Tasks and receipts</h2><p id="counts"></p><div class="wide"><table id="tasks"></table></div></section>
+    <section aria-labelledby="h-consumers"><h2 id="h-consumers">Accounts accepted</h2><div class="wide"><table id="consumers"></table></div></section>
+    <section><details><summary>What consumers are told, under this provider’s signature</summary>
+      <p>These are claims: the signature says who made them, not that they are true.</p><dl id="claims"></dl></details></section>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
