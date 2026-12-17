@@ -89,6 +89,8 @@ add_model() {
   [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "the SHA-256 must be 64 lowercase hex characters"
   [[ $id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the model id may hold letters, digits, dots, dashes and underscores"
   [ -x "$engine/llama-server" ] || die "no llama-server in $engine"
+  "$engine/llama-server" --version >/dev/null 2>&1 ||
+    die "llama-server does not run here: $("$engine/llama-server" --version 2>&1 | head -1)"
   systemctl stop mbongo-model 2>/dev/null || true
   rm -rf "$BASE/engine"
   cp -r "$engine" "$BASE/engine"

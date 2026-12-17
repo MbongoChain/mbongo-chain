@@ -24,7 +24,7 @@ ExecStart=@BASE@/engine/llama-server --model ${MODEL_FILE} --alias ${MODEL_ID} \
   --host /run/mbongo-model/loading.sock --ctx-size ${MODEL_CONTEXT} --parallel 1 \
   --threads ${MODEL_THREADS} --threads-batch ${MODEL_THREADS} --n-gpu-layers 0 \
   --no-webui --no-slots --no-cache-prompt --offline --log-verbosity 2
-ExecStartPost=/bin/sh -c 'until curl -sf --unix-socket /run/mbongo-model/loading.sock http://model/health; do sleep 0.2; done; \
+ExecStartPost=/bin/sh -c 'until curl -sf --unix-socket /run/mbongo-model/loading.sock http://model/health; do kill -0 $MAINPID || exit 1; sleep 0.2; done; \
   mv /run/mbongo-model/loading.sock /run/mbongo-model/model.sock'
 Restart=always
 RestartSec=1
