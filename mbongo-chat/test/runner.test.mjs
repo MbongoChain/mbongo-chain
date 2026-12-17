@@ -86,6 +86,26 @@ test("another environment, or none on one side, is refused before any request", 
   refused(await run({ environment: ENVIRONMENT, served: ENVIRONMENT, edit: (job) => job.replace('"mirostat":0,', "") }), "other sampling settings");
   assert.equal(seen, undefined);
 });
+test("in a pinned environment, a request gets what the environment says, and not what the server's name suggests", async () => {
+  const responseSchema = '{"type":"object"}';
+  const bare = { ...ENVIRONMENT, request: { with_schema: {} } };
+  const other = { ...ENVIRONMENT, request: { with_schema: { some_engine_setting: "x" } } };
+  const FIELDS = [
+    "model", "messages", "temperature", "top_p", "seed", "max_tokens", "stream", "samplers", "top_k", "min_p", "typical_p", "repeat_penalty", "repeat_last_n",
+    "presence_penalty", "frequency_penalty", "dry_multiplier", "xtc_probability", "mirostat",
+  ];
+  for (owner of ["llamacpp", "deepinfer", undefined]) {
+    for (const [environment, added] of [[ENVIRONMENT, { reasoning_format: "none" }], [other, { some_engine_setting: "x" }], [bare, {}]]) {
+      assert.equal((await run({ environment, served: environment, responseSchema })).code, 0);
+      assert.deepEqual(Object.keys(seen).sort(), [...FIELDS, "response_format", ...Object.keys(added)].sort());
+      for (const [name, value] of Object.entries(added)) assert.equal(seen[name], value);
+      assert.equal((await run({ environment, served: environment })).code, 0);
+      assert.deepEqual(Object.keys(seen).sort(), [...FIELDS].sort(), "without a schema, nothing is added");
+    }
+    refused(await run({ environment: bare, served: ENVIRONMENT, responseSchema }), "the job asks for another environment");
+    assert.equal(seen, undefined);
+  }
+});
 test("a schema reaches the server", async () => {
   await run({ responseSchema: '{"type":"object","additionalProperties":false}' });
   assert.deepEqual(seen.response_format.json_schema.schema, { type: "object", additionalProperties: false });

@@ -46,6 +46,8 @@ fn environment() -> Value {
         "chat_template": {"source": "model-file"},
         "arguments": ["--ctx-size", "8192", "--parallel", "1", "--n-gpu-layers", "0", "--no-cache-prompt"],
         "variables": {},
+        "runner": {"contract": "mbongo-runner:v1", "files_sha256": "ef".repeat(32)},
+        "request": {"with_schema": {"reasoning_format": "none"}},
     })
 }
 
@@ -274,7 +276,41 @@ async fn another_environment_is_named_and_accuses_nobody() {
         *e.pointer_mut(path).unwrap() = value;
         e
     };
+    let without = |name: &str| {
+        let mut e = environment();
+        e.as_object_mut().unwrap().remove(name).unwrap();
+        e
+    };
     let cases: Vec<(Vec<u8>, &str)> = vec![
+        // The same engine, asked by another program, or for something else.
+        (
+            job(
+                &edit("/runner/files_sha256", json!("00".repeat(32))),
+                PINNED,
+                1,
+            ),
+            "DIFFERENT:runner.files_sha256",
+        ),
+        (
+            job(
+                &edit("/runner/contract", json!("mbongo-runner:v2")),
+                PINNED,
+                1,
+            ),
+            "DIFFERENT:runner.contract",
+        ),
+        (
+            job(&edit("/request/with_schema", json!({})), PINNED, 1),
+            "DIFFERENT:request",
+        ),
+        (
+            job(&without("runner"), PINNED, 1),
+            "JOB_NAMES_NO_ENVIRONMENT",
+        ),
+        (
+            job(&without("request"), PINNED, 1),
+            "JOB_NAMES_NO_ENVIRONMENT",
+        ),
         (
             job(&edit("/model/sha256", json!("00".repeat(32))), PINNED, 1),
             "DIFFERENT:model",
@@ -325,7 +361,7 @@ async fn another_environment_is_named_and_accuses_nobody() {
         ),
         (job(&json!("none"), PINNED, 1), "JOB_NAMES_NO_ENVIRONMENT"),
     ];
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 15);
     for (spec, reason) in cases {
         // Even a false answer: without the environment, nothing is known.
         let r = b.report(&b.answered(&spec, br#"{"answer":"x"}"#).await).await;

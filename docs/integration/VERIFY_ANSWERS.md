@@ -29,7 +29,7 @@ sudo bash $V allow 0x… "Mbongo Chat"                         # an account that
 sudo bash $V start
 ```
 
-`configure` prints `VERIFIER=0x…`: give it to those who will rely on your reports. **Back up `/srv/mbongo-verifier/keys/verifier.key`.** The service measures its engine and its model each time it starts, and does not start if one byte differs.
+`configure` prints `VERIFIER=0x…`: give it to those who will rely on your reports. **Back up `/srv/mbongo-verifier/keys/verifier.key`.** The service measures its engine, its model and its runner each time it starts, and does not start if one byte differs.
 
 It listens on `127.0.0.1:8780` only. From another computer, use an SSH tunnel.
 
@@ -72,8 +72,9 @@ It prints the report and exits 0, **whatever the outcome**: read `outcome`. It e
 
 | You see | Do |
 |---|---|
-| `ENVIRONMENT_DIFFERS` at start | The engine or the model changed. Run `install` again from the official files |
+| `ENVIRONMENT_DIFFERS` at start | The engine, the model or the runner changed. Run `install` again from the official files. On a provider: `install`, `model` and `configure` |
 | `CALLER_NOT_AUTHORIZED` | The verifier's operator must `allow` the account |
 | `EVIDENCE_REFUSED: TASK_NOT_ON_CHAIN` | Your node is on another network, or behind |
 | `DIFFERENT:engine.files_sha256` | The provider used another engine. Nothing is wrong with the answer, and you cannot check it |
+| `DIFFERENT:runner.files_sha256`, `DIFFERENT:request` | The provider and the verifier have different versions of Mbongo Chat's runner. Nothing is wrong with the answer. Bring both to the same version |
 | `VERIFIER_NOT_REPRODUCIBLE` | The verifier's two answers differ. Look at its computer, not at the provider |

@@ -33,6 +33,9 @@ printf 'aa%.0s' $(seq 32) >"$WORK/client.key" # the dev network's public account
 bash "$PROVIDER" install "$PROGRAMS"
 bash "$PROVIDER" model "$ENGINE" "$MODEL" "$SHA256" qwen3-4b-instruct-2507-q4_k_m | tee "$WORK/model.txt"
 grep -q "can be computed again" "$WORK/model.txt" || fail "this provider's answers cannot be computed again"
+# An update replaces the runner, which the environment names: it is measured again.
+bash "$PROVIDER" install "$PROGRAMS" >"$WORK/update.txt"
+grep -q "can be computed again" "$WORK/update.txt" || fail "an update lost the environment"
 EXECUTOR=$(bash "$PROVIDER" configure http://127.0.0.1:9944/rpc http://127.0.0.1:8080 --dev | sed -n 's/^EXECUTOR=//p')
 MBONGO_MVP_EXECUTOR_KEY_FILE=/srv/mbongo/keys/executor.key "$PROGRAMS/mvp_service" --dev fund-executor --funder-key-file "$WORK/client.key"
 bash "$PROVIDER" start

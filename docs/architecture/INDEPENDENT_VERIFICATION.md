@@ -47,6 +47,8 @@ A verifier takes the order, the question and the answer, reads the task and its 
 | Model file | `environment.model`, and `model_sha256` |
 | Tokenizer and chat template | `environment`. Here both are inside the model file, so its hash covers them |
 | Context size, one request at a time, no GPU, no reuse of a previous prompt | `environment.arguments` |
+| **Runner:** its contract, and the digest of its own files | `environment.runner` |
+| What the runner adds to a request for this engine, by the engine's own names | `environment.request` |
 | Seed, temperature, `top_p`, `top_k`, `min_p`, penalties, the order of the samplers, length limit | The order's `params` |
 | Output format (JSON schema) | `params.response_schema` |
 | Messages, the whole conversation included | The input, committed to by the task |
@@ -55,6 +57,16 @@ The reference is [`llama.cpp-b11669-x86-64-avx2.json`](../../mbongo-chat/environ
 
 **This corrects the host class of G3 §3.** The processor's model and the number of threads are not part of it: they were measured to change nothing. The set of kernels is: left to itself, the engine takes the fastest
 for each processor, and those give other answers. So a provider's installer removes the others.
+
+**The runner is part of it.** It turns an order into a request, so two versions of it can ask the same engine for different things. It was left out at first: a provider and a verifier with different
+ones looked the same, and an honest answer could have been a `MISMATCH`. Now each side measures the files of its own runner when it starts, and does not start if they are not the ones its environment names.
+Two sides with different runners, or different additions, get `INCOMPATIBLE_ENVIRONMENT` with `DIFFERENT:runner.files_sha256` or `DIFFERENT:request`: nothing is computed and nobody is suspended. An order that names no runner names no environment.
+
+**`request` belongs to one engine.** Here it holds `reasoning_format: none` for an order with a schema, which keeps llama.cpp from answering with its reasoning only. The runner sends what the order's environment says,
+and the verifier compares it without knowing what it means. DeepInfer's is empty: nothing says that it knows this setting.
+
+**A change to `runner.mjs` or `canonical.mjs` is therefore another environment.** Put the result of `node mbongo-chat/environment.mjs runner mbongo-chat` in the reference, and correct the vector: a test fails until both are done.
+Then providers, verifiers and gateways change together. Until they have, answers are only signed, or `INCOMPATIBLE_ENVIRONMENT`.
 
 **Left out of the answer:** the time the model took. It was in the signed bytes, and made every answer unique. These answers show only the total time that the gateway measured.
 
@@ -81,6 +93,9 @@ The verifier keeps questions and answers in memory, and its reports hold neither
 It asks for replayable answers from the providers that declare the reference environment, and gives the person the evidence of each answer. It keeps no copy. On `MISMATCH` it suspends the provider until its operator resumes it. It keeps the signed report, which has no content.
 
 ## Acceptance criteria
+
+> **These figures are from before the runner was named in the environment.** A request without a schema is the same as then. The acceptance in CI runs again with the present environment, and adds answers with a schema;
+> the comparison of 900 answers on six machines does not.
 
 Fixed before the work, in the proposal. Run on 2026-12-17, with llama.cpp b11669 and Qwen3-4B, on disposable GitHub machines and a laptop. Every comparison first checks how many items it has.
 
@@ -119,6 +134,7 @@ Medians. A mismatch takes twice as long. The verifier needs about 3 GB of memory
 ## Limits
 
 - **Everything here was run by one person.** No independent operator has verified an answer yet.
+- **The runner is measured when a service starts,** like the engine, and not again for each job. Node.js, which runs it, is not named: no difference between its versions was looked for.
 - **AVX2 only.** A provider or verifier without it cannot take part. One engine, one model, one request at a time.
 - **An answer that was not computed again is only signed.** Nothing follows for it from the others.
 - **A liar is not seen when another computation gives the same bytes.** The table above says how often.

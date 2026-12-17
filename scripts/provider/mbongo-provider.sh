@@ -78,6 +78,10 @@ install_provider() {
   [ -f "$BASE/consumers.json" ] || printf '{\n  "consumers": []\n}\n' >"$BASE/consumers.json"
   chown root:mbongo-provider "$BASE/consumers.json"
   chmod 0640 "$BASE/consumers.json"
+  # The environment names the runner too, and the runner was just replaced.
+  if [ -f "$BASE/bin/environment.json" ]; then
+    declare_environment "$(sed -n 's/^MODEL_SHA256=//p' "$ETC/model.env")"
+  fi
   [ -f "$ETC/console.key" ] || (
     umask 077
     od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$ETC/console.key"
@@ -125,7 +129,7 @@ add_model() {
 # left with the AVX2 ones. Where this does not apply, answers are as before, and
 # the provider does not declare that they can be computed again.
 pin_environment() {
-  local reference=$REPO/mbongo-chat/environments/llama.cpp-b11669-x86-64-avx2.json flag
+  local flag
   rm -f "$BASE/bin/environment.json"
   if [ "${MBONGO_REPLAYABLE:-yes}" != yes ] || [ "${MODEL_CONTEXT:-8192}" != 8192 ]; then return; fi
   for flag in avx2 fma f16c bmi2; do
@@ -133,7 +137,15 @@ pin_environment() {
   done
   [ -f "$BASE/engine/libggml-cpu-haswell.so" ] || return 0
   find "$BASE/engine" -name 'libggml-cpu-*.so' ! -name libggml-cpu-haswell.so -delete
-  if "$BASE/bin/node" "$BASE/bin/environment.mjs" check "$reference" "$BASE/engine" "$1"; then
+  declare_environment "$1"
+}
+
+# What is declared is measured: the engine, the model and the runner that are
+# installed. If one of them is another, the provider declares nothing.
+declare_environment() {
+  local reference=$REPO/mbongo-chat/environments/llama.cpp-b11669-x86-64-avx2.json
+  rm -f "$BASE/bin/environment.json"
+  if "$BASE/bin/node" "$BASE/bin/environment.mjs" check "$reference" "$BASE/engine" "$1" "$BASE/bin"; then
     install -m 0644 "$reference" "$BASE/bin/environment.json"
     echo "answers can be computed again: AVX2 kernels only"
   fi
@@ -180,7 +192,8 @@ configure() {
       };
       const environment = `${b}/bin/environment.json`;
       const replayable = require("fs").existsSync(environment)
-        ? [{ ...runtime, revision: "replayable-1", command: [...runtime.command, "--environment", environment], environment_file: environment }] : [];
+        ? [{ ...runtime, revision: "replayable-1", command: [...runtime.command, "--environment", environment], environment_file: environment,
+            runner_files: ["canonical.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`) }] : [];
       console.log(JSON.stringify({
         bind: "127.0.0.1:8760", rpc_url: e.RPC, rest_url: e.REST,
         executor_key_file: `${b}/keys/executor.key`, state_key_file: `${b}/keys/state.key`,

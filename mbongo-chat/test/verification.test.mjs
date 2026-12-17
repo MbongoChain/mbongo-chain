@@ -5,9 +5,10 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { canonical } from "../canonical.mjs";
 import { environmentDigest, recompute } from "../compute.mjs";
-import { filesDigest } from "../environment.mjs";
+import { RUNNER_FILES, filesDigest, runnerDigest } from "../environment.mjs";
 import { registry } from "../providers.mjs";
 import { ENVIRONMENT } from "../setup.mjs";
 import { createVerification } from "../verification.mjs";
@@ -62,6 +63,13 @@ test("one verification at a time for each person, and one run by somebody else i
   await assert.rejects(verification.verify({ name: "Ada" }, evidence), { code: "busy" });
   finish();
   await first;
+});
+test("the environment in use names the runner of this repository, with all that it imports", () => {
+  const here = fileURLToPath(new URL("..", import.meta.url));
+  const imported = RUNNER_FILES.flatMap((file) => [...readFileSync(path.join(here, file), "utf8").matchAll(/(?:from|import)\s*\(?\s*"(\.[^"]*)"/g)].map((m) => path.basename(m[1])));
+  assert.ok(imported.length >= 1, "no import was read");
+  assert.deepEqual([...new Set(["runner.mjs", ...imported])].sort(), RUNNER_FILES);
+  assert.deepEqual(ENVIRONMENT.runner, { contract: "mbongo-runner:v1", files_sha256: runnerDigest(here) }, "the runner changed: see environment.mjs");
 });
 test("environments and engines have the same digests as in Rust", () => {
   const vector = JSON.parse(readFileSync(new URL("../../test-vectors/job/replay-environment-v1.json", import.meta.url), "utf8"));

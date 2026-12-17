@@ -1,15 +1,16 @@
 // The gateway's side of acceptance.sh: V3 to V11 of docs/architecture/INDEPENDENT_VERIFICATION.md, with the real engine.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createCompute, readEvidence, recompute } from "../../mbongo-chat/compute.mjs";
-import { filesDigest } from "../../mbongo-chat/environment.mjs";
+import { createCompute, environmentDigest, readEvidence, recompute } from "../../mbongo-chat/compute.mjs";
+import { RUNNER_FILES, filesDigest, runnerDigest } from "../../mbongo-chat/environment.mjs";
 import { createPool, registry } from "../../mbongo-chat/providers.mjs";
 import { ENVIRONMENT, MODEL } from "../../mbongo-chat/setup.mjs";
+import { conforming } from "../../mbongo-chat/test/schema.mjs";
 import { createVerification } from "../../mbongo-chat/verification.mjs";
 import { NOWHERE, search } from "../provider/traces.mjs";
 
@@ -51,7 +52,9 @@ async function engine(name, model, kernels) {
   return { url: `http://127.0.0.1:${port}`, dir, stop: process_.stop };
 }
 const claims = at("claims.json");
-async function provider(name, command, environment = ENVIRONMENT) {
+const ours = path.join(here, "..", "..", "mbongo-chat");
+const runnerFiles = (dir) => RUNNER_FILES.map((f) => path.join(dir, f));
+async function provider(name, command, environment = ENVIRONMENT, runner = ours) {
   const dir = at(`provider-${name}`), port = ports++;
   for (const d of ["state", "artifacts", "work", "lies"]) mkdirSync(path.join(dir, d), { recursive: true });
   const key = path.join(dir, "executor.key");
@@ -68,7 +71,7 @@ async function provider(name, command, environment = ENVIRONMENT) {
     runtimes: [{
       family: "openai-chat-completions", revision: "replayable-1", accelerator_class: "cpu", binary_sha256: null,
       command: [process.execPath, ...command(path.join(dir, "lies"), path.join(dir, "environment.json"))],
-      environment_file: path.join(dir, "environment.json"), models: [{ id: MODEL.id, sha256: MODEL.sha256 }],
+      environment_file: path.join(dir, "environment.json"), runner_files: runnerFiles(runner), models: [{ id: MODEL.id, sha256: MODEL.sha256 }],
     }],
   }));
   const service = start(name, path.join(programs, "provider_service"), ["--config", path.join(dir, "provider.json"), "--dev"]);
@@ -76,7 +79,7 @@ async function provider(name, command, environment = ENVIRONMENT) {
   await until(name, async () => (await compute.declaration([MODEL]))?.eligible);
   return { name, compute, address, url: `http://127.0.0.1:${port}`, lies: path.join(dir, "lies"), stop: service.stop };
 }
-const honestRunner = path.join(here, "..", "..", "mbongo-chat", "runner.mjs");
+const honestRunner = path.join(ours, "runner.mjs");
 const liar = (how, url) => (lies, env) => [path.join(here, "dishonest-runner.mjs"), how, lies, url, MODEL.sha256, "--environment", env];
 
 const QUESTIONS = [
@@ -113,6 +116,24 @@ console.log(results.honest, "example:", JSON.stringify(honest[0].content), hones
 assert.deepEqual(results.honest, { REPRODUCED: HONEST });
 assert.ok(honest.every((h) => h.v.report.technical_level === "T2" && h.v.report.semantics.original_execution === "NOT_ESTABLISHED"));
 for (const [name, all] of Object.entries(times)) { all.sort((a, b) => a - b); console.log(`  ${name}: median ${all[all.length >> 1]} ms, most ${all.at(-1)} ms`); }
+
+step("answers with a schema: JSON that conforms to it, computed again by the verifier");
+const object = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+const structured = [
+  ["Give me a fictional city with its population.", object({ city: { type: "string" }, population: { type: "integer" } })],
+  ["Name three primary colours.", object({ colours: { type: "array", items: { type: "string" }, minItems: 3, maxItems: 3 } })],
+].flatMap(([content, schema]) => [0, 900].map((temperatureMilli) => ({
+  schema, request: { messages: [{ role: "user", content }], maxTokens: 80, temperatureMilli, topPMilli: 800, seed: 7, responseSchema: JSON.stringify(schema) },
+})));
+assert.equal(structured.length, 4);
+for (const { schema, request } of structured) {
+  const r = await good.infer(request);
+  assert.equal(r.finishReason, "stop");
+  conforming(schema, r.content);
+  const v = await verify(r.mbongo.replay);
+  assert.deepEqual([v.outcome, v.report.executions, v.report.environment], ["REPRODUCED", 1, environmentDigest(ENVIRONMENT)]);
+  console.log(`  ${v.outcome}: ${JSON.stringify(r.content)}`);
+}
 
 step("V4: providers that lie about their answers, and sign them");
 const reference = await engine("engine-reference", modelFile, "haswell");
@@ -196,6 +217,46 @@ step("V6, V8: another environment is named, and accuses nobody");
 }
 
 await hidden.stop();
+
+step("another runner, or another request to the same engine: named, and an honest provider keeps its place");
+{
+  const served = await engine("engine-other-runner", modelFile, "haswell");
+  const older = at("older-runner"); // the same program but for a comment, as an earlier version could be
+  mkdirSync(older);
+  for (const f of RUNNER_FILES) writeFileSync(path.join(older, f), readFileSync(path.join(ours, f), "utf8") + (f === "runner.mjs" ? "// older\n" : ""));
+  const cases = [
+    ["older-runner", { ...ENVIRONMENT, runner: { ...ENVIRONMENT.runner, files_sha256: runnerDigest(older) } }, older, "DIFFERENT:runner.files_sha256"],
+    ["other-request", { ...ENVIRONMENT, request: { with_schema: {} } }, ours, "DIFFERENT:request"],
+  ];
+  const { request, schema } = structured[0];
+  for (const [name, environment, runner, reason] of cases) {
+    const p = await provider(name, (_, env) => [path.join(runner, "runner.mjs"), served.url, MODEL.sha256, "--environment", env], environment, runner);
+    const r = await p.compute.infer(request);
+    // Here the bytes do differ: computed again without looking at the environment, this honest answer would be a MISMATCH.
+    if (name === "other-request") assert.throws(() => conforming(schema, r.content), /not JSON/);
+    const dir = at(`gateway-${name}`);
+    mkdirSync(dir);
+    const providers = registry(dir);
+    providers.save([{ name, executor: p.address, url: p.url, client_key_file: base.client_key_file }]);
+    const verification = createVerification({ dir, providers, verifier: () => V, recompute: (v, e) => recompute(base, v, e) });
+    const v = await verification.verify({ name: "Ada" }, r.mbongo.replay);
+    assert.deepEqual([v.outcome, v.reasons.join(), v.report.executions, v.report.technical_level], ["INCOMPATIBLE_ENVIRONMENT", reason, 0, "T1"]);
+    assert.equal(providers.list()[0].suspended, undefined, "an honest provider was suspended");
+    console.log(`  ${name}: ${v.outcome} ${v.reasons}, not suspended`);
+    await p.stop();
+  }
+  await served.stop();
+  // A provider whose runner is not the one that its environment names does not start.
+  const file = at("provider-older-runner", "provider.json");
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  config.runtimes[0].runner_files = runnerFiles(ours);
+  writeFileSync(file, JSON.stringify(config));
+  const refused = spawnSync(path.join(programs, "provider_service"), ["--config", file, "--dev"], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(refused.error, undefined, "it started");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /ENVIRONMENT_DIFFERS: runner\.files_sha256/);
+  console.log("  a provider with a runner that it does not declare: does not start");
+}
 for (const file of others) {
   const served = await engine(`engine-${path.basename(file)}`, file, "haswell");
   await lies(`model ${path.basename(file)}`, liar("engine", served.url), many, seen);

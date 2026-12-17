@@ -131,7 +131,7 @@ pub fn suitable(env: &ReplayEnvironment) -> Result<(), Unsuitable> {
 #[cfg(test)]
 mod tests {
     use super::super::environment::testing::environment;
-    use super::super::environment::{Component, Engine, Model};
+    use super::super::environment::{Component, Engine, Model, Request};
     use super::*;
 
     fn reference() -> ReplayEnvironment {
@@ -165,6 +165,8 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            // What llama.cpp is asked is not asked of it.
+            request: Request::default(),
             ..reference()
         }
     }

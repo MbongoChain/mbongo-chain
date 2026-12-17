@@ -25,5 +25,14 @@
     "0",
     "--no-cache-prompt"
   ],
-  "variables": {}
+  "variables": {},
+  "runner": {
+    "contract": "mbongo-runner:v1",
+    "files_sha256": "af158c87615d4d444e7c82992fb20f8020939b61d7cd5e04d4b600a1d9783bad"
+  },
+  "request": {
+    "with_schema": {
+      "reasoning_format": "none"
+    }
+  }
 }

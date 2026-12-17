@@ -4,14 +4,15 @@
 //! ```text
 //! mbongo_verifier identity --key-file <file>
 //! mbongo_verifier environment --engine-dir <dir> --model <file> --family <f>
-//!                 --revision <r> --format <f> --instruction-profile <p> [-- <argument>...]
+//!                 --revision <r> --format <f> --instruction-profile <p>
+//!                 --runner-file <file>... [--with-schema <name>=<value>]... [-- <argument>...]
 //! mbongo_verifier serve --config <file> <--dev | --genesis <file>>
 //! mbongo_verifier request --verifier-url <url> --verifier <address> --key-file <file>
 //!                 [--rpc-url …] [--rest-url …] <--dev | --genesis <file>>
 //! ```
 //!
-//! `serve` measures its own engine and model before it starts, and refuses to
-//! start if they are not what its environment file says. It knows no engine: it
+//! `serve` measures its own engine, model and runner before it starts, and
+//! refuses to start if they are not what its environment file says. It knows no engine: it
 //! starts the command it is given, and runs jobs through `mbongo-runner:v1`.
 //!
 //! `request` reads the evidence from standard input, so that no question is
@@ -39,7 +40,8 @@ use mbongo_compute::provider::runner::{RunnerConfig, SubprocessRuntime};
 use mbongo_compute::replay::assess::{Evidence, JobShelf, Local, Verifier};
 use mbongo_compute::replay::backend::suitable;
 use mbongo_compute::replay::environment::{
-    file_sha256, files_digest, Component, Engine, Model, ReplayEnvironment, ENVIRONMENT_SCHEMA,
+    file_sha256, files_digest, named_files_digest, Component, Engine, Model, ReplayEnvironment,
+    Request, Runner, ENVIRONMENT_SCHEMA,
 };
 use mbongo_compute::replay::service::{request_report, VerifierService};
 use mbongo_core::{Address, ChainId};
@@ -65,7 +67,7 @@ enum Action {
         #[arg(long)]
         key_file: PathBuf,
     },
-    /// Measure an engine and a model, and print their environment.
+    /// Measure an engine, a model and a runner, and print their environment.
     Environment {
         #[arg(long)]
         engine_dir: PathBuf,
@@ -81,6 +83,12 @@ enum Action {
         format: String,
         #[arg(long)]
         instruction_profile: String,
+        /// A file of the `mbongo-runner:v1` runner. Once for each.
+        #[arg(long = "runner-file", required = true)]
+        runner_files: Vec<PathBuf>,
+        /// What the runner adds to a request with a schema, for this engine.
+        #[arg(long, value_parser = name_and_value)]
+        with_schema: Vec<(String, String)>,
         /// The engine's arguments that can change an answer.
         #[arg(last = true)]
         arguments: Vec<String>,
@@ -139,6 +147,9 @@ struct EnvironmentEntry {
     /// An `mbongo-runner:v1` runner. `{port}`, `{key}` and `{environment}` are
     /// replaced.
     runner_command: Vec<String>,
+    /// The runner's own files, without its interpreter: what the environment
+    /// names by their hash.
+    runner_files: Vec<PathBuf>,
     /// Variables that the engine and the runner may inherit, such as Windows'
     /// `SystemRoot`.
     #[serde(default)]
@@ -248,6 +259,11 @@ fn fill(command: &[String], values: &[(&str, String)]) -> Vec<String> {
         .collect()
 }
 
+fn name_and_value(s: &str) -> Result<(String, String), String> {
+    let (name, value) = s.split_once('=').ok_or("not <name>=<value>")?;
+    Ok((name.to_owned(), value.to_owned()))
+}
+
 fn text(path: &Path) -> String {
     path.display().to_string()
 }
@@ -264,6 +280,7 @@ fn local(
     // What it will run, and not what it was told it runs.
     environment
         .check_files(&entry.engine_dir, &entry.model)
+        .and_then(|()| environment.check_runner(&entry.runner_files))
         .map_err(|e| e.to_string())?;
 
     let port = TcpListener::bind(("127.0.0.1", 0))
@@ -393,6 +410,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             revision,
             format,
             instruction_profile,
+            runner_files,
+            with_schema,
             arguments,
         } => {
             let inside = || Component {
@@ -420,6 +439,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 chat_template: inside(),
                 arguments,
                 variables: std::collections::BTreeMap::new(),
+                runner: Runner {
+                    contract: "mbongo-runner:v1".to_owned(),
+                    files_sha256: named_files_digest(&runner_files).map_err(|e| e.to_string())?,
+                },
+                request: Request {
+                    with_schema: with_schema.into_iter().collect(),
+                },
             };
             println!("{}", String::from_utf8_lossy(&environment.canonical()));
             Ok(())

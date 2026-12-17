@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,6 +54,26 @@ pub struct Model {
     pub sha256: String,
 }
 
+/// The program that puts a job to the engine, and makes the signed bytes of
+/// what it answers. Two of them can ask the same engine for different things.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runner {
+    /// Such as `mbongo-runner:v1`.
+    pub contract: String,
+    /// [`named_files_digest`] of its own files.
+    pub files_sha256: String,
+}
+
+/// What the runner asks of this engine beside what the job says, by the
+/// engine's own names. Empty for an engine that needs nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// Added when the job has an output schema, and only then.
+    pub with_schema: BTreeMap<String, String>,
+}
+
 /// Where a tokenizer or a chat template comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +104,10 @@ pub struct ReplayEnvironment {
     pub arguments: Vec<String>,
     /// The environment variables that change how it computes.
     pub variables: BTreeMap<String, String>,
+    /// What puts a job to the engine.
+    pub runner: Runner,
+    /// What it adds to a request, for this engine.
+    pub request: Request,
 }
 
 /// Why an environment is not usable.
@@ -116,7 +140,12 @@ impl ReplayEnvironment {
         if env.schema != ENVIRONMENT_SCHEMA {
             return Err(invalid("schema"));
         }
-        if !is_sha256(&env.engine.files_sha256) || !is_sha256(&env.model.sha256) {
+        let hashes = [
+            &env.engine.files_sha256,
+            &env.model.sha256,
+            &env.runner.files_sha256,
+        ];
+        if !hashes.into_iter().all(|h| is_sha256(h)) {
             return Err(invalid("a hash is not 64 hex characters"));
         }
         for part in [&env.tokenizer, &env.chat_template] {
@@ -169,6 +198,12 @@ impl ReplayEnvironment {
             ("chat_template", a.chat_template == b.chat_template),
             ("arguments", a.arguments == b.arguments),
             ("variables", a.variables == b.variables),
+            ("runner.contract", a.runner.contract == b.runner.contract),
+            (
+                "runner.files_sha256",
+                a.runner.files_sha256 == b.runner.files_sha256,
+            ),
+            ("request", a.request == b.request),
         ]
         .into_iter()
         .filter_map(|(name, same)| (!same).then_some(name))
@@ -190,6 +225,15 @@ impl ReplayEnvironment {
             return Err(EnvironmentError::Differs("model"));
         }
         Ok(())
+    }
+
+    /// Checks the files of a runner against this environment.
+    pub fn check_runner(&self, files: &[PathBuf]) -> Result<(), EnvironmentError> {
+        if named_files_digest(files)? == self.runner.files_sha256 {
+            Ok(())
+        } else {
+            Err(EnvironmentError::Differs("runner.files_sha256"))
+        }
     }
 }
 
@@ -262,13 +306,41 @@ pub fn files_digest(dir: &Path) -> Result<String, EnvironmentError> {
             }
         }
     }
-    if names.is_empty() {
+    list_digest(
+        names
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(&name);
+                (name, path)
+            })
+            .collect(),
+    )
+}
+
+/// The same, for files that share their directory with others: those named, and
+/// no other. A name counts without its path.
+pub fn named_files_digest(files: &[PathBuf]) -> Result<String, EnvironmentError> {
+    let mut named = BTreeMap::new();
+    for file in files {
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(EnvironmentError::Invalid("a file name"))?;
+        if named.insert(name.to_owned(), file.clone()).is_some() {
+            return Err(EnvironmentError::Invalid("a file named twice"));
+        }
+    }
+    list_digest(named)
+}
+
+fn list_digest(files: BTreeMap<String, PathBuf>) -> Result<String, EnvironmentError> {
+    if files.is_empty() {
         return Err(EnvironmentError::Invalid("no file"));
     }
-    let list = names
+    let list = files
         .into_iter()
-        .map(|name| {
-            let sha256 = Value::String(file_sha256(&dir.join(&name))?);
+        .map(|(name, path)| {
+            let sha256 = Value::String(file_sha256(&path)?);
             Ok(Value::Object(BTreeMap::from([
                 ("name".to_owned(), Value::String(name)),
                 ("sha256".to_owned(), sha256),
@@ -308,6 +380,13 @@ pub(crate) mod testing {
                 .map(str::to_owned)
                 .to_vec(),
             variables: BTreeMap::new(),
+            runner: Runner {
+                contract: "mbongo-runner:v1".to_owned(),
+                files_sha256: "ef".repeat(32),
+            },
+            request: Request {
+                with_schema: BTreeMap::from([("reasoning_format".to_owned(), "none".to_owned())]),
+            },
         }
     }
 }
@@ -351,8 +430,17 @@ mod tests {
                 "variables",
                 edit(&|e| drop(e.variables.insert("A".into(), "1".into()))),
             ),
+            (
+                "runner.contract",
+                edit(&|e| e.runner.contract = "mbongo-runner:v2".into()),
+            ),
+            (
+                "runner.files_sha256",
+                edit(&|e| e.runner.files_sha256 = "00".repeat(32)),
+            ),
+            ("request", edit(&|e| e.request.with_schema.clear())),
         ];
-        assert_eq!(changed.len(), 9);
+        assert_eq!(changed.len(), 12);
         for (name, other) in changed {
             assert_eq!(base.differences(&other), [name]);
             assert_ne!(base.digest(), other.digest(), "{name}");
@@ -363,7 +451,19 @@ mod tests {
     fn what_is_not_an_environment_is_refused() {
         let good = String::from_utf8(environment().canonical()).unwrap();
         assert_eq!(ReplayEnvironment::parse(&good).unwrap(), environment());
+        let runner = format!(
+            r#""runner":{{"contract":"mbongo-runner:v1","files_sha256":"{}"}},"#,
+            "ef".repeat(32)
+        );
         for (from, to) in [
+            // One that names no runner, or no request: nobody can tell whether
+            // the engine would be asked for the same thing.
+            (&runner as &str, ""),
+            (
+                r#""request":{"with_schema":{"reasoning_format":"none"}},"#,
+                "",
+            ),
+            (&"ef".repeat(32) as &str, "ef"),
             ("environment:v1", "environment:v2"),
             (&"ab".repeat(32) as &str, "ab"),
             (r#""source":"model-file""#, r#""source":"somewhere""#),
@@ -399,6 +499,30 @@ mod tests {
         let changed = files_digest(&dir).unwrap();
         assert!(before != more && before != changed && more != changed);
         assert!(files_digest(&dir.join("absent")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_runner_is_its_own_files_and_not_those_beside_it() {
+        let dir = std::env::temp_dir().join(format!("mbongo-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for (name, text) in [("runner", "1"), ("library", "2"), ("sub/runner", "1")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let files = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
+        let mut env = environment();
+        env.runner.files_sha256 = named_files_digest(&files(&["runner", "library"])).unwrap();
+        // In any order, and whatever else is there.
+        std::fs::write(dir.join("other"), "").unwrap();
+        assert_eq!(env.check_runner(&files(&["library", "runner"])), Ok(()));
+        let differs = Err(EnvironmentError::Differs("runner.files_sha256"));
+        assert_eq!(env.check_runner(&files(&["runner"])), differs);
+        std::fs::write(dir.join("library"), "3").unwrap();
+        assert_eq!(env.check_runner(&files(&["runner", "library"])), differs);
+        assert!(env.check_runner(&[]).is_err());
+        assert!(env.check_runner(&files(&["absent"])).is_err());
+        assert!(env.check_runner(&files(&["runner", "sub/runner"])).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

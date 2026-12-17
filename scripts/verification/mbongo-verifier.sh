@@ -54,9 +54,9 @@ install_verifier() {
   chown -R root:root "$BASE/engine"
   chmod -R go=rX "$BASE/engine"
   [ -f "$BASE/models/model.gguf" ] || install -m 0644 "$model" "$BASE/models/model.gguf"
-  "$BASE/bin/node" "$BASE/bin/environment.mjs" check "$REFERENCE" "$BASE/engine" "$(sha256sum "$BASE/models/model.gguf" | cut -d' ' -f1)" || {
+  "$BASE/bin/node" "$BASE/bin/environment.mjs" check "$REFERENCE" "$BASE/engine" "$(sha256sum "$BASE/models/model.gguf" | cut -d' ' -f1)" "$BASE/bin" || {
     rm -f "$BASE/models/model.gguf"
-    die "these are not the engine and the model of the reference environment"
+    die "these are not the engine, the model and the runner of the reference environment"
   }
   [ -f "$BASE/consumers.json" ] || printf '{\n  "consumers": []\n}\n' >"$BASE/consumers.json"
   chown root:mbongo-verifier "$BASE/consumers.json"
@@ -99,6 +99,7 @@ configure() {
           "--api-key-file", "{key}", "--threads", e.THREADS, "--threads-batch", e.THREADS, "--no-webui", "--no-slots", "--offline"],
         ready_path: "/health",
         runner_command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "http://127.0.0.1:{port}", model.sha256, "{key}", "--environment", "{environment}"],
+        runner_files: ["canonical.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`),
         family: "openai-chat-completions", revision: "replayable-1", accelerator_class: "cpu",
       }],
     }, null, 2));' >"$BASE/verifier.json"

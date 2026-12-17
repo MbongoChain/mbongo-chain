@@ -8,8 +8,9 @@
 // <server> is `inherited`: the connection the provider left open, in MBONGO_MODEL_FD. A contained runner has no other.
 // Or it is a URL on loopback, for a local test without isolation.
 //
-// With --environment, it runs only the jobs that ask for exactly that environment, and its output holds nothing that a
-// second run would change. Without it, it refuses them.
+// With --environment, it runs only the jobs that ask for exactly that environment, adds to a request what that environment says
+// and nothing else, and its output holds nothing that a second run would change. Without it, it refuses them.
+// The environment names this program by its hash: environment.mjs says what to do after a change here.
 //
 // The SHA-256 and the environment are what the OPERATOR says is served. Nothing here proves what the server loaded.
 import fs from "node:fs";
@@ -23,7 +24,7 @@ const CONTRACT = "mbongo-runner:v1";
 const ROLES = ["system", "user", "assistant"];
 /**
  * What one engine needs beside the common request, once it says who it is: `owned_by`, in its list of models. Another engine
- * may refuse these fields, or read them otherwise, so it gets the common request alone.
+ * may refuse these fields, or read them otherwise, so it gets the common request alone. An environment says this by itself.
  *
  * llama.cpp: given a schema, it also lets the model write a <think> block before the JSON, if the chat template knows one.
  * That block is returned apart from the text, which could then be empty. Only "none" forbids it: switching thinking off does not.
@@ -110,6 +111,8 @@ async function main() {
   const models = await call("/v1/models");
   const served = models.data?.find((m) => m.id === p.model);
   check(served, "the server does not list this model");
+  const owner = served.owned_by;
+  const withSchema = pinned ? p.environment.request.with_schema : Object.hasOwn(WITH_SCHEMA, owner) ? WITH_SCHEMA[owner] : {};
   const started = performance.now();
   const answer = await call("/v1/chat/completions", {
     model: p.model,
@@ -121,7 +124,7 @@ async function main() {
     stream: false,
     ...(pinned && settings(p.sampling)),
     ...(p.response_schema && {
-      ...(Object.hasOwn(WITH_SCHEMA, served.owned_by) && WITH_SCHEMA[served.owned_by]),
+      ...withSchema,
       response_format: { type: "json_schema", json_schema: { name: "output", strict: true, schema: JSON.parse(p.response_schema) } },
     }),
   });
