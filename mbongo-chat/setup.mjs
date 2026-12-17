@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCompute } from "./compute.mjs";
+import { readEnvironment } from "./environment.mjs";
 import { LIMITS } from "./job.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -22,7 +23,7 @@ export const secret = (file, value) => { if (!existsSync(file)) writeFileSync(fi
 /** A new directory is made ready for the built-in dev network. An existing one is left as it is. */
 export function prepare(dir) {
   const at = (...names) => path.join(dir, ...names);
-  for (const name of ["requests", "logs"]) mkdirSync(at(name), { recursive: true });
+  mkdirSync(at("logs"), { recursive: true });
   if (existsSync(at("chat.json"))) return;
   secret(at("client.key"), "aa".repeat(32)); // the dev network's funded account: its key is PUBLIC
   secret(at("executor.key"), randomBytes(32).toString("hex"));
@@ -48,12 +49,21 @@ export function prepare(dir) {
   console.log(`prepared ${at("chat.json")} for the built-in dev network`);
 }
 
+/** The environment in which this gateway asks for answers that can be computed again. */
+export const ENVIRONMENT = JSON.parse(readEnvironment(path.join(here, "environments", "llama.cpp-b11669-x86-64-avx2.json")));
+/** The verifier that the operator chose with admin.mjs, or null. */
+export function readVerifier(dir) {
+  const file = path.join(dir, "verifier.json");
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+}
+
 export function connection(dir) {
   const config = JSON.parse(readFileSync(path.join(dir, "chat.json"), "utf8"));
   const program = (name) => path.join(config.programs, name + (windows ? ".exe" : ""));
   const connect = (entry) => createCompute({
-    ...config, model: MODEL, executor: entry.executor, provider_url: entry.url, endpoint_file: entry.endpoint_file, client_key_file: entry.client_key_file,
-    job_client: program("job_client"), work_dir: path.join(dir, "requests"), timeout_secs: LIMITS.wallMs / 1000 + 60,
+    ...config, environment: ENVIRONMENT, model: MODEL, executor: entry.executor, provider_url: entry.url, endpoint_file: entry.endpoint_file, client_key_file: entry.client_key_file,
+    job_client: program("job_client"), timeout_secs: LIMITS.wallMs / 1000 + 60,
   });
+  config.verifier_client = program("mbongo_verifier");
   return { config, program, connect, models: [MODEL] };
 }

@@ -21,6 +21,9 @@
 # connections on, comma-separated, or `none`. FORGETTING THE SSH PORT LOCKS YOU
 # OUT: every other new connection is dropped.
 #
+# `model` leaves the engine only its AVX2 kernels, so that others can compute the
+# answers again. MBONGO_REPLAYABLE=no keeps them all.
+#
 # Environment: MBONGO_BASE (/srv/mbongo), NODE (node on PATH, 20.19 or later),
 # MBONGO_EXPLORER (an address for the console's links to blocks).
 set -euo pipefail
@@ -56,7 +59,8 @@ install_provider() {
   install -m 0755 "$programs/provider_service" "$BASE/bin/"
   install -m 0755 "$(realpath "$node")" "$BASE/bin/node"
   install -m 0755 "$REPO/scripts/provider-containment-linux.sh" "$BASE/bin/"
-  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$HERE/calibrate.mjs" "$HERE/host.mjs" "$BASE/bin/"
+  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$REPO/mbongo-chat/probabilities.mjs" "$REPO/mbongo-chat/environment.mjs" \
+    "$HERE/calibrate.mjs" "$HERE/host.mjs" "$HERE/consumers.mjs" "$BASE/bin/"
   rm -rf "$BASE/bin/console"
   cp -r "$HERE/console" "$BASE/bin/console"
   chmod -R go=rX "$BASE/bin/console"
@@ -74,6 +78,10 @@ install_provider() {
   [ -f "$BASE/consumers.json" ] || printf '{\n  "consumers": []\n}\n' >"$BASE/consumers.json"
   chown root:mbongo-provider "$BASE/consumers.json"
   chmod 0640 "$BASE/consumers.json"
+  # The environment names the runner too, and the runner was just replaced.
+  if [ -f "$BASE/bin/environment.json" ]; then
+    declare_environment "$(sed -n 's/^MODEL_SHA256=//p' "$ETC/model.env")"
+  fi
   [ -f "$ETC/console.key" ] || (
     umask 077
     od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$ETC/console.key"
@@ -94,6 +102,7 @@ add_model() {
   systemctl stop mbongo-model 2>/dev/null || true
   rm -rf "$BASE/engine"
   cp -r "$engine" "$BASE/engine"
+  pin_environment "$sha256"
   chown -R root:root "$BASE/engine"
   chmod -R go=rX "$BASE/engine"
   # Named by its content, so that a model is stored once. The copy is checked,
@@ -112,6 +121,34 @@ add_model() {
   printf '[Service]\nMemoryMax=%s\n' "$((size * 2 + 2147483648))" >/etc/systemd/system/mbongo-model.service.d/memory.conf
   systemctl daemon-reload
   echo "model $id stored as $target"
+}
+
+# Answers can be computed again by someone else only in one known environment
+# (docs/architecture/INDEPENDENT_VERIFICATION.md). The engine would choose the
+# fastest kernels of this computer, and other kernels give other answers: it is
+# left with the AVX2 ones. Where this does not apply, answers are as before, and
+# the provider does not declare that they can be computed again.
+pin_environment() {
+  local flag
+  rm -f "$BASE/bin/environment.json"
+  if [ "${MBONGO_REPLAYABLE:-yes}" != yes ] || [ "${MODEL_CONTEXT:-8192}" != 8192 ]; then return; fi
+  for flag in avx2 fma f16c bmi2; do
+    grep -qw "$flag" /proc/cpuinfo || { echo "no $flag: answers cannot be computed again elsewhere"; return; }
+  done
+  [ -f "$BASE/engine/libggml-cpu-haswell.so" ] || return 0
+  find "$BASE/engine" -name 'libggml-cpu-*.so' ! -name libggml-cpu-haswell.so -delete
+  declare_environment "$1"
+}
+
+# What is declared is measured: the engine, the model and the runner that are
+# installed. If one of them is another, the provider declares nothing.
+declare_environment() {
+  local reference=$REPO/mbongo-chat/environments/llama.cpp-b11669-x86-64-avx2.json
+  rm -f "$BASE/bin/environment.json"
+  if "$BASE/bin/node" "$BASE/bin/environment.mjs" check "$reference" "$BASE/engine" "$1" "$BASE/bin"; then
+    install -m 0644 "$reference" "$BASE/bin/environment.json"
+    echo "answers can be computed again: AVX2 kernels only"
+  fi
 }
 
 physical_cores() {
@@ -148,6 +185,15 @@ configure() {
     . "$ETC/model.env"
     BASE=$BASE SOCKET=$SOCKET RPC=$rpc REST=$rest "$BASE/bin/node" -e '
       const e = process.env, b = e.BASE;
+      const runtime = {
+        family: "openai-chat-completions", revision: "experimental-1", accelerator_class: "cpu", binary_sha256: null,
+        command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "inherited", e.MODEL_SHA256], model_socket: e.SOCKET,
+        models: [{ id: e.MODEL_ID, sha256: e.MODEL_SHA256 }],
+      };
+      const environment = `${b}/bin/environment.json`;
+      const replayable = require("fs").existsSync(environment)
+        ? [{ ...runtime, revision: "replayable-1", command: [...runtime.command, "--environment", environment], environment_file: environment,
+            runner_files: ["canonical.mjs", "probabilities.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`) }] : [];
       console.log(JSON.stringify({
         bind: "127.0.0.1:8760", rpc_url: e.RPC, rest_url: e.REST,
         executor_key_file: `${b}/keys/executor.key`, state_key_file: `${b}/keys/state.key`,
@@ -156,11 +202,7 @@ configure() {
           mode: "required", runner_uid: +e.RUNNER_UID, runner_gid: +e.RUNNER_GID, cgroup_root: e.CGROUP_ROOT,
           max_memory_mib: 512, max_pids: 64, network: "denied", model_uid: +e.MODEL_UID,
         },
-        runtimes: [{
-          family: "openai-chat-completions", revision: "experimental-1", accelerator_class: "cpu", binary_sha256: null,
-          command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "inherited", e.MODEL_SHA256], model_socket: e.SOCKET,
-          models: [{ id: e.MODEL_ID, sha256: e.MODEL_SHA256 }],
-        }],
+        runtimes: [runtime, ...replayable],
         consumers_file: `${b}/consumers.json`, claims_files: [`${b}/host/host.json`, `${b}/host/calibration.json`],
         status_file: `${b}/status/status.json`,
       }, null, 2));'
@@ -195,31 +237,7 @@ detect() {
 
 # Changes the list in one step: the provider reads it for every request.
 consumers() {
-  "$BASE/bin/node" -e '
-    const fs = require("fs"), [file, action, account, name, ...limits] = process.argv.slice(1);
-    const stop = (message) => { console.error("error: " + message); process.exit(1); };
-    const list = JSON.parse(fs.readFileSync(file, "utf8")).consumers;
-    if (action === "list") {
-      for (const c of list) console.log([c.account, c.name, ...Object.entries(c).slice(2).map(([k, v]) => k + "=" + v)].join("  "));
-      process.exit(list.length ? 0 : (console.log("nobody"), 0));
-    }
-    if (!/^0x[0-9a-f]{64}$/.test(account)) stop("the account must be 0x and 64 lowercase hex characters");
-    const rest = list.filter((c) => c.account !== account);
-    if (action === "revoke" && rest.length === list.length) stop("this account is not accepted");
-    if (action === "allow") {
-      if (!/^[A-Za-z0-9._ -]{1,64}$/.test(name ?? "")) stop("give the account a name: letters, digits, dots, dashes, spaces");
-      const entry = { account, name };
-      for (const limit of limits) {
-        const [, key, value] = /^(max_open_tasks|max_wall_ms|max_memory_mib|max_input_bytes|max_output_bytes)=([1-9][0-9]{0,14})$/.exec(limit) ?? stop("not a limit: " + limit);
-        entry[key] = Number(value);
-      }
-      rest.push(entry);
-    }
-    const { gid } = fs.statSync(file);
-    fs.writeFileSync(file + ".next", JSON.stringify({ consumers: rest }, null, 2) + "\n", { mode: 0o640 });
-    fs.chownSync(file + ".next", 0, gid);
-    fs.renameSync(file + ".next", file);
-    console.log(action === "allow" ? "accepted: " + name : "no longer accepted");' "$BASE/consumers.json" "$@"
+  "$BASE/bin/node" "$BASE/bin/consumers.mjs" "$BASE/consumers.json" "$@"
 }
 
 uninstall() {

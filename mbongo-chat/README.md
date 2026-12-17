@@ -77,6 +77,7 @@ Every route needs `Authorization: Bearer <access key>`.
 |---|---|
 | `GET /v1/models` | The model, and the hash the provider declares for its file |
 | `POST /v1/chat/completions` | A conversation, as in the OpenAI API. `stream` is supported |
+| `POST /v1/mbongo/verify` | Takes the `mbongo.replay` of an answer, as it came, and has the answer computed again. Says `REPRODUCED`, `MISMATCH`, `INCOMPATIBLE_ENVIRONMENT` or `UNAVAILABLE`, with the verifier's signed report if there is one |
 | `GET /v1/mbongo/status` | Your requests of today, the node, and each provider you may use: its state, what it declares, what was measured |
 
 ```bash
@@ -87,7 +88,8 @@ curl http://127.0.0.1:8750/v1/chat/completions \
 
 - **Accepted:** `model`, `messages` (text, from `system`, `user` or `assistant`), `max_tokens`, `temperature`, `top_p`, `seed`, `stream`,
   `response_format` (`text` or `json_schema`), and `provider` (a name, or `auto`). Anything else is refused rather than ignored.
-- **Added to the answer:** `mbongo`, with the provider, the attempts before it, the task, the receipt, their blocks, the checks made, and the time taken.
+- **Added to the answer:** `mbongo`, with the provider, the attempts before it, the task, the receipt, their blocks, the checks made, and the time taken. `mbongo.replay` holds what a verifier
+  needs, **the question and the answer included**, or `null` when this provider's answers cannot be computed again. The gateway keeps no copy of it.
 - **Streaming:** the answer arrives in one piece, after its receipt is verified. Empty chunks before it carry `mbongo.status`: `queued`,
   `submitting`, `running`, `verifying`, and `failed_over` when another provider takes over.
 
@@ -102,6 +104,7 @@ curl http://127.0.0.1:8750/v1/chat/completions \
 |---|---|---|
 | `invalid_request`, `request_too_large` | 400, 413 | Nothing was submitted |
 | `unauthorized`, `forbidden` | 401, 403 | Wrong key, or a request from another site |
+| `evidence_refused` | 422 | The evidence of an answer does not hold together. The message names the check |
 | `busy`, `quota_exceeded` | 429 | Try again later, or tomorrow |
 | `provider_refused` | 502 | The provider does not accept this gateway's account, or its limits are reached |
 | `inference_failed` | 502 | The provider gave up, or signed something that is not an answer |
@@ -117,6 +120,13 @@ provider, and that this provider signed a receipt for this task and for exactly 
 **It does not prove that the answer is right, or which model wrote it.** `start.mjs` checks the files of llama.cpp and of the model before
 it starts them, but that is the provider checking itself: a consumer only has its word. The model time is also the provider's word.
 
+## Computing an answer again
+
+A verifier with an engine of its own can compute an answer again, and compare every byte. [Verify answers](../docs/integration/VERIFY_ANSWERS.md) says how to run one and add it here. The page shows the receipt and this
+verification apart, because they say different things. A provider whose answer does not match gets no new request until you run `provider resume`.
+
+**Even then, nothing shows who computed the answer first, on which computer, or that it is true:** [what each level shows](../docs/architecture/INDEPENDENT_VERIFICATION.md#what-each-level-says).
+
 ## Security
 
 - **`start.mjs` runs the provider without isolation** (`isolation.mode` is `none`), as Windows allows nothing else. That is acceptable only
@@ -125,6 +135,8 @@ it starts them, but that is the provider checking itself: a consumer only has it
   runner. Add it with `admin.mjs`. It also runs under [WSL2](../docs/integration/COMPUTE_PROVIDER.md#on-wsl2).
 - **The gateway listens on loopback only.** To reach it from another computer, use an SSH tunnel, with an account for each person.
 - **Synthetic, non-sensitive text only.** No personal information, confidential document or recruitment data.
+- **The gateway writes no question and no answer to a file, an argument or a log.** They are in its memory while it answers, and memory can reach the disk through the
+  system's swap. Its operator can still read them.
 - **The operator of the gateway and the provider read conversations in clear.** The page says so before and during use. The provider's encrypted state keeps inputs for an hour and results for a day. The chain
   holds only hashes, and a random salt keeps short messages from being guessed from them.
 - **The page keeps the key and the conversations in the browser tab's storage,** until the tab closes.

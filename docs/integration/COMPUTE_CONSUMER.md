@@ -24,6 +24,7 @@ job_client --dev --provider http://127.0.0.1:8760 --executor <64 hex> \
 | `--provider` and `--executor` | A provider **on this machine**. Plain HTTP to another machine is refused |
 | `--provider-endpoint <file>` | A provider on another machine, over TLS 1.3. Instead of the two above |
 | `--rpc-url`, `--rest-url` | Your node, if not on the default ports |
+| `--stdin` | Reads the job from standard input, as `{"job_spec": "<hex>", "input": "<hex>"}`, instead of two files |
 | `--timeout-secs` | 180 by default |
 
 The specification must be canonical JSON: keys sorted, no spaces, no final newline.

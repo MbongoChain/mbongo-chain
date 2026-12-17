@@ -49,6 +49,9 @@ sudo bash $P calibrate
 Step 4 prints `EXECUTOR=0x…`: give it to the operator of the network, who must fund that account once before you can sign receipts. **Back up
 `/srv/mbongo/keys/executor.key`.** It is your identity, it is never replaced, and whoever holds it can sign as you.
 
+**Step 3 leaves the engine only its AVX2 kernels,** on a processor that has them, so that [others can compute your answers again](VERIFY_ANSWERS.md). Your declaration then says so. `MBONGO_REPLAYABLE=no` before `bash` keeps every
+kernel, and your answers stay signed only.
+
 The provider starts with the computer. `status` shows its services, `stop` stops it, and `uninstall` removes it but keeps your identity. **It refuses to start if its isolation is not
 complete,** and says why in `journalctl -t mbongo-provider`: see [the refusal codes](../runbooks/PROVIDER_CONTAINMENT_LINUX.md#refusals).
 
@@ -77,7 +80,7 @@ list. A task that someone only puts on the chain in your name never runs.
 ### What you declare
 
 Accepted consumers can ask for a **declaration that your key signs**, valid for two minutes: your state, models, isolation and limits, the
-computer's processor, memory, storage and GPU, and your last calibration. It uses the keys of
+computer's processor, memory, storage and GPU, your last calibration, and the environment in which others can compute your answers again. It uses the keys of
 [`provider-policy-v1`](../architecture/compute-provider-capability-policy.md), and `x.mbongo.*` where that has none.
 
 ```bash
@@ -159,4 +162,4 @@ A job runs at least once: your program may run twice for one task, and one recei
 - **No payment.** Receipts carry no price, and no balance moves for the work.
 - **No discovery and no scheduling.** Consumers must know you.
 - **One runner for AI models:** [`runner.mjs`](../../mbongo-chat/runner.mjs), for a server with an OpenAI-style interface. Only llama.cpp with
-  Qwen3-4B was tested. The CV workflow uses another program: [AI inference](AI_INFERENCE.md).
+  Qwen3-4B was tested. What llama.cpp alone needs is sent only to a server that says it is llama.cpp. The CV workflow uses another program: [AI inference](AI_INFERENCE.md).

@@ -70,4 +70,5 @@ pub mod network;
 pub mod policy;
 pub mod profiles;
 pub mod provider;
+pub mod replay;
 pub mod worker;

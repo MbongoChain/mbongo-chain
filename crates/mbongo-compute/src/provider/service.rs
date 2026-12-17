@@ -114,6 +114,9 @@ pub struct ProviderConfig {
     /// What the operator's tools measured of this computer, for the
     /// declaration ([`claims_of`]).
     pub claims_files: Vec<PathBuf>,
+    /// Digests of the environments in which it says others can compute its
+    /// answers again ([`crate::replay`]).
+    pub replay_environments: BTreeSet<String>,
 }
 
 /// A model this provider says it serves.
@@ -166,6 +169,7 @@ impl Default for ProviderConfig {
             consumers: Consumers::default(),
             models: Vec::new(),
             claims_files: Vec::new(),
+            replay_environments: BTreeSet::new(),
         }
     }
 }
@@ -1135,6 +1139,10 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 word(contained.is_some(), "ENFORCED", "NONE"),
             ),
             (MODELS, set(loaded.iter().map(|m| m.tag()).collect())),
+            (
+                "x.mbongo.replay_environments",
+                ClaimValue::Set(inner.config.replay_environments.clone()),
+            ),
         ];
         // After the files: the service's own word about itself wins.
         claims.extend(own.map(|(key, value)| (key.to_owned(), value)));

@@ -4,17 +4,21 @@
 //   node admin.mjs <directory> user add <name> [--per-day <n>] [--waiting <n>] [--providers <name,name>]
 //   node admin.mjs <directory> provider list | provider remove <name>
 //   node admin.mjs <directory> provider add <name> <executor> <url on this computer, or endpoint file> <client key file>
-//   node admin.mjs <directory> provider measure <name>
+//   node admin.mjs <directory> provider measure <name> | provider resume <name>
+//   node admin.mjs <directory> verifier set <name> <address> <url on this computer> <client key file> [--automatic] [--operator <who>]
+//   node admin.mjs <directory> verifier show | verifier remove
 //
 // `provider add` checks the provider's signed declaration, then runs three real jobs on it. It is not added if one fails.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+// A verifier that someone else operates reads the conversations it verifies: name them with --operator. It is then asked only
+// when a person asks, never by itself.
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { connection } from "./setup.mjs";
+import { connection, readVerifier } from "./setup.mjs";
 import { measure, registry } from "./providers.mjs";
-import { createUsers } from "./users.mjs";
+import { createUsers, replace } from "./users.mjs";
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { "per-day": { type: "string" }, waiting: { type: "string" }, providers: { type: "string" } } });
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { "per-day": { type: "string" }, waiting: { type: "string" }, providers: { type: "string" }, operator: { type: "string" }, automatic: { type: "boolean" } } });
 const [directory, what, action, name, ...rest] = positionals;
 const stop = (message) => { console.error(`error: ${message}`); process.exit(1); };
 if (!directory || !existsSync(path.join(directory, "chat.json"))) stop("name the directory that start.mjs prepared");
@@ -28,7 +32,6 @@ const printed = (m) => `answers in ${(m["commercial.latency_ms"] / 1000).toFixed
 
 async function checked(entry) {
   const { config, models, connect } = connection(dir);
-  mkdirSync(path.join(dir, "requests"), { recursive: true });
   const compute = connect(entry);
   if (!(await compute.node.status()).ready) stop(`the node at ${config.rpc_url} is not ready, or is on another network`);
   const told = await compute.declaration(models);
@@ -80,11 +83,31 @@ try {
     const again = await checked(entry);
     providers.save(providers.list().map((e) => (e.name === name ? again : e)));
     console.log(`${name}: ${printed(again.measured)}`);
+  } else if (what === "provider" && action === "resume") {
+    const entry = providers.list().find((e) => e.name === name) ?? stop(`no provider is named ${name}`);
+    if (!entry.suspended) stop(`${name} is not suspended`);
+    providers.suspend(name, null);
+    console.log(`${name} gets requests again. It was suspended for ${entry.suspended.reason}, task ${entry.suspended.task_id}`);
+  } else if (what === "verifier" && action === "set") {
+    const [address, url, keyFile] = rest;
+    if (!/^[\p{L}\p{N}._ -]{1,40}$/u.test(name ?? "")) stop("the name may hold letters, digits, dots, dashes and spaces");
+    if (!/^0x[0-9a-f]{64}$/.test(address ?? "")) stop("the address must be 0x and 64 lowercase hex characters");
+    if (!/^http:\/\/(127\.0\.0\.1|\[::1\]):\d+$/.test(url ?? "")) stop("the URL must be on this computer, such as http://127.0.0.1:8780");
+    if (!keyFile || !existsSync(keyFile)) stop("name the file that holds the key this gateway asks with");
+    if (providers.list().some((e) => e.executor === address)) stop("this is a provider's identity: a provider cannot verify itself");
+    if (values.automatic && values.operator) stop("a verifier that someone else operates is asked only by a person");
+    replace(path.join(dir, "verifier.json"), { name, address, url, client_key_file: path.resolve(keyFile), operator: values.operator ?? null, automatic: values.automatic === true });
+    console.log(`${name} verifies answers, ${values.automatic ? "each one" : "when asked"}`);
+  } else if (what === "verifier" && action === "show") {
+    console.log(JSON.stringify(readVerifier(dir), null, 2));
+  } else if (what === "verifier" && action === "remove") {
+    rmSync(path.join(dir, "verifier.json"), { force: true });
+    console.log("no verifier");
   } else if (what === "provider" && action === "remove") {
     if (!providers.list().some((e) => e.name === name)) stop(`no provider is named ${name}`);
     providers.save(providers.list().filter((e) => e.name !== name));
     console.log(`${name} gets no new request`);
   } else if (what === "provider" && action === "list") {
-    for (const e of providers.list()) console.log([e.name, e.executor, e.measured ? printed(e.measured) : "not measured"].join("  "));
-  } else stop("user add|remove|list, or provider add|measure|remove|list: see the top of admin.mjs");
+    for (const e of providers.list()) console.log([e.name, e.executor, e.measured ? printed(e.measured) : "not measured", ...(e.suspended ? ["SUSPENDED: a verification did not match"] : [])].join("  "));
+  } else stop("user add|remove|list, or provider add|measure|resume|remove|list, or verifier set|show|remove: see the top of admin.mjs");
 } catch (error) { stop(error.message); }

@@ -1,0 +1,70 @@
+# Independent verification, end to end, on a disposable machine: an isolated
+# provider, a verifier, and providers that lie, with the real engine and model.
+name: Independent verification
+
+on:
+  pull_request:
+    branches: [dev]
+    paths: &paths
+      - .github/workflows/independent-verification.yml
+      - scripts/verification/**
+      - scripts/provider/**
+      - scripts/setup-mvp-inference-runtime.sh
+      - crates/mbongo-compute/src/job/**
+      - crates/mbongo-compute/src/replay/**
+      - crates/mbongo-compute/src/provider/runner.rs
+      - crates/mbongo-compute/src/bin/mbongo_verifier.rs
+      - mbongo-chat/**
+  push:
+    branches: [dev]
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  acceptance:
+    name: Mbongo Independent Verification (Linux, Qwen3-4B)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.94.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Keep the engine and the model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mbongo/inference
+          key: mbongo-inference-${{ hashFiles('scripts/setup-mvp-inference-runtime.sh') }}
+
+      - name: The pinned engine and model, checked
+        run: scripts/setup-mvp-inference-runtime.sh
+
+      - name: Build the SDK
+        working-directory: sdk/typescript
+        run: npm ci && npm run build
+
+      - name: Build
+        run: |
+          sudo apt-get update && sudo apt-get install -y nftables curl
+          cargo build -p mbongo-node --bin mbongo-node
+          cargo build -p mbongo-compute --bin provider_service --bin job_client --bin mvp_service --bin mbongo_verifier
+
+      - name: Verify honest answers, catch the others
+        run: |
+          home="$HOME/.cache/mbongo/inference"
+          sudo env "PATH=$PATH" MBONGO_DISPOSABLE=yes MBONGO_INBOUND_ALLOW=22 \
+            bash scripts/verification/acceptance.sh target/debug "$home/runtime/b11669-ubuntu-x64/llama-b11669" \
+            "$home/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" \
+            3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597

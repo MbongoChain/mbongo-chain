@@ -29,7 +29,8 @@ before(async () => {
   const node = { status: async () => ({ ready: true, height: 7 }) };
   // The port is part of the check on Host, so it is chosen first.
   port = await new Promise((r) => { const s = http.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-  gateway = createGateway({ pool, node, users, models: [model], port });
+  const verification = { describe: () => null, verify: async (user, evidence) => ({ outcome: "UNAVAILABLE", user: user.name, evidence }) };
+  gateway = createGateway({ verification, pool, node, users, models: [model], port });
   await new Promise((r) => gateway.listen(port, "127.0.0.1", r));
 });
 after(() => { gateway.close(); gateway.closeAllConnections(); });
@@ -70,7 +71,7 @@ test("models and status, after one answered request", async () => {
   assert.equal(m.id, "m");
   assert.match(m.mbongo.identity, /not verified/);
   const { providers: [one], ...status } = (await request("/v1/mbongo/status")).json();
-  assert.deepEqual(status, { user: "Ada", requests_today: 1, requests_per_day: 1000, waiting: 0, max_waiting: 10, node: true, height: 7 });
+  assert.deepEqual(status, { user: "Ada", requests_today: 1, requests_per_day: 1000, waiting: 0, max_waiting: 10, node: true, height: 7, verifier: null });
   assert.deepEqual([one.name, one.state, one.available, one.queue, one.declared.evidence, one.measured], ["One", "READY", true, 0, "CLAIM", null]);
 });
 test("an answer has the OpenAI shape and its evidence", async () => {
@@ -196,6 +197,14 @@ test("one user cannot fill the queue", async () => {
   for (let i = 0; i < 3; i++) { while (!finish[i]) await new Promise((r) => setTimeout(r, 5)); finish[i](); }
   assert.deepEqual((await Promise.all([...first, other])).map((r) => r.status), [200, 200, 200]);
   users.remove("Edsger");
+});
+test("evidence goes to the verification with its user, and needs a key and a bounded JSON body", async () => {
+  const verify = (body, options = {}) => request("/v1/mbongo/verify", { method: "POST", body, ...options });
+  assert.deepEqual((await verify({ input: "ab".repeat(40_000) })).json().user, "Ada");
+  assert.equal((await verify({}, { key: null })).status, 401);
+  assert.equal((await verify("x".repeat(140_000))).status, 413);
+  assert.equal((await verify({}, { headers: { "content-type": "text/plain" } })).status, 400);
+  assert.equal((await request("/v1/mbongo/verify")).status, 405);
 });
 test("a user sees and uses only the providers they were given", async () => {
   const key = users.add("Alan", { providers: ["Another"] });

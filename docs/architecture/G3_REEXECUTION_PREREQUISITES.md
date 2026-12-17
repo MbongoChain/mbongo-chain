@@ -9,6 +9,8 @@
 
 > **Scope (D15).** These requirements are generic: they apply to any `BIT_EXACT_PINNED` contract, and Kaayu is only the example available today. Where this document names MbongoPay, read "a deterministic conformance fixture". The Q1–Q5 tests are not a scheduled campaign: they run only if a contract needs a T2 claim.
 
+> **Corrected on 2026-12-17.** [`INDEPENDENT_VERIFICATION.md`](INDEPENDENT_VERIFICATION.md) builds the reduced G3. Its measurements replace the host class of section 3: the processor's model and the threads do not matter, the set of kernels does.
+
 ## 1. The problem
 
 T2 means that an independent re-execution reproduced the output. For a `BIT_EXACT` contract such as MbongoPay, any conforming host can do that.
