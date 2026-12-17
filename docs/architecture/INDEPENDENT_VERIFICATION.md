@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **PROPOSED** (2026-12-17). Works, and is not merged or in service |
+| **Status** | **IMPLEMENTED** (2026-12-17, commit `c40fedf0`), in service on one computer of the private network. The provider, the verifier and the gateway there have one operator |
 | **Authority** | [`G3_REEXECUTION_PREREQUISITES.md`](G3_REEXECUTION_PREREQUISITES.md), whose host class is corrected below. RFC 0005 wins on tasks and receipts |
 | **Kind** | Non-consensus, off-chain. No task, receipt, job, transaction or RPC format changes |
 | **Code** | `crates/mbongo-compute/src/replay/`, `mbongo_verifier`, `scripts/verification/`, `mbongo-chat/verification.mjs` |
@@ -132,7 +132,7 @@ Fixed before the work, in the proposal. Run on 2026-12-17, with llama.cpp b11669
 |---|---|---|---|
 | V1 | 150 of 150 identical, with restarts | **900 of 900:** 50 questions, three runs on each of six machines | Met |
 | V2 | The same on two processor makers, other thread counts | One digest on all six: AMD EPYC 7763 and 9V74, Intel Xeon 6975P-C, 1 to 4 threads | Met |
-| V3 | 20 answers **of the private network**, on another machine | 20 of 20 on each of three machines, **but the answers come from a local test chain** made on an Intel laptop | **Not met** |
+| V3 | 20 answers **of the private network**, on another machine | 20 of 20 by the verifier in service, then on each of two other machines: Intel Xeon 8573C and AMD EPYC 9V74 | Met, **by one operator:** see below |
 | V4 | Invented, other settings, stale: all `MISMATCH` | 8 of 8 false answers. Right text with changed, missing or made-up probabilities: 9 of 9 | Met |
 | V5 | Another model and another precision seen, over 20 questions each | Qwen2.5 1.5B: 20 seen. The same model in Q5_K_M: 20 seen, 2 of them by their probabilities alone | Met |
 | V6 | Another instruction set: incompatible if said, `MISMATCH` if hidden | Said: yes. Hidden: 20 of 20 seen, 5 of them by their probabilities alone, and 10 of 10 answers of one to four tokens | Met, **except where the numbers are the same:** see below |
@@ -143,7 +143,21 @@ Fixed before the work, in the proposal. Run on 2026-12-17, with llama.cpp b11669
 | V11 | Provider suspended, answer marked, evidence that others can check again | Yes, and checked again from the evidence file alone | Met, by the same person |
 | V12 | Every existing test unchanged and passing | All pass. One existing assertion lists the gateway's status, and gained the new `verifier` field | Met, with that change |
 
-**V3** needs the private network, which the laptop could not reach that day. **V6** was partly met, 15 of 20, when only the text was compared.
+**V3** was run on 2026-12-17, at `c40fedf0`, on an Intel laptop and then on two disposable machines that held the orders and the questions only.
+
+| For each of the 20 answers | Equal |
+|---|---|
+| Task and receipt read again from the chain; signature, binding, input and output commitments | 20 of 20 |
+| Execution profile: the order names it, the verifier reports it, the other machines measured it on their own files | 20 of 20 |
+| Digest of the output, on each other machine | 20 of 20, twice |
+| Digest of the token probabilities, on each other machine | 20 of 20, twice |
+| `original_execution: NOT_ESTABLISHED` in the signed report | 20 of 20 |
+| Controls: one changed byte is refused, and the answer to another question is not equal | 20 of 20 |
+
+The questions and the seeds were new, so no answer to them existed before the provider signed its own. The other machines got them after the last receipt was on the chain.
+**Other machines are not other operators:** the same person ran the provider, the verifier and these machines. Agreement between independent operators has not been shown.
+
+**V6** was partly met, 15 of 20, when only the text was compared.
 
 Also tested: a verifier or its engine killed while it computes (`UNAVAILABLE`, and both come back), a caller nobody accepted, a forged report, a report by another verifier or about another task.
 
@@ -180,7 +194,7 @@ Medians. A mismatch takes twice as long. The verifier needs about 3 GB of memory
 
 ## Limits
 
-- **Everything here was run by one person.** No independent operator has verified an answer yet.
+- **Everything here was run by one person,** V3 included. No independent operator has verified an answer yet.
 - **The runner is measured when a service starts,** like the engine, and not again for each job. Node.js, which runs it, is not named: no difference between its versions was looked for.
 - **AVX2 only.** A provider or verifier without it cannot take part. One engine, one model, one request at a time.
 - **An answer that was not computed again is only signed.** Nothing follows for it from the others.
