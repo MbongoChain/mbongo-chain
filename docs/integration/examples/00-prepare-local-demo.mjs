@@ -26,6 +26,11 @@ const vectors = JSON.parse(readFileSync(path.join(repository, "test-vectors/job/
 writeFileSync(at("job.json"), vectors.specs.find((spec) => spec.name === "fixture-sum").canonical);
 writeFileSync(at("input.json"), "[1,2,39]");
 
+// Who this provider accepts: the account above, and nobody else.
+writeFileSync(at("consumers.json"), JSON.stringify({
+  consumers: [{ name: "demo", account: "0xe734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58" }],
+}, null, 2) + "\n");
+
 writeFileSync(at("provider.json"), JSON.stringify({
   bind: "127.0.0.1:8760",
   rpc_url: process.env.MBONGO_RPC_URL ?? "http://127.0.0.1:9944/rpc",
@@ -36,6 +41,7 @@ writeFileSync(at("provider.json"), JSON.stringify({
   artifact_dir: at("artifacts"),
   work_dir: at("work"),
   isolation: { mode: "none" }, // isolates nothing: for a local test only
+  consumers_file: at("consumers.json"),
   runtimes: [{
     family: "test-fixture",
     revision: "1",

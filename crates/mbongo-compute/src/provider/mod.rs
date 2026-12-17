@@ -15,9 +15,11 @@
 //! results survive a restart ([`durable`], [`journal`]). At most one receipt
 //! per task; exactly-once execution of an external runtime is not claimed.
 
+pub mod access;
 pub mod auth;
 pub mod client;
 pub mod containment;
+pub mod declaration;
 pub mod durable;
 pub mod endpoint;
 pub mod journal;

@@ -25,6 +25,7 @@ use crate::job::{verify_result, JobSpec, TechnicalLevel};
 use crate::mvp::client::{find_task, random_bytes, submit_task};
 
 use super::auth::{sign_request, SignedRequest};
+use super::declaration::{Declaration, SignedDeclaration};
 use super::endpoint::ProviderEndpoint;
 use super::service::{
     Capabilities, ErrorBody, JobSpecAccepted, JobStatus, RegisterRequest, UploadRequest,
@@ -252,6 +253,17 @@ impl ProviderClient {
             .await
             .map_err(|e| class(&e))?;
         Self::json(Self::checked(resp).await?).await
+    }
+
+    /// `GET /v1/declaration`: claims this provider signed, for an account it
+    /// accepts. Verified: they are its own, and current. They are not proofs.
+    pub async fn declaration(&self) -> Result<(Declaration, SignedDeclaration), JobClientError> {
+        let resp = self.send(Method::GET, "/v1/declaration", Vec::new()).await?;
+        let signed: SignedDeclaration = Self::json(resp).await?;
+        let declaration = signed
+            .verify(self.recipient, self.clock.now())
+            .map_err(|e| JobClientError::Verification(e.to_string()))?;
+        Ok((declaration, signed))
     }
 
     /// `PUT /v1/job-specs`: the `execution_spec` to commit.

@@ -33,7 +33,7 @@ use mbongo_compute::clock::SystemClock;
 use mbongo_compute::cpu_inference::config::RuntimeConfig;
 use mbongo_compute::cpu_inference::{InferenceBackend, InferenceProfile, LlamaServer};
 use mbongo_compute::data_plane::LocalKey;
-use mbongo_compute::mvp::client::{load_key_file, random_bytes};
+use mbongo_compute::mvp::client::{load_key_file, parse_hex32, random_bytes};
 use mbongo_compute::mvp::front::{Front, FrontConfig};
 use mbongo_compute::mvp::{DEFAULT_BIND, RUNTIME_PROFILE};
 use mbongo_compute::network::NetworkArgs;
@@ -62,7 +62,7 @@ struct Cli {
     rest_url: String,
     /// File holding the executor key seed (64 hex characters).
     #[arg(long, env = "MBONGO_MVP_EXECUTOR_KEY_FILE", hide_env_values = true)]
-    executor_key_file: PathBuf,
+    executor_key_file: Option<PathBuf>,
     /// The network every transaction is signed for.
     #[command(flatten)]
     network: NetworkArgs,
@@ -89,6 +89,10 @@ enum Command {
         /// File holding the funder key seed (64 hex characters).
         #[arg(long, env = "MBONGO_MVP_FUNDER_KEY_FILE", hide_env_values = true)]
         funder_key_file: PathBuf,
+        /// Fund this address instead (hex): its key stays with its holder, and
+        /// no executor key file is needed.
+        #[arg(long)]
+        to: Option<String>,
     },
 }
 
@@ -208,34 +212,44 @@ async fn serve(
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
-    let executor = match load(&cli.executor_key_file) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(3);
-        }
+    // Only a transfer to a named address does without it.
+    let key = cli
+        .executor_key_file
+        .as_deref()
+        .ok_or("--executor-key-file is required".to_owned());
+    let executor = key.and_then(load);
+    let recipient = match &cli.command {
+        Command::FundExecutor { to: Some(to), .. } => parse_hex32(to)
+            .map(Address)
+            .ok_or("--to is not an address of 64 hex characters".to_owned()),
+        _ => executor.as_ref().map(LocalKey::address).map_err(Clone::clone),
     };
-    let chain_id = match cli.network.chain_id() {
-        Ok(c) => c,
-        Err(e) => {
+    let (recipient, chain_id) = match (recipient, cli.network.chain_id()) {
+        (Ok(r), Ok(c)) => (r, c),
+        (Err(e), _) | (_, Err(e)) => {
             eprintln!("error: {e}");
             return ExitCode::from(3);
         }
     };
     let chain = RpcChainClient::new(cli.rpc_url, cli.rest_url);
-    let result = match cli.command {
-        Command::ExecutorAddress => {
-            println!("{}", executor.address());
+    let result = match (cli.command, executor) {
+        (Command::ExecutorAddress, _) => {
+            println!("{recipient}");
             Ok(())
         }
-        Command::FundExecutor {
-            amount,
-            funder_key_file,
-        } => match load(&funder_key_file) {
-            Ok(funder) => fund(&chain, &funder, &chain_id, executor.address(), amount).await,
+        (
+            Command::FundExecutor {
+                amount,
+                funder_key_file,
+                ..
+            },
+            _,
+        ) => match load(&funder_key_file) {
+            Ok(funder) => fund(&chain, &funder, &chain_id, recipient, amount).await,
             Err(e) => Err(e),
         },
-        Command::Serve { bind } => serve(chain, executor, chain_id, bind).await,
+        (Command::Serve { bind }, Ok(executor)) => serve(chain, executor, chain_id, bind).await,
+        (Command::Serve { .. }, Err(e)) => Err(e),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -28,6 +28,7 @@ use mbongo_core::Address;
 use serde::{Deserialize, Serialize};
 
 use crate::control_plane::DurableState;
+use crate::job::job_spec_digest;
 use crate::mvp::client::random_bytes;
 
 use super::auth::MAX_REPLAY_ENTRIES;
@@ -102,6 +103,15 @@ pub struct TaskEntry {
     pub input_commitment: [u8; 32],
     /// The reference the client registered with.
     pub object_ref: [u8; 32],
+    /// Who submitted it. Absent in a record from before it was kept.
+    #[serde(default)]
+    pub submitter: Option<Address>,
+    /// The digest of its job spec. Absent in an older record.
+    #[serde(default)]
+    pub job_digest: Option<[u8; 32]>,
+    /// When it was registered. Absent in an older record.
+    #[serde(default)]
+    pub registered_at: Option<u64>,
     /// Its outcome.
     pub terminal: Option<Terminal>,
     /// When it became terminal.
@@ -163,6 +173,13 @@ enum Record {
     },
     Forget {
         task_id: [u8; 32],
+    },
+    ForgetUpload {
+        task_id: [u8; 32],
+        caller: Address,
+    },
+    ForgetSpec {
+        digest: [u8; 32],
     },
 }
 
@@ -241,7 +258,19 @@ impl State {
                 self.uploads.retain(|(id, _), _| *id != task_id);
                 self.tasks.remove(&task_id);
             }
+            Record::ForgetUpload { task_id, caller } => {
+                self.uploads.remove(&(task_id, caller));
+            }
+            Record::ForgetSpec { digest } => {
+                self.specs.retain(|bytes| job_spec_digest(bytes) != digest);
+            }
         }
+    }
+
+    /// Tasks of this account that have no outcome yet.
+    pub fn open_tasks(&self, submitter: &Address) -> usize {
+        let open = |t: &&TaskEntry| t.terminal.is_none() && t.submitter.as_ref() == Some(submitter);
+        self.tasks.values().filter(open).count()
     }
 
     fn held_bytes(&self) -> usize {
@@ -459,9 +488,36 @@ impl DurableStore {
         })
     }
 
-    /// Records an upload, unless a retention limit is reached.
-    pub fn add_upload(&self, task_id: [u8; 32], upload: UploadEntry) -> Result<(), StoreError> {
+    /// Drops a job spec.
+    pub fn forget_spec(&self, digest: [u8; 32]) -> Result<(), JournalError> {
+        self.lock()?.commit(Record::ForgetSpec { digest })
+    }
+
+    /// Records an upload, unless a retention limit is reached. An account
+    /// holds at most `per_caller`: its own oldest one makes room, so that a
+    /// client that gave up does not block itself, and cannot crowd out others.
+    pub fn add_upload(
+        &self,
+        task_id: [u8; 32],
+        upload: UploadEntry,
+        per_caller: usize,
+    ) -> Result<(), StoreError> {
         let mut inner = self.lock()?;
+        let mut own: Vec<(u64, [u8; 32])> = inner
+            .state
+            .uploads
+            .iter()
+            .filter(|((id, caller), _)| *caller == upload.caller && *id != task_id)
+            .map(|((id, _), u)| (u.uploaded_at, *id))
+            .collect();
+        own.sort_unstable();
+        let excess = (own.len() + 1).saturating_sub(per_caller.max(1));
+        for (_, task_id) in own.into_iter().take(excess) {
+            inner.commit(Record::ForgetUpload {
+                task_id,
+                caller: upload.caller,
+            })?;
+        }
         let tasks = inner.state.tasks.len() + inner.state.uploads.len();
         let bytes = inner.state.held_bytes() + upload.input.0.len();
         if tasks >= self.retention.max_tasks || bytes > self.retention.max_state_bytes {

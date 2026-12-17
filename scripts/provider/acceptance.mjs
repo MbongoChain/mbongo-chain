@@ -7,6 +7,8 @@ import { canonical } from "../../mbongo-chat/canonical.mjs";
 import { createCompute } from "../../mbongo-chat/compute.mjs";
 
 const [programs, work, executor, sha256, only] = process.argv.slice(2);
+// The dev network, unless these two name another one.
+const { MBONGO_GENESIS: genesis = null, MBONGO_CHAIN_ID: chain = "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4" } = process.env;
 const requests = path.join(work, "requests");
 mkdirSync(requests, { recursive: true });
 const base = {
@@ -14,7 +16,7 @@ const base = {
   client_key_file: path.join(work, "client.key"), job_client: path.join(programs, "job_client"), executor,
 };
 const compute = createCompute({
-  ...base, chain_id: "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", genesis: null, explorer_url: null,
+  ...base, chain_id: chain, genesis, explorer_url: null,
   model: { id: "qwen3-4b-instruct-2507-q4_k_m", sha256 }, work_dir: requests, timeout_secs: 240,
 });
 const engine = () => execFileSync("systemctl", ["show", "-p", "MainPID", "--value", "mbongo-model"], { encoding: "utf8" }).trim();
@@ -44,7 +46,7 @@ console.log(`${questions.length} requests, one engine process`);
 // The engine dies while it answers. The request still ends with a verified answer.
 const interrupted = ask("Count from one to thirty in words.", 120);
 await new Promise((r) => setTimeout(r, 6000));
-execFileSync("systemctl", ["kill", "-s", "KILL", "mbongo-model"]);
+execFileSync("systemctl", ["kill", "--kill-whom=main", "-s", "KILL", "mbongo-model"]);
 console.log("engine killed during a request");
 await interrupted;
 assert.notEqual(engine(), loaded);
@@ -59,7 +61,7 @@ function job(params, limits = { max_wall_ms: 60_000, max_memory_mib: 256 }) {
     determinism: "NON_DETERMINISTIC", confidentiality: ["PUBLIC"], params,
   });
   const run = spawnSync(base.job_client, [
-    "--dev", "--provider", base.provider_url, "--executor", executor.slice(2), "--key-file", base.client_key_file,
+    ...(genesis ? ["--genesis", genesis] : ["--dev"]), "--provider", base.provider_url, "--executor", executor.slice(2), "--key-file", base.client_key_file,
     "--job-spec", file("attack.json", spec), "--input", file("attack.input", "[1]"),
   ], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
@@ -72,15 +74,21 @@ assert.deepEqual(new Set(Object.values(unix)), new Set(["EACCES"]), JSON.stringi
 assert.equal(Object.keys(unix).length, Object.keys(services).length);
 console.log(`local services, from a job: ${Object.keys(unix).join(", ")}: all refused`);
 
-const targets = [["node", 9944], ["rest", 8080], ["provider", 8760], ["ssh", 22]].map(([name, port]) => ({ name, proto: "tcp", host: "127.0.0.1", port }));
+const targets = [["node", 9944], ["rest", 8080], ["provider", 8760], ["console", 8770], ["ssh", 22]].map(([name, port]) => ({ name, proto: "tcp", host: "127.0.0.1", port }));
 targets.push({ name: "outside", proto: "tcp", host: "1.1.1.1", port: 443 }, { name: "dns", proto: "udp", host: "127.0.0.53", port: 53 });
 const net = job({ mode: "net", targets });
 for (const { name } of targets) assert.ok(net[name].main !== "OK" && net[name].descendant === "DENIED", `${name} ${JSON.stringify(net[name])}`);
 console.log(`network, from a job and a detached descendant: ${targets.map((t) => t.name).join(", ")}: all refused`);
 
-const secrets = ["/srv/mbongo/keys/executor.key", "/srv/mbongo/keys/state.key", "/srv/mbongo/state/provider-state.journal", `/srv/mbongo/models/${sha256}.gguf`];
+const secrets = ["/srv/mbongo/keys/executor.key", "/srv/mbongo/keys/state.key", "/srv/mbongo/state/provider-state.journal", `/srv/mbongo/models/${sha256}.gguf`, "/srv/mbongo/consumers.json", "/srv/mbongo/status/status.json"];
 const attack = job({ mode: "attack", targets: secrets, service_pid: 1, cgroup_root: "/sys/fs/cgroup/mbongo-provider" });
 for (const action of ["read", "write", "unlink"]) assert.deepEqual(new Set(attack[action]), new Set(["EACCES"]), `${action} ${attack[action]}`);
 assert.equal(attack.setuid_root, "EPERM");
 assert.equal(attack.identity.cap_eff, "0000000000000000");
-console.log("keys, state and model file: not readable, writable or removable from a job");
+console.log("keys, state, model file, accepted accounts and status: not readable, writable or removable from a job");
+
+// What is not part of the view does not exist. The last four are the ways from WSL to its Windows host.
+const absent = ["/etc/mbongo/console.key", "/etc/shadow", "/home", "/init", "/mnt", "/run/WSL", "/proc/sys/fs/binfmt_misc/WSLInterop"];
+const outside = job({ mode: "attack", targets: absent, service_pid: 1, cgroup_root: "/sys/fs/cgroup/mbongo-provider" });
+assert.deepEqual(new Set(outside.read), new Set(["ENOENT"]), JSON.stringify(outside.read));
+console.log(`outside the view: ${absent.join(", ")}: absent`);

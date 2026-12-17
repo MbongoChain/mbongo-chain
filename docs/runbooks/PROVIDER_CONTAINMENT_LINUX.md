@@ -46,6 +46,7 @@ firewall, then prints the ids the configuration needs. After a reboot,
 "state_dir": "/srv/mbongo/state",
 "artifact_dir": "/srv/mbongo/artifacts",
 "work_dir": "/srv/mbongo/work",
+"consumers_file": "/srv/mbongo/consumers.json",
 "isolation": {
   "mode": "required",
   "runner_uid": 991,
@@ -65,6 +66,9 @@ sudo MBONGO_INBOUND_ALLOW=22 scripts/provider-containment-linux.sh run /srv/mbon
 The arguments after the configuration name the network the service signs its
 anchoring transactions for: `--genesis <file>`, or `--dev` for the built-in dev
 network (RFC 0006 section 2). The launcher passes them to the service unchanged.
+
+`consumers_file` lists [the accounts accepted](../integration/COMPUTE_PROVIDER.md#who-may-use-it), and has no
+default either. The provider must be able to read it, and the runner must not.
 
 `isolation` and its `network` field have no default. `"network": "open"` leaves
 the runner's network unrestricted, and needs `MBONGO_RUNNER_NETWORK=open` for the
@@ -125,7 +129,7 @@ path, on the configuration above.
 | It reaches its model server, and only over one connection | The service connects, checks which account answers, and passes the descriptor | From a job: one answer, one socket held, a second connection refused. The server stopped for 6 seconds: the job waited, and was verified at the first attempt |
 | The network policy is proven, not assumed | Before anything runs, the runner must fail to reach a loopback listener, over IPv4 and IPv6, that the service's own account reaches with the same command. Repeated before every job | Policy absent, naming another account, letting loopback or IPv6 through: refused at startup. Removed or changed while running: no runner starts, and none does until a restart, even once repaired |
 | The runner's account is not shared | At startup, any process under its uid refuses the start. The launcher refuses an account with a login shell | A foreign process under that uid: refused |
-| It starts only if all of this holds | `Containment::establish` | 31 refusal cases, over 16 of the codes below. `UNSUPPORTED_PLATFORM` is tested on Windows. `PROBE_SEAL` has no refusal case of its own. The three probe failures are produced by replacing the probe's tool in a private mount namespace, which tests the service's decision, not a real kernel fault |
+| It starts only if all of this holds | `Containment::establish` | 32 refusal cases, over 16 of the codes below. `UNSUPPORTED_PLATFORM` is tested on Windows. `PROBE_SEAL` has no refusal case of its own. The three probe failures are produced by replacing the probe's tool in a private mount namespace, which tests the service's decision, not a real kernel fault |
 
 ### Refusals
 

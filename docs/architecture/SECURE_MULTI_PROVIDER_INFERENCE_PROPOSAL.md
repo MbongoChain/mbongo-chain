@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **APPROVED for step 1** (2026-12-16), which is implemented: [containment runbook](../runbooks/PROVIDER_CONTAINMENT_LINUX.md), [installation](../integration/COMPUTE_PROVIDER.md#serve-a-model-on-linux). Steps 2 to 5 are proposed |
+| **Status** | **APPROVED for step 1** (2026-12-16), which is implemented: [containment runbook](../runbooks/PROVIDER_CONTAINMENT_LINUX.md), [installation](../integration/COMPUTE_PROVIDER.md#serve-a-model-on-linux). Steps 2 and 3 are implemented, with the declaration signed by the provider and the measurement made by the gateway. Step 4 is implemented in Mbongo Chat. Step 5 is open |
 | **Goal** | Mbongo Chat for several authorized users, answered by several independent providers |
 | **Builds on** | P2 containment, P3 transport, the planned P4 and P5 of [`G2_MBONGO_JOB_V1_PLAN.md`](G2_MBONGO_JOB_V1_PLAN.md) §10, [`provider-policy-v1`](compute-provider-capability-policy.md), and the Mbongo Chat preview (#343) |
 | **Protocol** | No change. No consensus, RPC, receipt or frozen-contract change is needed for any step below |

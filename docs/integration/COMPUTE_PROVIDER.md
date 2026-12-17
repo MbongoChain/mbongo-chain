@@ -11,7 +11,7 @@ There are two ways to start:
 ## Serve a model on Linux
 
 One computer, with its own node already running and synchronized. Ubuntu 24.04 with systemd is what was tested. You need root, Node.js
-20.19 or later, `nftables` and `curl`, and about 8 GB of memory for the model below.
+20.19 or later, `nftables`, `curl` and `libgomp1`, and about 8 GB of memory for the model below.
 
 **Before you start:** the installation sets a firewall that drops every new incoming connection, except to the ports you list. **List your SSH
 port, or you lock yourself out.**
@@ -34,7 +34,10 @@ sudo bash $P model $CACHE/runtime/b11669-ubuntu-x64/llama-b11669 $CACHE/models/Q
 # 4. Your identity, and your node. Use --dev instead of --genesis for the local test network.
 sudo bash $P configure http://127.0.0.1:9944/rpc http://127.0.0.1:8080 --genesis genesis.json
 
-# 5. Start, then see what the computer has and how fast it answers.
+# 5. Accept a consumer, by its account. Until then, every request is refused.
+sudo bash $P allow 0x… "Mbongo Chat" max_open_tasks=2 max_wall_ms=180000
+
+# 6. Start, then see what the computer has and how fast it answers.
 sudo bash $P start
 sudo bash $P detect
 sudo bash $P calibrate
@@ -43,7 +46,7 @@ sudo bash $P calibrate
 Step 4 prints `EXECUTOR=0x…`: give it to the operator of the network, who must fund that account once before you can sign receipts. **Back up
 `/srv/mbongo/keys/executor.key`.** It is your identity, it is never replaced, and whoever holds it can sign as you.
 
-The provider starts with the computer. `status` shows its three services, and `stop` stops it. **It refuses to start if its isolation is not
+The provider starts with the computer. `status` shows its services, `stop` stops it, and `uninstall` removes it but keeps your identity. **It refuses to start if its isolation is not
 complete,** and says why in `journalctl -t mbongo-provider`: see [the refusal codes](../runbooks/PROVIDER_CONTAINMENT_LINUX.md#refusals).
 
 | What runs | What it can reach |
@@ -52,15 +55,55 @@ complete,** and says why in `journalctl -t mbongo-provider`: see [the refusal co
 | A runner, for each request | One connection to the model. Nothing else: no network, no local service, no key, nowhere to write |
 | The model | Its own files and its socket. No network, no key, no job |
 
-**What `detect` and `calibrate` say is your word,** and is marked `CLAIM`. A consumer measures for itself.
+### Who may use it
 
-**Not ready yet:**
+**Nobody, until you say so.** `allow` names an account and its limits, `revoke` removes it, and `consumers` lists them. The provider reads the
+list for every request, so a change needs no restart.
 
-| Missing | Meanwhile |
+| | |
 |---|---|
-| A list of the accounts you accept. **Any account that exists on the chain may submit** | Let in only the consumers you know, with your firewall |
-| A signed declaration of your models and your computer, and a list of providers | Give your endpoint file to each consumer. A person adds you |
-| GPU | The model runs on the processor |
+| An account that is not listed | `403 CONSUMER_NOT_AUTHORIZED` on every signed route, whatever its signature. Nothing of it is kept |
+| An account you revoke | Refused at once. Its waiting tasks do not run. One that is already running ends, and its result is refused |
+| `max_open_tasks` | Tasks waiting or running, 2 if you do not say. The next gets `429` |
+| `max_wall_ms`, `max_memory_mib`, `max_input_bytes`, `max_output_bytes` | The largest job. Yours if you do not say |
+| A list that cannot be read | Everyone is refused, and nothing new runs |
+
+`provider_service` is the only program here that takes tasks. Do not run `mvp_service serve` with the same key: it belongs to the CV workflow, and has no such
+list. A task that someone only puts on the chain in your name never runs.
+
+### What you declare
+
+Accepted consumers can ask for a **declaration that your key signs**, valid for two minutes: your state, models, isolation and limits, the
+computer's processor, memory, storage and GPU, and your last calibration. It uses the keys of
+[`provider-policy-v1`](../architecture/compute-provider-capability-policy.md), and `x.mbongo.*` where that has none.
+
+```bash
+job_client --declaration --provider http://127.0.0.1:8760 --executor <hex> --key-file <key> --genesis genesis.json
+```
+
+**All of it is your word, and is marked `CLAIM`.** The signature says who made the claim, not that it is true. A consumer
+[measures for itself](../../mbongo-chat/README.md). A GPU is described, not used: this version runs models on the processor.
+
+### The console
+
+`http://127.0.0.1:8770`, with the key in `/etc/mbongo/console.key`: state, node, processor and memory in use, models, calibration, accounts,
+tasks and receipts. It reads figures this computer measured, refreshes every few seconds, and can change nothing. It never shows an input or
+an answer. From another computer, use an SSH tunnel: `ssh -L 8770:127.0.0.1:8770 <this computer>`.
+
+### On WSL2
+
+Tested on one Windows 11 computer, with Ubuntu 24.04 and systemd under WSL2 (kernel 6.6, 2026-12-16), next to a running follower. **The isolation
+starts, and holds.** From inside a job, keys, state, network, local services, `/mnt`, `/run/WSL` and `/init` were all out of reach. The last three
+matter here: through them, an ordinary account of the same WSL can read Windows files and start Windows programs.
+
+| | |
+|---|---|
+| Ports | `MBONGO_INBOUND_ALLOW=none`. Windows still reaches the provider and its console, on `127.0.0.1` |
+| Engine | Unpack its archive inside WSL. Unpacked from Windows, it loses its links and does not start |
+| Firewall | All WSL distributions share one network, so the rules apply to them all. Others were not tested next to it |
+| Memory | WSL gives Linux half of the computer's. The model needs about 4 GB of it |
+| Windows | Whoever controls your Windows session controls this provider, keys included. It is not isolated from Windows, only jobs are isolated from it |
+| It runs while | Windows runs and WSL is up. Nothing starts it after a Windows restart |
 
 To serve another machine, add [a TLS server in front](#before-serving-another-machine). **Synthetic and non-sensitive requests only, for
 now: you can read every conversation.**
@@ -79,6 +122,8 @@ now: you can read every conversation.**
 ```bash
 provider_service --config provider.json --dev        # or --genesis <file>
 ```
+
+Its `consumers_file` lists the accounts it accepts. The example accepts the dev network's public account.
 
 It prints `PROVIDER_BIND`, `EXECUTOR` and the isolation in force, and is ready at `STATE=DURABLE`.
 
@@ -103,13 +148,12 @@ A job runs at least once: your program may run twice for one task, and one recei
 |---|---|
 | **Linux, with `isolation.mode` set to `required`** | With `none`, the runner can read your executor key. `none` is for a local test only, and is all that Windows offers. The installation above sets it. [Containment runbook](../runbooks/PROVIDER_CONTAINMENT_LINUX.md) |
 | **A TLS 1.3 server in front** | The service refuses to listen on anything but loopback. [TLS reference](../runbooks/PROVIDER_TLS_REFERENCE_LINUX.md) |
-| **A firewall that lets in only the consumers you know** | There is no rate limit |
+| **A firewall that lets in only the consumers you know** | Accounts are checked, but a stranger can still take your connections |
 | **A private certificate authority** | Consumers trust only the one in their endpoint file |
 
 ## Limits
 
 - **No payment.** Receipts carry no price, and no balance moves for the work.
 - **No discovery and no scheduling.** Consumers must know you.
-- **Any account that exists may submit.** The service checks signatures. Who may reach it is up to your firewall.
 - **One runner for AI models:** [`runner.mjs`](../../mbongo-chat/runner.mjs), for a server with an OpenAI-style interface. Only llama.cpp with
   Qwen3-4B was tested. The CV workflow uses another program: [AI inference](AI_INFERENCE.md).

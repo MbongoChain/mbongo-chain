@@ -5,16 +5,24 @@
 #   install <programs>                        accounts, files, firewall, services
 #   model <engine dir> <model file> <sha256> <model id>
 #   configure <node rpc> <node rest> --dev | --genesis <file>
+#   allow <account> <name> [limit=value ...]  accept an account; again to change it
+#   revoke <account>                          stop accepting it, at once
+#   consumers                                 who is accepted
 #   detect                                    what this computer has
 #   start | stop | status
 #   calibrate                                 how fast the model runs here
+#   uninstall                                 services and firewall; keeps <base>
+#
+# Nobody is accepted until `allow` names them. Its limits are max_open_tasks,
+# max_wall_ms, max_memory_mib, max_input_bytes and max_output_bytes.
 #
 # <programs> is the directory that holds the built provider_service.
 # `install` needs MBONGO_INBOUND_ALLOW: the TCP ports this computer accepts
 # connections on, comma-separated, or `none`. FORGETTING THE SSH PORT LOCKS YOU
 # OUT: every other new connection is dropped.
 #
-# Environment: MBONGO_BASE (/srv/mbongo), NODE (node on PATH, 20.19 or later).
+# Environment: MBONGO_BASE (/srv/mbongo), NODE (node on PATH, 20.19 or later),
+# MBONGO_EXPLORER (an address for the console's links to blocks).
 set -euo pipefail
 
 BASE=${MBONGO_BASE:-/srv/mbongo}
@@ -22,7 +30,8 @@ ETC=/etc/mbongo
 HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 SOCKET=/run/mbongo-model/model.sock
-UNITS="mbongo-provider-setup mbongo-model mbongo-provider"
+UNITS="mbongo-provider-setup mbongo-model mbongo-provider mbongo-provider-console"
+CONSOLE_PORT=8770
 
 die() {
   echo "error: $*" >&2
@@ -47,13 +56,29 @@ install_provider() {
   install -m 0755 "$programs/provider_service" "$BASE/bin/"
   install -m 0755 "$(realpath "$node")" "$BASE/bin/node"
   install -m 0755 "$REPO/scripts/provider-containment-linux.sh" "$BASE/bin/"
-  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$HERE/calibrate.mjs" "$BASE/bin/"
+  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$HERE/calibrate.mjs" "$HERE/host.mjs" "$BASE/bin/"
+  rm -rf "$BASE/bin/console"
+  cp -r "$HERE/console" "$BASE/bin/console"
+  chmod -R go=rX "$BASE/bin/console"
   [ -f "$ETC/provider.env" ] || printf 'MBONGO_INBOUND_ALLOW=\nMBONGO_NETWORK=\n' >"$ETC/provider.env"
   sed -i "s|^MBONGO_INBOUND_ALLOW=.*|MBONGO_INBOUND_ALLOW=$MBONGO_INBOUND_ALLOW|" "$ETC/provider.env"
   for unit in $UNITS; do
     sed "s|@BASE@|$BASE|g" "$HERE/$unit.service" >"/etc/systemd/system/$unit.service"
   done
   bash "$BASE/bin/provider-containment-linux.sh" prepare "$BASE" >"$ETC/ids"
+  # The console's account reads what the provider writes about itself, and the
+  # other way round. It holds no key but the one of its own page.
+  id -u mbongo-console >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin mbongo-console
+  install -d -o mbongo-provider -g mbongo-console -m 2750 "$BASE/status"
+  install -d -o mbongo-console -g mbongo-provider -m 2750 "$BASE/host"
+  [ -f "$BASE/consumers.json" ] || printf '{\n  "consumers": []\n}\n' >"$BASE/consumers.json"
+  chown root:mbongo-provider "$BASE/consumers.json"
+  chmod 0640 "$BASE/consumers.json"
+  [ -f "$ETC/console.key" ] || (
+    umask 077
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$ETC/console.key"
+  )
+  chown mbongo-console "$ETC/console.key"
   systemctl daemon-reload
   echo "installed in $BASE"
 }
@@ -64,6 +89,8 @@ add_model() {
   [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "the SHA-256 must be 64 lowercase hex characters"
   [[ $id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the model id may hold letters, digits, dots, dashes and underscores"
   [ -x "$engine/llama-server" ] || die "no llama-server in $engine"
+  "$engine/llama-server" --version >/dev/null 2>&1 ||
+    die "llama-server does not run here: $("$engine/llama-server" --version 2>&1 | head -1)"
   systemctl stop mbongo-model 2>/dev/null || true
   rm -rf "$BASE/engine"
   cp -r "$engine" "$BASE/engine"
@@ -132,9 +159,26 @@ configure() {
         runtimes: [{
           family: "openai-chat-completions", revision: "experimental-1", accelerator_class: "cpu", binary_sha256: null,
           command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "inherited", e.MODEL_SHA256], model_socket: e.SOCKET,
+          models: [{ id: e.MODEL_ID, sha256: e.MODEL_SHA256 }],
         }],
+        consumers_file: `${b}/consumers.json`, claims_files: [`${b}/host/host.json`, `${b}/host/calibration.json`],
+        status_file: `${b}/status/status.json`,
       }, null, 2));'
   ) >"$BASE/provider.json"
+  cat >"$BASE/console.json" <<J
+{
+  "port": $CONSOLE_PORT,
+  "key_file": "$ETC/console.key",
+  "status_file": "$BASE/status/status.json",
+  "host_file": "$BASE/host/host.json",
+  "calibration_file": "$BASE/host/calibration.json",
+  "explorer_url": $([ -n "${MBONGO_EXPLORER:-}" ] && echo "\"$MBONGO_EXPLORER\"" || echo null),
+  "cgroups": {
+    "model": "/sys/fs/cgroup/system.slice/mbongo-model.service",
+    "provider": "/sys/fs/cgroup/mbongo-provider"
+  }
+}
+J
   MBONGO_INBOUND_ALLOW=$(sed -n 's/^MBONGO_INBOUND_ALLOW=//p' "$ETC/provider.env") \
     bash "$BASE/bin/provider-containment-linux.sh" prepare "$BASE" >"$ETC/ids"
   # shellcheck disable=SC2086
@@ -142,24 +186,52 @@ configure() {
   echo "back up $BASE/keys/executor.key: it is this provider's identity"
 }
 
-# Read from this computer, and worth what its owner's word is worth.
+# Read from this computer, and worth what its owner's word is worth. The file it
+# writes goes into the declaration; the console keeps it current.
 detect() {
-  local gpu=none
-  if command -v nvidia-smi >/dev/null; then
-    gpu=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader 2>/dev/null | head -8 | paste -sd ';') || gpu=none
-  fi
-  cat <<J
-{
-  "evidence": "CLAIM",
-  "cpu": "$(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)",
-  "physical_cores": $(physical_cores),
-  "hardware.memory_bytes": $(awk '/^MemTotal/{printf "%d", $2 * 1024}' /proc/meminfo),
-  "hardware.available_memory_bytes": $(awk '/^MemAvailable/{printf "%d", $2 * 1024}' /proc/meminfo),
-  "storage_available_bytes": $(df -B1 --output=avail "$(dirname "$BASE")" | tail -1 | tr -d ' '),
-  "gpu": "$gpu",
-  "gpu_used": "no: this version runs models on the processor"
+  setpriv --reuid=mbongo-console --regid=mbongo-console --clear-groups \
+    "$BASE/bin/node" "$BASE/bin/host.mjs" "$BASE" "$BASE/host/host.json"
 }
-J
+
+# Changes the list in one step: the provider reads it for every request.
+consumers() {
+  "$BASE/bin/node" -e '
+    const fs = require("fs"), [file, action, account, name, ...limits] = process.argv.slice(1);
+    const stop = (message) => { console.error("error: " + message); process.exit(1); };
+    const list = JSON.parse(fs.readFileSync(file, "utf8")).consumers;
+    if (action === "list") {
+      for (const c of list) console.log([c.account, c.name, ...Object.entries(c).slice(2).map(([k, v]) => k + "=" + v)].join("  "));
+      process.exit(list.length ? 0 : (console.log("nobody"), 0));
+    }
+    if (!/^0x[0-9a-f]{64}$/.test(account)) stop("the account must be 0x and 64 lowercase hex characters");
+    const rest = list.filter((c) => c.account !== account);
+    if (action === "revoke" && rest.length === list.length) stop("this account is not accepted");
+    if (action === "allow") {
+      if (!/^[A-Za-z0-9._ -]{1,64}$/.test(name ?? "")) stop("give the account a name: letters, digits, dots, dashes, spaces");
+      const entry = { account, name };
+      for (const limit of limits) {
+        const [, key, value] = /^(max_open_tasks|max_wall_ms|max_memory_mib|max_input_bytes|max_output_bytes)=([1-9][0-9]{0,14})$/.exec(limit) ?? stop("not a limit: " + limit);
+        entry[key] = Number(value);
+      }
+      rest.push(entry);
+    }
+    const { gid } = fs.statSync(file);
+    fs.writeFileSync(file + ".next", JSON.stringify({ consumers: rest }, null, 2) + "\n", { mode: 0o640 });
+    fs.chownSync(file + ".next", 0, gid);
+    fs.renameSync(file + ".next", file);
+    console.log(action === "allow" ? "accepted: " + name : "no longer accepted");' "$BASE/consumers.json" "$@"
+}
+
+uninstall() {
+  local unit
+  # shellcheck disable=SC2086
+  systemctl disable --now $UNITS 2>/dev/null || true
+  for unit in $UNITS; do rm -rf "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit.service.d"; done
+  systemctl daemon-reload
+  nft delete table inet mbongo_runner 2>/dev/null || true
+  find /sys/fs/cgroup/mbongo-provider -depth -type d -exec rmdir {} + 2>/dev/null || true
+  rm -rf /run/mbongo-model
+  echo "removed. Kept: $BASE, which holds this provider's identity, and $ETC"
 }
 
 # Says why a service is not running, rather than where to look.
@@ -185,13 +257,17 @@ start() {
     sleep 1
     [ "$i" -lt 300 ] || explain mbongo-model
   done
+  detect >/dev/null
   systemctl restart mbongo-provider
   for i in $(seq 60); do
     curl -sf http://127.0.0.1:8760/v1/capabilities >/dev/null && break
     sleep 1
     [ "$i" -lt 60 ] || explain mbongo-provider
   done
+  systemctl restart mbongo-provider-console
   echo "the provider is running: http://127.0.0.1:8760"
+  echo "its console: http://127.0.0.1:$CONSOLE_PORT, with the key in $ETC/console.key"
+  grep -q '"account"' "$BASE/consumers.json" || echo "nobody is accepted yet: use allow"
 }
 
 command=${1:-}
@@ -202,12 +278,20 @@ model) [ $# = 4 ] || die "usage: $0 model <engine dir> <model file> <sha256> <mo
 configure) [ $# -ge 3 ] || die "usage: $0 configure <node rpc> <node rest> --dev|--genesis <file>"; configure "$@" ;;
 detect) detect ;;
 start) start ;;
-stop) systemctl disable --now mbongo-provider mbongo-model ;;
+stop) systemctl disable --now mbongo-provider-console mbongo-provider mbongo-model ;;
+allow) [ $# -ge 2 ] || die "usage: $0 allow <account> <name> [limit=value ...]"; consumers allow "$@" ;;
+revoke) [ $# = 1 ] || die "usage: $0 revoke <account>"; consumers revoke "$1" ;;
+consumers) consumers list ;;
+uninstall) uninstall ;;
 status) systemctl --no-pager --lines=5 status $UNITS || true ;;
 calibrate)
   # shellcheck disable=SC1091
   . "$ETC/model.env"
-  as_provider "$BASE/bin/node" "$BASE/bin/calibrate.mjs" "$SOCKET" "$MODEL_ID"
+  as_provider "$BASE/bin/node" "$BASE/bin/calibrate.mjs" "$SOCKET" "$MODEL_ID" "$MODEL_SHA256" >"$BASE/host/calibration.next"
+  chown mbongo-console "$BASE/host/calibration.next"
+  chmod 0640 "$BASE/host/calibration.next"
+  mv "$BASE/host/calibration.next" "$BASE/host/calibration.json"
+  cat "$BASE/host/calibration.json"
   ;;
-*) die "usage: $0 install|model|configure|detect|start|stop|status|calibrate" ;;
+*) die "usage: $0 install|model|configure|allow|revoke|consumers|detect|start|stop|status|calibrate|uninstall" ;;
 esac
