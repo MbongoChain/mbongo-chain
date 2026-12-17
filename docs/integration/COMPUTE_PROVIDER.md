@@ -3,6 +3,9 @@
 You run jobs for consumers you know. `provider_service` takes a job, starts **your** program for it, and anchors a
 signed receipt for the result.
 
+> **Tested on 2026-12-17:** the isolated set-up by CI, on Ubuntu 24.04, with these same commands, and by hand under [WSL2](#on-wsl2) on the private
+> network. The local test on Windows 11, without isolation. Not yet tried: a provider on another person's computer.
+
 There are two ways to start:
 
 - **[Serve a model on Linux](#serve-a-model-on-linux):** an isolated provider, ready to answer for others once its operator and its consumers agree.
@@ -105,7 +108,7 @@ matter here: through them, an ordinary account of the same WSL can read Windows 
 | Windows | Whoever controls your Windows session controls this provider, keys included. It is not isolated from Windows, only jobs are isolated from it |
 | It runs while | Windows runs and WSL is up. Nothing starts it after a Windows restart |
 
-To serve another machine, add [a TLS server in front](#before-serving-another-machine). **Synthetic and non-sensitive requests only, for
+To serve another machine, add [a TLS server in front](#before-serving-another-machine). The whole path for a provider of the private network, with what each side does: [first external provider](FIRST_EXTERNAL_PROVIDER.md). **Synthetic and non-sensitive requests only, for
 now: you can read every conversation.**
 
 ## Run any program, for a local test

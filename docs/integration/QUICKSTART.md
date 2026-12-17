@@ -2,6 +2,9 @@
 
 From nothing to a verified compute receipt, on your own machine. No access to any network is needed.
 
+> **Tested on Windows 11, in Git Bash, on 2026-12-16:** steps 2 to 5, with programs already built and other ports.
+> **Not yet followed from start to finish on Linux or macOS.** CI builds and tests the same programs on Linux.
+
 **You need** Git, Rust 1.85 or later, Node.js 20.19 or later, and what RocksDB needs to build (a C++ compiler and
 `libclang`). The first build takes several minutes. The commands are for Bash; on Windows, use Git Bash.
 
