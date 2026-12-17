@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canonical } from "../../mbongo-chat/canonical.mjs";
 import { createCompute } from "../../mbongo-chat/compute.mjs";
+import { conforming } from "../../mbongo-chat/test/schema.mjs";
 
 const [programs, work, executor, sha256, only] = process.argv.slice(2);
 // The dev network, unless these two name another one.
@@ -20,8 +21,8 @@ const compute = createCompute({
   model: { id: "qwen3-4b-instruct-2507-q4_k_m", sha256 }, work_dir: requests, timeout_secs: 240,
 });
 const engine = () => execFileSync("systemctl", ["show", "-p", "MainPID", "--value", "mbongo-model"], { encoding: "utf8" }).trim();
-async function ask(content, maxTokens = 60) {
-  const r = await compute.infer({ messages: [{ role: "user", content }], maxTokens, temperatureMilli: 0, topPMilli: 1000, seed: 1 });
+async function ask(content, maxTokens = 60, responseSchema = undefined) {
+  const r = await compute.infer({ messages: [{ role: "user", content }], maxTokens, temperatureMilli: 0, topPMilli: 1000, seed: 1, responseSchema });
   assert.equal(r.mbongo.status, "verified");
   assert.equal(r.mbongo.checks.length, 5);
   console.log(`verified: task ${r.mbongo.task.height}, receipt ${r.mbongo.receipt.height}, ${r.mbongo.duration_ms} ms, model ${r.mbongo.inference_ms} ms, ${r.usage.prompt_tokens}+${r.usage.completion_tokens} tokens: ${JSON.stringify(r.content.slice(0, 90))}`);
@@ -42,6 +43,20 @@ assert.match(answers[0].content, /Ottawa/);
 assert.match(answers[3].content, /144/);
 assert.equal(engine(), loaded, "the model was loaded again");
 console.log(`${questions.length} requests, one engine process`);
+
+// With a schema, the answer is JSON of that schema, and not a <think> block that the engine keeps apart from an empty text.
+const object = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+const structured = [
+  ["Give me a fictional city with its population.", object({ city: { type: "string" }, population: { type: "integer" } })],
+  ["Name three primary colours.", object({ colours: { type: "array", items: { type: "string" }, minItems: 3, maxItems: 3 } })],
+  ["Is the sea salty? Say how sure you are.", object({ answer: { type: "boolean" }, certainty: { type: "string", enum: ["low", "medium", "high"] } })],
+];
+for (const [question, schema] of structured) {
+  const r = await ask(question, 80, JSON.stringify(schema));
+  assert.equal(r.finishReason, "stop");
+  conforming(schema, r.content);
+}
+console.log(`${structured.length} answers with a schema: each is JSON, and conforms to it`);
 
 // The engine dies while it answers. The request still ends with a verified answer.
 const interrupted = ask("Count from one to thirty in words.", 120);

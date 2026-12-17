@@ -159,4 +159,4 @@ A job runs at least once: your program may run twice for one task, and one recei
 - **No payment.** Receipts carry no price, and no balance moves for the work.
 - **No discovery and no scheduling.** Consumers must know you.
 - **One runner for AI models:** [`runner.mjs`](../../mbongo-chat/runner.mjs), for a server with an OpenAI-style interface. Only llama.cpp with
-  Qwen3-4B was tested. The CV workflow uses another program: [AI inference](AI_INFERENCE.md).
+  Qwen3-4B was tested. What llama.cpp alone needs is sent only to a server that says it is llama.cpp. The CV workflow uses another program: [AI inference](AI_INFERENCE.md).
