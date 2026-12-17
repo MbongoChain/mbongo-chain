@@ -76,7 +76,7 @@ A transfer is 154 bytes today, 64 of them the signature. A receipt, without meta
 
 | Surface | Today | Decision |
 |---|---|---|
-| **Private channel** (consumer to provider or verifier, through a gateway) | **X25519MLKEM768 only, both ends** (section 11) | Done, on the owner's approval of C7 for this channel alone. Its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
+| **Private channel** (consumer to provider or verifier, through a gateway) | **X25519MLKEM768 only, both ends** (section 11) | Implemented in its own pull request, not merged, on the owner's approval of C7 for this channel alone. Its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
 | Provider TLS endpoints (P3-C) | The same | The same change, in the same decision |
 | Forwarding between nodes | TLS 1.3, mutual, `ring` | Public transactions: less urgent. With the same provider, at no extra cost |
 | P2P (libp2p Noise) | X25519 | Public chain data. Last |
@@ -193,15 +193,15 @@ Sizes from section 2. Exposure: how long a quantum attacker would have.
 
 **Proposal for the RFC, to weigh rather than to adopt here:** hashed addresses with a stable account id; ML-DSA-44 or 65 with a new key per transaction; `all_of` with Ed25519 during a transition; a recovery root under SLH-DSA and another lattice parameter, registered at creation; native ML-DSA with recorded rotation for executors and verifiers; SLH-DSA for the authority and checkpoints. **All of it in the first public format,** since no account has value yet.
 
-## 11. The post-quantum channel, done
+## 11. The post-quantum channel, implemented and not merged
 
-On 2026-12-17 the owner approved C7 for the private channel only. The channel now offers X25519MLKEM768 and nothing else, at both ends, and refuses classical peers at the handshake. Its authentication stays classical: the certificate and the statement are ECDSA and Ed25519. **This protects recordings, not identities.** Results are in the transport's pull request.
+On 2026-12-17 the owner approved C7 for the private channel only. In its pull request, not merged, the channel offers X25519MLKEM768 and nothing else, at both ends, and refuses classical peers at the handshake. Its authentication stays classical: the certificate and the statement are ECDSA and Ed25519. **This protects recordings, not identities.** Results are in the transport's pull request.
 
 ## 12. The order of work
 
 The foundations fix it, and this document changes only its first step's urgency:
 
-1. **Done for the private channel** (section 11). Provider endpoints and forwarding would follow by the same decision, each approved on its own.
+1. **Implemented for the private channel, not merged** (section 11). Provider endpoints and forwarding would follow by the same decision, each approved on its own.
 2. Finish what is open: #303 and amendment #304 (RFC 0007), the storage schema they bring, and the RFC 0006 implementation. **Then lock protocol v0.5** and the RPC that goes with it, as the baseline.
 3. The RFC for tagged keys and signatures (C1 to C5, C8, C9), with vectors before code, against v0.5. **Sections 8 to 10 are its starting material:** the scheme registry, activation by height, stable account ids, hashed addresses, per-transaction keys, recovery roots and checkpoints.
 4. Measurements on the producer's class of hardware (C6), with the sizes of section 3.
