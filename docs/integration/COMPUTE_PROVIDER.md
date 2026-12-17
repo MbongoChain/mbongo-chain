@@ -68,7 +68,8 @@ list for every request, so a change needs no restart.
 | `max_wall_ms`, `max_memory_mib`, `max_input_bytes`, `max_output_bytes` | The largest job. Yours if you do not say |
 | A list that cannot be read | Everyone is refused, and nothing new runs |
 
-`provider_service` is the only program here that takes tasks. A task that someone only puts on the chain in your name never runs.
+`provider_service` is the only program here that takes tasks. Do not run `mvp_service serve` with the same key: it belongs to the CV workflow, and has no such
+list. A task that someone only puts on the chain in your name never runs.
 
 ### What you declare
 
