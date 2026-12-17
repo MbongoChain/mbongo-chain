@@ -8,8 +8,30 @@ A node serves two interfaces, both on loopback by default: JSON-RPC at `http://1
 
 ## TypeScript SDK
 
-The version that works with this node is **0.3.0, in [`sdk/typescript`](../../sdk/typescript/README.md)**. Build it with
-`npm ci && npm run build`. It is not on npm: the published 0.2.0 is for an older protocol.
+The version that works with this node is **0.3.0, in [`sdk/typescript`](../../sdk/typescript/README.md)**. Install it from the
+repository. This is the only supported way today:
+
+```bash
+cd mbongo-chain/sdk/typescript
+npm ci && npm run build
+npm pack --pack-destination /path/to/your-project
+cd /path/to/your-project
+npm install ./mbongo-sdk-0.3.0.tgz
+```
+
+Your project must use ES modules (`"type": "module"`) and Node.js 20.19 or later. Then `import { MbongoClient } from "@mbongo/sdk"`.
+
+> **Do not use `npm install @mbongo/sdk`.** It installs 0.2.0, made for an older protocol. It can seem to work, because it
+> still reads blocks, but it cannot check which network it reads, and the node refuses what it signs.
+
+0.3.0 is not published yet. Before it can be:
+
+| Needed | State |
+|---|---|
+| The surface it targets, protocol v0.5, is settled | Not locked yet. Whether to publish before the lock is the owner's decision |
+| The gates of the [release runbook](../runbooks/RELEASE.md), section 7, on the commit to release | To run at that time. The package's own tests and its consumer test already run in CI |
+| The runbook is up to date | Its version examples still name earlier releases |
+| A `sdk-typescript-v0.3.0` tag, then the approval of the `npm-production` environment | Not created. **Pushing that tag starts the release** |
 
 | You want | Use |
 |---|---|

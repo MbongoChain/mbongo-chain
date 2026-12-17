@@ -32,6 +32,8 @@ const phases = [
       "CI/CD and infrastructure automation",
       "Private network on separate machines: first run on December 15, 2026",
       "Verification receipts for off-chain compute",
+      "Private alpha of Mbongo Compute, December 17, 2026: an isolated provider runs a real open model on a processor",
+      "Mbongo Chat for invited testers: every answer comes with a verified receipt",
       "Deterministic replay harness",
       "Read-only Explorer for blocks, transactions, compute tasks and receipts",
       "TypeScript SDK",
@@ -59,7 +61,7 @@ const phases = [
     items: [
       "Full acceptance of the private network",
       "Published node binaries, with instructions",
-      "Compute with clients and providers run by different people",
+      "A first compute provider run by someone else. Nobody is admitted yet",
       "A public test network, if and when these are done",
     ],
   },

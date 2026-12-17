@@ -36,8 +36,20 @@ The provider sees your input in clear. Neither the input nor the result goes on 
 
 ## Two machines
 
-`job_client` and `provider_service` are made for it, and CI tests the path between two isolated networks on one host.
-**It has not been run between two physical machines.**
+**The [AI workflow](AI_INFERENCE.md) ran between two physical machines on 2026-12-16,** on the project's private network. One machine asked for
+the extraction of a synthetic CV and checked the result against its own node. The model ran on the other, and only there.
+
+| | |
+|---|---|
+| Task | `e0f0b20d022e49224a806c2b041b84eb7682c33437373fc7fd6ebb4f498bc68c`, block 11636 |
+| Receipt | Block 11653. Receipt, result and schema verified by the consumer |
+| Time | 93.4 s for the consumer, of which 75.1 s for the model, on CPU |
+| Nodes | The producer and both followers hold the same blocks 11636 and 11653 |
+
+Both machines shared one Internet connection, and reached each other through a temporary, restricted SSH tunnel, since removed.
+
+`job_client` and `provider_service` are made for two machines too, and CI tests that path between two isolated networks on one host.
+**That pair has not been run between two physical machines.**
 
 `provider_service` listens on loopback only. Its operator puts a TLS 1.3 server in front of it
 ([reference](../runbooks/PROVIDER_TLS_REFERENCE_LINUX.md)), and gives you a certificate and this file:

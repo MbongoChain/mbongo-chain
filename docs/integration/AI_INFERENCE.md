@@ -4,6 +4,9 @@ One workflow is supported: **the text of a CV in, a structured profile out,** wi
 extraction, not a chat application, and no other model can be chosen. Use synthetic data only: the provider reads the
 text in clear.
 
+> **Tested on Windows 11 on 2026-12-16,** with the model already downloaded. Not yet followed from start to finish on Linux.
+> There is a pinned runtime for Windows and for Ubuntu, x86-64 only.
+
 ## What you need
 
 A computer with about 6 GB of free memory and 3 GB of disk. With 6 cores, one document takes about a minute.
