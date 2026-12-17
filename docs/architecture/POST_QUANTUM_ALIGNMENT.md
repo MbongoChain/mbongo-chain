@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | **PROPOSED, NON-NORMATIVE** (2026-12-17). Changes no format, no consensus rule and no dependency. Authorizes no implementation |
 | **Builds on** | [`POST_QUANTUM_ARCHITECTURE_FOUNDATIONS.md`](POST_QUANTUM_ARCHITECTURE_FOUNDATIONS.md) (its constraints C1 to C9 and its order of work), research issue #248 |
-| **Adds** | Measurements of the NIST standards on one computer, what they mean for this chain, the place of confidential compute, and a decision for each surface |
+| **Adds** | Measurements of the NIST standards on one computer, what they mean for this chain, the place of confidential compute, a decision for each surface; then (amended the same day) lessons from Solana, Bitcoin and Binance, crypto agility by design, and keeping public keys out of sight |
 
 > **Nothing in MbongoChain is quantum-resistant today.** Ed25519 and X25519 are everywhere, as the foundations say. The current contracts stay in force until migrations are accepted and implemented.
 
@@ -76,7 +76,7 @@ A transfer is 154 bytes today, 64 of them the signature. A receipt, without meta
 
 | Surface | Today | Decision |
 |---|---|---|
-| **Private channel** (consumer to provider or verifier, through a gateway) | TLS 1.3, X25519, `ring` | **First to move.** X25519MLKEM768 costs 1.2 KB each way and no time. It needs `rustls` with `aws-lc-rs`: the dependency decision that C7 reserves, which needs its own approval. Once taken, the channel requires the hybrid group, and its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
+| **Private channel** (consumer to provider or verifier, through a gateway) | **X25519MLKEM768 only, both ends** (section 11) | Done, on the owner's approval of C7 for this channel alone. Its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
 | Provider TLS endpoints (P3-C) | The same | The same change, in the same decision |
 | Forwarding between nodes | TLS 1.3, mutual, `ring` | Public transactions: less urgent. With the same provider, at no extra cost |
 | P2P (libp2p Noise) | X25519 | Public chain data. Last |
@@ -119,13 +119,91 @@ A transfer is 154 bytes today, 64 of them the signature. A receipt, without meta
 - **Malleability:** the transaction hash covers the signature, so the scheme must be strongly unforgeable, or the hash must leave the signature out (#248 §4).
 - **Size limits:** the frame, the block and the forwarding limit, measured again with these sizes.
 
-## 7. The order of work
+## 7. What other chains are doing, and what transfers
+
+Read on 2026-12-17. **The Solana Foundation's post of that day could not be read here** (the site refused automated reading): what is said of it comes from press reports, and its proposals were read at their source.
+
+| | What | Status | Fits MbongoChain? |
+|---|---|---|---|
+| **Solana, SIMD-0759** "Typed Transaction Signers" ([PR](https://github.com/solana-foundation/solana-improvement-documents/pull/759)) | A new transaction version in which **each signature carries a scheme byte**: Ed25519 `0x00` (65 B), ML-DSA-44 `0x01` (1 + 1,312 + 2,420 B). Each scheme has its own activation gate; an unknown or inactive one fails before execution. The address of a post-quantum signer is a hash of a domain, the scheme and the key. Users opt in **by moving funds**; existing accounts are not migrated | Merged as *Idea*, 17 December | **Yes, the pattern:** a scheme tag on every signature, an activation gate per scheme, an address that is a hash of (domain, scheme, key). Not the rest: several addresses for one key, and a fee that charges ML-DSA like Ed25519 although a reviewer measured it at twice the cost in one library |
+| **Solana, SIMD-0772** "Post Quantum Consensus Safety" ([PR](https://github.com/solana-foundation/solana-improvement-documents/pull/772)) | Validators register an ML-DSA-44 key, then sign a **separate** post-quantum finality vote after the classical one, with a context string. It attests that the chain agrees, **not that transactions were authorized**. Reviewers asked for a proof of possession at registration | Draft, in review | **The idea of a post-quantum checkpoint beside the classical chain.** Its quorum rules are for many validators; MbongoChain has one authority |
+| Solana's plan (press: [crypto-economy](https://crypto-economy.com/solana-accelerates-its-post-quantum-upgrade-to-feb-2027/), [Solana Compass](https://solanacompass.com/news/solana-targets-post-quantum-asset-security-on-mainnet-by-march-31-2027)) | Recovery keys under several schemes, registered as a 32-byte Merkle root, derived from the existing seed; ML-DSA-44 on mainnet in the first quarter of 2027 | Announced | **Yes: precommitted recovery keys as a Merkle root,** cheap now and decisive later |
+| **Bitcoin, BIP-360** "Pay-to-Merkle-Root" ([BIP](https://raw.githubusercontent.com/bitcoin/bips/master/bip-0360.mediawiki)) | An output that commits to a Merkle root of scripts, with no public key: protects against **long exposure**, not against the seconds a transaction waits | Draft | **The principle,** for an account model: see section 9 |
+| **Bitcoin, BIP-361** "Post Quantum Migration and Legacy Signature Sunset" ([BIP](https://raw.githubusercontent.com/bitcoin/bips/master/bip-0361.mediawiki)) | Phases: no new funds to vulnerable outputs, then legacy spends must also pass a "rescue" proof. Freezing was removed in April 2026 | Draft, disputed | **A warning:** retiring a scheme from an existing ledger is the hardest part, and politically. Migrating before there is a ledger to migrate is far cheaper |
+| **Binance**, cold wallets ([roadmap](https://www.binance.com/en/blog/security/768346706624897972)) | Each address used once, by the end of March 2027, where a chain's addresses hide the key. It says itself that this is mitigation, not post-quantum security | Under way | **The limit it states applies here:** MbongoChain's addresses do not hide keys |
+
+**The lesson that matters most here:** the expensive part elsewhere is migrating accounts that already exist. **MbongoChain has no token, no wallet and no public ledger yet** (the wallet is deferred until a post-quantum architecture exists). Everything below can be in its first public format, instead of being migrated into it.
+
+## 8. Cryptographic agility by design
+
+[NIST CSWP 39-upd1](https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final) (final, 29 June 2026) defines crypto agility as being able to replace and adapt algorithms while preserving security and operations. It names the risks: negotiation that an attacker can steer, long-lived signatures, size growth, and resources (the hardest). It says nothing about blockchains. For a chain, agility must not become negotiation: **every node must accept exactly the same signatures at the same height.**
+
+| Requirement | Proposal for the RFC | CSWP 39 |
+|---|---|---|
+| **A stable abstraction** | One entry point, `verify(scheme, key, domain, message, signature)`, in `mbongo-core`, used by consensus and off-chain alike. A **closed table** compiled into the node, not plugins: a scheme exists only if the code of that version has it | §4, crypto APIs and providers |
+| **Versioned identifiers, canonical encodings** | A one-byte scheme identifier from one registry (the keystore already reserves `ml-dsa-44/65/87`, `slh-dsa-sha2-128s`, `hybrid-ed25519+ml-dsa-65`). Fixed sizes per scheme, so no length field and one encoding per signature. The scheme is **inside the signed bytes**, in the domain: a signature cannot be read as another scheme's | §3.1, identifiers; §6.2, no fixed sizes |
+| **Activation and retirement by consensus** | Per scheme, in the chain's own configuration: an activation height, a height after which new signatures are refused, and none after which old ones stop verifying. Part of the genesis or of a protocol version, so of the chain id: **a node with another table is on another chain**, and an operator cannot switch one on alone | §3.2, transitions; §5.2, machine-readable policy |
+| **Hybrid, with a stated policy** | An account's policy is `one(scheme)` or `all_of(a, b)`: both signatures required. **Never `any_of`:** that is only as strong as the weaker | §3.2.4, hybrids |
+| **Rotation, revocation, recovery** | A stable account id, separate from its key (section 9). A transaction that replaces the key commitment, signed by the current key; a recovery key that can do the same after a delay that the owner can cancel | §3.2, key expiry and revocation |
+| **Emergency retirement** | A scheme can be refused from a height, by a protocol version that nodes adopt. With one authority today, this is that authority's decision, and must say so. It cannot be a remote switch: that would be a key able to stop all accounts | §3.2.1 |
+| **Old signatures, checkpoints** | Once Ed25519 breaks, old block signatures prove nothing. Blocks are chained by BLAKE3, so **one post-quantum signature on a recent block hash** (SLH-DSA, by the authority, per release) authenticates the whole history behind it. A new node checks the chain of hashes up to it, not each old signature | §5.1, documents already signed |
+| **Mixed versions** | Unknown scheme: the transaction is invalid, as is any not yet active. A scheme is activated only at a height after the release that knows it | §3.2 |
+| **No downgrade** | No negotiation in consensus at all. An account whose policy names a post-quantum scheme refuses an Ed25519 signature, whatever the sender offers. Transport channels name their channel in a signed statement, as the private channel does | §3.2.3, integrity of negotiation |
+| **Resources per scheme** | A size and a verification weight per scheme, from measurements (section 2), counted against a block budget; sizes checked **before** verifying; SLH-DSA weighted for its slow verification. Mempool and forwarding check the scheme's size first | §6.1, resources |
+| **Tests** | Vectors per scheme in Rust and the SDK; on a dev chain, a scheme activated, used, then retired, the history checked again; and the same run replayed from a checkpoint | §6.5, tier 3, tested practices |
+
+**What may differ between operators:** only what is outside consensus. Transport channels are agile by negotiation within a signed policy (TLS 1.3, X25519MLKEM768 only on the private channel). Consensus is not.
+
+## 9. Keeping public keys out of sight
+
+**Today every MbongoChain account exposes its key for ever:** the address *is* the Ed25519 key, the worst case of Bitcoin's P2PK. Minimizing exposure buys time against a quantum computer. **It is not post-quantum security:** a key revealed to spend can still be attacked while the transaction waits, and a revealed Ed25519 key can be broken later.
+
+| Measure | What it protects | Cost here | Fits the account model? |
+|---|---|---|---|
+| **Address = hash of (domain, scheme, key)** | The key is unknown until the account first signs | A hash per verification. Measured: 6 µs for SHA-256 of an ML-DSA-44 key; BLAKE3 in Rust is of the same order (82 µs in a JavaScript library, an upper bound) | Yes, and it keeps state keys at 32 bytes (C3). Balances and nonces stay under the address |
+| **A stable account id, separate from the signing key** | Rotation without moving funds, losing history or changing what receipts name | 32 bytes of state per account | **Yes, and it is the base of the rest.** The id is the hash of the first commitment |
+| **A new signing key for each transaction**, the next one committed in the current one | **Each key is seen once:** only while its transaction waits, never again | +32 bytes per transaction for the next commitment. Keys from one seed and the nonce: measured, **the same seed gives the same ML-DSA-44 key** (OpenSSL 3.5.5, FIPS 204 key generation from a 32-byte seed) | **Yes, and better than in Bitcoin:** the nonce already numbers the keys, and the chain refuses an old nonce, so the wallet keeps no state of its own. A transaction that never lands is sent again with the same key, which is safe for ML-DSA (stateless) and would not be for a one-time scheme such as Winternitz |
+| **One-time receiving addresses** | Who receives | A new account each time | Poor: an account carries state. Not needed if keys are hidden until spending |
+| **Precommitted post-quantum recovery keys** | Accounts if their main scheme breaks without warning | 32 bytes: a Merkle root over keys of several schemes. Measured: a proof for 65,536 keys is 512 bytes and verifies in 71 µs | **Yes, from the first public version:** a root registered at creation costs nothing later. Used once, after a delay the owner can cancel |
+| **Merkle commitments to many keys** (XMSS-like) | Many one-time keys under one root | Statefulness: SP 800-208 says such schemes are "not suitable for general use" | Only through the nonce, as above. **Not with one-time signatures** |
+| **Zero-knowledge proof of the seed** | Accounts whose key already leaked, if the seed is still secret | One published prototype: about 55 s to prove, 1.7 MB of proof, 1.8 s to verify ([bitcoin-dev](https://groups.google.com/g/bitcoindev/c/Q06piCEJhkI)) | **Only as a rescue,** never routine. Avoidable: no legacy accounts need it if the format comes before mainnet |
+| **Exposure in transit** | Keys while a transaction is forwarded and gossiped | Forwarding is TLS (classical today, hybrid on approval); gossip and blocks are public | The window is the time to a block: one second here. Seconds of exposure, not years |
+
+**Risks that stay**
+
+- **Keys already disclosed:** every account of today's test networks. They migrate or are abandoned. There is no value on them.
+- **Reuse:** a wallet that does not rotate is back to permanent exposure. Rotation must be the default, not an option.
+- **Recovery keys** are exposed when used: each is used once.
+- **Extended public keys:** a key from which others are derived publicly exposes them all. With seed-derived ML-DSA keys there is none to publish, and none must be invented.
+- **Service identities do not fit this.** An executor or a verifier signs many receipts and reports under one known key, and receipts must be checkable for years. **They need native post-quantum signatures** (ML-DSA, with rotation recorded on the chain), not hiding.
+- **Receipts last longest.** A receipt must name its signature's scheme and key epoch, so that it can be checked after a rotation or a retirement.
+
+## 10. The alternatives, compared
+
+Sizes from section 2. Exposure: how long a quantum attacker would have.
+
+| Account design | Signature data per transfer | Key exposed | If Ed25519 breaks | If ML-DSA breaks | Migration | For the user |
+|---|---|---|---|---|---|---|
+| **Today:** address = Ed25519 key | 64 B | Always | **Lost** | — | — | Simple |
+| Hashed address, Ed25519 kept | 64 + 32 B | From the first spend | Lost after first spend | — | Format change | Simple |
+| Hashed address, ML-DSA-44, one key | 2,420 + 1,312 B | From the first spend | Safe | Lost after first spend | Format change | Simple |
+| **Hashed address, ML-DSA-44, new key per transaction, recovery root** | 2,420 + 1,312 + 32 B | Seconds, once per key | Safe | **Recovery under another scheme** | Format change before mainnet | One seed, as today |
+| The same, hybrid `all_of(Ed25519, ML-DSA-44)` | + 64 + 32 B | Seconds | Safe | Safe while Ed25519 holds | Format change | One seed |
+| SLH-DSA-128s accounts | 7,856 + 32 B | From the first spend | Safe | Safe | Format change | 0.87 s to sign: poor |
+
+**Proposal for the RFC, to weigh rather than to adopt here:** hashed addresses with a stable account id; ML-DSA-44 or 65 with a new key per transaction; `all_of` with Ed25519 during a transition; a recovery root under SLH-DSA and another lattice parameter, registered at creation; native ML-DSA with recorded rotation for executors and verifiers; SLH-DSA for the authority and checkpoints. **All of it in the first public format,** since no account has value yet.
+
+## 11. The post-quantum channel, done
+
+On 2026-12-17 the owner approved C7 for the private channel only. The channel now offers X25519MLKEM768 and nothing else, at both ends, and refuses classical peers at the handshake. Its authentication stays classical: the certificate and the statement are ECDSA and Ed25519. **This protects recordings, not identities.** Results are in the transport's pull request.
+
+## 12. The order of work
 
 The foundations fix it, and this document changes only its first step's urgency:
 
-1. **Now, needing only a dependency decision:** hybrid ML-KEM for the private channel and the provider endpoints (C7). No format or consensus change. **Recommended first,** because it is the only exposure that is active.
+1. **Done for the private channel** (section 11). Provider endpoints and forwarding would follow by the same decision, each approved on its own.
 2. Finish what is open: #303 and amendment #304 (RFC 0007), the storage schema they bring, and the RFC 0006 implementation. **Then lock protocol v0.5** and the RPC that goes with it, as the baseline.
-3. The RFC for tagged keys and signatures (C1 to C5, C8, C9), with vectors before code, against v0.5.
+3. The RFC for tagged keys and signatures (C1 to C5, C8, C9), with vectors before code, against v0.5. **Sections 8 to 10 are its starting material:** the scheme registry, activation by height, stable account ids, hashed addresses, per-transaction keys, recovery roots and checkpoints.
 4. Measurements on the producer's class of hardware (C6), with the sizes of section 3.
 5. Implementation behind the accepted RFC, then a lock, then the wallet (S2).
 
