@@ -14,6 +14,7 @@ const store = {
   set(name, value) { try { sessionStorage.setItem(name, JSON.stringify(value)); } catch { /* the conversation still works */ } },
 };
 let key = store.get("key", "");
+let status = null; // the gateway's last word on this user, the node and the providers
 let conversations = store.get("conversations", []);
 let current = null; // a conversation
 let active = null; // { conversation, entry, controller, started }
@@ -62,11 +63,13 @@ function markdown(text) {
 }
 
 // ---- one answer
+const on = (e) => (e.provider ? ` on ${e.provider}` : "");
 const PROGRESS = {
   sending: () => "Sending the request",
-  queued: () => "Waiting for its turn",
+  queued: (e) => `Waiting for its turn${on(e)}`,
+  failed_over: (e) => `${e.provider} did not answer. Trying another provider`,
   submitting: () => "Submitting the task to the chain",
-  running: (e) => `Task in block ${e.task.height}. The model is answering`,
+  running: (e) => `Task in block ${e.task.height}. The model is answering${on(e)}`,
   verifying: () => "Checking the receipt",
 };
 const progress = (entry) => `${(PROGRESS[entry.status] ?? PROGRESS.sending)(entry)}… ${Math.round((Date.now() - entry.started) / 1000)} s`;
@@ -84,7 +87,9 @@ function receipt(m) {
       ...row("Task", m.evidence.task_id ?? "None", true),
       ...row("Task recorded", block(m.evidence.task)),
       ...row("Receipt recorded", block(m.evidence.receipt)),
-      ...row("Provider", m.evidence.executor, true),
+      ...(m.evidence.provider ? row("Provider", m.evidence.provider) : []),
+      ...row("Its account", m.evidence.executor, true),
+      ...(m.evidence.attempts?.length ? row("Tried before", m.evidence.attempts.map((a) => `${a.provider}: ${a.code.replaceAll("_", " ")}`).join("; ")) : []),
       ...(verified ? [
         ...row("Checked", el("ul", {}, ...m.evidence.checks.map((c) => el("li", {}, c)))),
         ...row("Not proven", "That the answer is right, or which model wrote it: the provider declares its model and its time."),
@@ -155,7 +160,7 @@ async function ask() {
     const response = await api("/v1/chat/completions", {
       method: "POST",
       signal: active.controller.signal,
-      body: JSON.stringify({ model: $("model").value, stream: true, messages: [{ role: "system", content: SYSTEM }, ...history.map(({ role, content }) => ({ role, content }))] }),
+      body: JSON.stringify({ model: $("model").value, provider: $("provider").value, stream: true, messages: [{ role: "system", content: SYSTEM }, ...history.map(({ role, content }) => ({ role, content }))] }),
     });
     if (!response.ok) {
       const { error } = await response.json();
@@ -182,9 +187,11 @@ async function ask() {
     $("announce").textContent = entry.error;
   } finally {
     active = null;
-    save();
-    render();
-    refresh();
+    if (key) { // not after signing out
+      save();
+      render();
+      refresh();
+    }
   }
 }
 
@@ -209,27 +216,82 @@ $("menu").addEventListener("click", () => menu(!$("app").classList.contains("ope
 setInterval(() => { const p = $("progress"); if (p && active?.conversation === current) p.textContent = progress(active.entry); }, 1000);
 
 // ---- the state of the network, and the access key
+const STATES = {
+  READY: "Available", BUSY: "Available, busy now", MODEL_UNAVAILABLE: "Its model is not ready", CHAIN_UNAVAILABLE: "Its node does not answer",
+  REFUSED: "Refuses this gateway", UNREACHABLE: "Cannot be reached",
+};
+const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(0)} GiB`;
+/** What a provider says, and what the gateway saw for itself: never mixed. */
+function providerCard(p) {
+  const c = p.declared?.claims, m = p.measured;
+  const row = (name, value) => [el("dt", {}, name), el("dd", {}, value)];
+  return el("article", {},
+    el("h3", {}, el("span", { className: p.available ? "ok" : "error" }, p.available ? "● " : "▲ "), p.name),
+    el("p", {}, `${STATES[p.state] ?? p.state}${p.queue ? `. ${p.queue} of ${p.queue_limit} places in its queue are taken` : ""}`),
+    el("h4", {}, "Measured by this gateway"),
+    m ? el("dl", {}, ...row("Answer", `${seconds(m["commercial.latency_ms"])} for a test question, from here`), ...row("Receipts", `${m.receipts_verified} of ${m.jobs.length} verified`),
+      ...row("Answers", `${m.expected_answers} of ${m.jobs.length} as expected`), ...row("Measured on", new Date(m.issued_at * 1000).toLocaleString()))
+      : el("p", {}, "Not measured yet, or too long ago."),
+    el("h4", {}, "Declared by the provider, not verified"),
+    c ? el("dl", {}, ...row("Isolation", c["x.mbongo.isolation"] === "ENFORCED" ? "Says jobs are isolated" : "NONE: for tests by its own operator only"),
+      ...(c["x.mbongo.cpu"] ? row("Processor", c["x.mbongo.cpu"]) : []), ...(c["hardware.memory_bytes"] ? row("Memory", gib(c["hardware.memory_bytes"])) : []),
+      ...(c["x.mbongo.gpu"] ? row("GPU", c["x.mbongo.gpu"] === "none" ? "None" : `${c["x.mbongo.gpu"]}, ${gib(c["x.mbongo.gpu_memory_bytes"])}, not used`) : []),
+      ...(c["x.mbongo.writing_millitokens_per_second"] ? row("Speed", `${(c["x.mbongo.writing_millitokens_per_second"] / 1000).toFixed(1)} tokens per second`) : []))
+      : el("p", {}, "Nothing: it does not answer."));
+}
 async function refresh() {
   const label = $("network");
   let text = "The gateway cannot be reached", up = false;
   try {
-    const status = await (await api("/v1/mbongo/status")).json();
-    up = status.node && status.provider;
-    text = !status.node ? "The node is not ready" : !status.provider ? "The provider is unavailable" : `Ready · block ${status.height}`;
+    const response = await api("/v1/mbongo/status");
+    if (response.status === 401) return signOut("This key is no longer valid.");
+    status = await response.json();
+    const ready = status.providers.filter((p) => p.available).length;
+    up = status.node && ready > 0;
+    text = !status.node ? "The node is not ready" : `${ready} of ${status.providers.length} ${status.providers.length === 1 ? "provider" : "providers"} available · block ${status.height}`;
+    $("user").textContent = status.user;
+    $("quota").textContent = `${status.requests_today} of ${status.requests_per_day} requests today`;
+    $("providers").replaceChildren(...status.providers.map(providerCard));
+    const options = [["auto", "Automatic"], ...status.providers.map((p) => [p.name, p.available ? p.name : `${p.name} (unavailable)`])];
+    const select = $("provider"), chosen = select.value || "auto";
+    if ([...select.options].map((o) => o.text).join() !== options.map((o) => o[1]).join()) {
+      select.replaceChildren(...options.map(([value, name]) => el("option", { value }, name)));
+      select.value = options.some((o) => o[0] === chosen) ? chosen : "auto";
+    }
   } catch { /* said above */ }
   label.classList.toggle("down", !up);
   if (label.textContent !== text) label.textContent = text;
 }
+$("network").addEventListener("click", () => {
+  const show = $("providers").hidden;
+  $("providers").hidden = !show;
+  $("network").setAttribute("aria-expanded", String(show));
+});
+/** The next person at this tab starts with nothing of this one's. */
+function signOut(message = "") {
+  active?.controller.abort();
+  try { sessionStorage.clear(); } catch { /* nothing was kept */ }
+  key = "";
+  conversations = [];
+  current = null;
+  $("messages").replaceChildren();
+  $("conversations").replaceChildren();
+  $("prompt").value = "";
+  $("key-error").textContent = message;
+  enter();
+}
+$("sign-out").addEventListener("click", () => signOut());
 setInterval(() => { if (!$("app").hidden && !document.hidden) refresh(); }, 15_000);
 
 async function enter() {
-  if (!key) { $("sign-in").hidden = false; return $("key").focus(); }
+  if (!key) { $("app").hidden = true; $("sign-in").hidden = false; return $("key").focus(); }
   let response;
   try { response = await api("/v1/models"); } catch { response = null; }
+  if (response?.status === 401) return signOut("This key is not valid.");
   if (!response?.ok) {
     $("app").hidden = true;
     $("sign-in").hidden = false;
-    if (key) $("key-error").textContent = response ? "This key is not valid." : "The gateway cannot be reached.";
+    $("key-error").textContent = "The gateway cannot be reached.";
     $("key").focus();
     return;
   }

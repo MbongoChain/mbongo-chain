@@ -1,6 +1,6 @@
 // The inference gateway: an OpenAI-style API and the Mbongo Chat page, on loopback, in front of Mbongo Compute.
-// No dependency, no CORS, one key for everything but the page's own files.
-import { createHash, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+// No dependency, no CORS, a key for each user on everything but the page's own files. No conversation is kept here.
+import { randomInt, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { ComputeError } from "./compute.mjs";
@@ -8,14 +8,13 @@ import { chatInput, LIMITS } from "./job.mjs";
 
 const BODY_BYTES = 32_768;
 const MESSAGES = 64;
-const QUEUE = 4; // the running request and three behind it
 const ROLES = ["system", "user", "assistant"];
 const FIELDS = [
-  "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "response_format", "n", "user",
+  "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "response_format", "n", "user", "provider",
 ];
 const HTTP_STATUS = {
   invalid_request: 400, unauthorized: 401, forbidden: 403, not_found: 404, method_not_allowed: 405, request_too_large: 413,
-  busy: 429, inference_failed: 502, receipt_verification_failed: 502, node_unavailable: 503, provider_unavailable: 503, timeout: 504,
+  busy: 429, quota_exceeded: 429, inference_failed: 502, provider_refused: 502, receipt_verification_failed: 502, node_unavailable: 503, provider_unavailable: 503, timeout: 504,
 };
 const PAGE = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -32,14 +31,16 @@ const SECURITY = {
 };
 
 const bad = (message) => new ComputeError("invalid_request", message);
-const digest = (text) => createHash("sha256").update(text).digest();
 
 /** An OpenAI chat request, checked and bounded. Anything it cannot honour is refused, never ignored. */
-export function parseRequest(body, model) {
+export function parseRequest(body, models) {
   if (body === null || typeof body !== "object" || Array.isArray(body)) throw bad("The body must be a JSON object.");
   const unknown = Object.keys(body).find((k) => !FIELDS.includes(k));
   if (unknown) throw bad(`Not supported: ${unknown.slice(0, 40)}.`);
-  if (body.model !== model.id) throw new ComputeError("not_found", "This model is not available.");
+  const model = models.find((m) => m.id === body.model);
+  if (!model) throw new ComputeError("not_found", "This model is not available.");
+  const provider = body.provider ?? "auto";
+  if (typeof provider !== "string") throw bad("provider must be the name of a provider, or auto.");
   if ((body.n ?? 1) !== 1) throw bad("n must be 1.");
 
   if (!Array.isArray(body.messages) || body.messages.length === 0) throw bad("messages must be a list with at least one message.");
@@ -73,6 +74,8 @@ export function parseRequest(body, model) {
   if (body.stream !== undefined && typeof body.stream !== "boolean") throw bad("stream must be true or false.");
 
   return {
+    model,
+    provider: provider === "auto" ? null : provider,
     stream: body.stream === true,
     messages,
     maxTokens: integer("max_tokens", body.max_completion_tokens ?? body.max_tokens ?? LIMITS.maxTokens, 1, LIMITS.maxTokens),
@@ -83,34 +86,26 @@ export function parseRequest(body, model) {
   };
 }
 
-export function createGateway({ compute, model, apiKey, port }) {
-  const keyDigest = digest(apiKey);
+export function createGateway({ pool, node, users, models, port }) {
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   const files = Object.fromEntries(Object.entries(PAGE).map(([route, [name, type]]) => [route, { type, body: readFileSync(new URL(`public/${name}`, import.meta.url)) }]));
-  const waiting = [];
-  let running = false;
+  const active = new Map(); // user → requests waiting or running
 
-  // One at a time: the model server has one slot, and the consumer's account signs one task at a time.
-  function next() {
-    if (running || waiting.length === 0) return;
-    running = true;
-    const { start } = waiting.shift();
-    start().finally(() => { running = false; next(); });
-  }
-  /** `gone` is aborted when the caller leaves. Before its turn, the request is dropped. After, it cannot be: see README.md. */
-  function enqueue(run, gone, onStatus) {
-    if (waiting.length + (running ? 1 : 0) >= QUEUE) throw new ComputeError("busy", "Too many requests at once. Try again shortly.");
-    return new Promise((resolve, reject) => {
-      const entry = { start: () => run().then(resolve, reject) };
-      waiting.push(entry);
-      gone.addEventListener("abort", () => {
-        const at = waiting.indexOf(entry);
-        if (at >= 0) waiting.splice(at, 1);
-        reject(new ComputeError("cancelled", "The request was cancelled."));
-      });
-      onStatus({ status: "queued" });
-      next();
-    });
+  /** One request, within its user's share of the queues and of the day. */
+  async function infer(user, request, gone, onStatus) {
+    if (request.provider !== null && user.providers && !user.providers.includes(request.provider)) throw new ComputeError("not_found", "This provider is not available to you.");
+    const now = active.get(user.name) ?? 0;
+    if (now >= user.max_waiting) throw new ComputeError("busy", `You have ${now} requests waiting already. Try again when one ends.`);
+    if (!users.take(user)) throw new ComputeError("quota_exceeded", `You have used your ${user.requests_per_day} requests of today. The count starts again at midnight UTC.`);
+    active.set(user.name, now + 1);
+    try {
+      return await pool.infer(user, request, gone, onStatus);
+    } catch (error) {
+      // Nothing reached a provider: it does not count.
+      const submitted = error.evidence?.task_id || error.attempts?.some((t) => t.task_id);
+      if (!submitted && error.code !== "cancelled") users.take(user, -1);
+      throw error;
+    } finally { active.set(user.name, active.get(user.name) - 1); }
   }
 
   const send = (res, status, value) => {
@@ -127,7 +122,7 @@ export function createGateway({ compute, model, apiKey, port }) {
         param: null,
         code: known ? error.code : "internal_error",
       },
-      ...(error?.evidence && { mbongo: { status: "not_verified", ...error.evidence } }),
+      ...((error?.evidence || error?.attempts) && { mbongo: { status: "not_verified", ...error.evidence, ...(error.attempts && { attempts: error.attempts }) } }),
     };
   };
 
@@ -149,15 +144,15 @@ export function createGateway({ compute, model, apiKey, port }) {
     });
   }
 
-  async function complete(req, res) {
+  async function complete(req, res, user) {
     if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) throw bad("The content type must be application/json.");
-    const request = parseRequest(await body(req), model);
+    const request = parseRequest(await body(req), models);
     const left = new AbortController();
     res.on("close", () => { if (!res.writableEnded) left.abort(); });
-    const base = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model: model.id };
+    const base = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model: request.model.id };
 
     if (!request.stream) {
-      const r = await enqueue(() => compute.infer(request), left.signal, () => {});
+      const r = await infer(user, request, left.signal, () => {});
       return send(res, 200, {
         ...base,
         object: "chat.completion",
@@ -176,7 +171,7 @@ export function createGateway({ compute, model, apiKey, port }) {
     };
     const beat = setInterval(() => { if (res.headersSent && !res.destroyed) res.write(": waiting\n\n"); }, 10_000);
     try {
-      const r = await enqueue(() => compute.infer(request, onStatus), left.signal, onStatus);
+      const r = await infer(user, request, left.signal, onStatus);
       chunk({ role: "assistant", content: r.content }, null, { status: "verified" });
       chunk({}, r.finishReason, { ...r.mbongo, usage: r.usage });
     } catch (error) {
@@ -202,18 +197,25 @@ export function createGateway({ compute, model, apiKey, port }) {
       return res.end(files[route].body);
     }
     const given = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
-    if (!timingSafeEqual(digest(given), keyDigest)) throw new ComputeError("unauthorized", "A valid access key is required.");
+    const user = given && users.find(given);
+    if (!user) throw new ComputeError("unauthorized", "A valid access key is required.");
     switch (route) {
       case "/v1/models":
         only("GET");
-        return send(res, 200, { object: "list", data: [{ id: model.id, object: "model", created: 0, owned_by: "provider", mbongo: { name: model.name, file_sha256: model.sha256, identity: "declared by the provider, not verified" } }] });
+        return send(res, 200, {
+          object: "list",
+          data: models.map((model) => ({ id: model.id, object: "model", created: 0, owned_by: "provider", mbongo: { name: model.name, file_sha256: model.sha256, identity: "declared by the provider, not verified" } })),
+        });
       case "/v1/chat/completions":
         only("POST");
-        return complete(req, res);
+        return complete(req, res, user);
       case "/v1/mbongo/status": {
         only("GET");
-        const { node, provider, height } = await compute.available();
-        return send(res, 200, { node, provider, height, queue: waiting.length + (running ? 1 : 0), queue_limit: QUEUE });
+        const [{ ready, height }, providers] = await Promise.all([node.status(), pool.providers(user)]);
+        return send(res, 200, {
+          user: user.name, requests_today: users.used(user), requests_per_day: user.requests_per_day,
+          waiting: active.get(user.name) ?? 0, max_waiting: user.max_waiting, node: ready, height, providers,
+        });
       }
       default:
         throw new ComputeError("not_found", "No such route.");

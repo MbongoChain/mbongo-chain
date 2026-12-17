@@ -24,7 +24,8 @@
       <div class="brand">Mbongo Chat <span>Private preview</span></div>
       <button id="new" type="button">New conversation</button>
       <ul id="conversations"></ul>
-      <p class="note">Conversations stay in this browser tab, and are lost when it closes.</p>
+      <p class="note">Conversations stay in this browser tab, and are lost when it closes or when you sign out.</p>
+      <div class="user-box"><p><b id="user"></b><span id="quota"></span></p><button id="sign-out" type="button">Sign out</button></div>
     </nav>
 
     <section id="chat" aria-label="Conversation">
@@ -32,15 +33,18 @@
         <button id="menu" type="button" aria-expanded="false" aria-controls="side">Conversations</button>
         <label for="model">Model</label>
         <select id="model"></select>
-        <span id="network" role="status"></span>
+        <label for="provider">Provider</label>
+        <select id="provider"></select>
+        <button id="network" type="button" aria-expanded="false" aria-controls="providers"></button>
       </header>
+      <section id="providers" aria-label="Providers" hidden></section>
       <div id="messages" tabindex="-1"></div>
       <form id="composer">
         <label for="prompt" class="hidden">Message</label>
         <textarea id="prompt" rows="1" placeholder="Write a message" maxlength="6000"></textarea>
         <button id="send" class="primary">Send</button>
         <button id="cancel" type="button" hidden>Stop waiting</button>
-        <p>Synthetic, non-sensitive text only. The operator of this gateway and the provider can read every conversation. Answers can be wrong.</p>
+        <p>Synthetic, non-sensitive text only. The operator of this gateway, and the provider that answers, can read every conversation. Answers can be wrong.</p>
       </form>
     </section>
   </div>

@@ -1,23 +1,35 @@
-// The HTTP side, with a stand-in for Mbongo Compute.
+// The HTTP side, with a stand-in for each provider.
 import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 import { ComputeError } from "../compute.mjs";
 import { createGateway } from "../gateway.mjs";
+import { createPool } from "../providers.mjs";
+import { createUsers } from "../users.mjs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const KEY = "test-key";
 const model = { id: "m", name: "M", sha256: "ab".repeat(32) };
 const done = { content: "hello", finishReason: "stop", usage: { prompt_tokens: 2, completion_tokens: 1 }, mbongo: { status: "verified", task_id: "0x01" } };
-let gateway, port, calls, behave;
+let gateway, port, calls, behave, users, dir;
+const entry = { name: "One", executor: "0x01", url: "http://127.0.0.1:1", client_key_file: "k" };
+const told = { eligible: true, declaration: { claims: { "availability.state": "READY", "x.mbongo.models": [`m@${model.sha256}`] } } };
 
 before(async () => {
-  const compute = {
-    available: async () => ({ node: true, provider: false, height: 7 }),
+  const compute = () => ({
+    declaration: async () => told,
     infer: (request, onStatus) => { calls.push(request); return behave(request, onStatus); },
-  };
+  });
+  dir = mkdtempSync(path.join(os.tmpdir(), "mbongo-chat-test-"));
+  users = createUsers(dir);
+  users.add("Ada", { requests_per_day: 1000, max_waiting: 10 }, KEY);
+  const pool = createPool({ entries: () => [entry], compute, models: [model] });
+  const node = { status: async () => ({ ready: true, height: 7 }) };
   // The port is part of the check on Host, so it is chosen first.
   port = await new Promise((r) => { const s = http.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-  gateway = createGateway({ compute, model, apiKey: KEY, port });
+  gateway = createGateway({ pool, node, users, models: [model], port });
   await new Promise((r) => gateway.listen(port, "127.0.0.1", r));
 });
 after(() => { gateway.close(); gateway.closeAllConnections(); });
@@ -53,11 +65,13 @@ test("another host name or origin is refused", async () => {
   assert.equal((await ask({}, { headers: { origin: "https://evil.example" } })).status, 403);
   assert.equal((await ask({}, { headers: { origin: `http://127.0.0.1:${port}` } })).status, 200);
 });
-test("models and status", async () => {
+test("models and status, after one answered request", async () => {
   const [m] = (await request("/v1/models")).json().data;
   assert.equal(m.id, "m");
   assert.match(m.mbongo.identity, /not verified/);
-  assert.deepEqual((await request("/v1/mbongo/status")).json(), { node: true, provider: false, height: 7, queue: 0, queue_limit: 4 });
+  const { providers: [one], ...status } = (await request("/v1/mbongo/status")).json();
+  assert.deepEqual(status, { user: "Ada", requests_today: 1, requests_per_day: 1000, waiting: 0, max_waiting: 10, node: true, height: 7 });
+  assert.deepEqual([one.name, one.state, one.available, one.queue, one.declared.evidence, one.measured], ["One", "READY", true, 0, "CLAIM", null]);
 });
 test("an answer has the OpenAI shape and its evidence", async () => {
   const answer = (await ask({ max_tokens: 5, temperature: 0, seed: 3 })).json();
@@ -103,7 +117,7 @@ test("each failure has its status, and an unverified answer is never sent", asyn
     const r = await ask();
     assert.equal(r.status, status);
     assert.equal(r.json().error.code, code);
-    assert.deepEqual(r.json().mbongo, { status: "not_verified", task_id: "0x02" });
+    assert.deepEqual([r.json().mbongo.status, r.json().mbongo.task_id], ["not_verified", "0x02"]);
     const streamed = (await ask({ stream: true })).text;
     assert.match(streamed, new RegExp(`"code":"${code}"`));
     assert.doesNotMatch(streamed, /"content"/);
@@ -114,7 +128,8 @@ test("one request runs at a time, three wait, and the next is refused", async ()
   let together = 0, most = 0;
   behave = () => { most = Math.max(most, ++together); return new Promise((r) => finish.push(() => { together--; r(done); })); };
   const waiting = [ask(), ask(), ask(), ask()];
-  while ((await request("/v1/mbongo/status")).json().queue < 4);
+  const queued = async () => (await request("/v1/mbongo/status")).json().providers[0].queue;
+  while ((await queued()) < 4);
   const fifth = await ask();
   assert.equal(fifth.status, 429);
   assert.equal(fifth.headers["retry-after"], "30");
@@ -131,7 +146,8 @@ test("a caller that leaves before its turn is dropped, and after it frees the ca
     req.end(JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }));
     return req;
   };
-  const queue = async (n) => { while ((await request("/v1/mbongo/status")).json().queue !== n); };
+  const queued = async () => (await request("/v1/mbongo/status")).json().providers[0].queue;
+  const queue = async (n) => { while ((await queued()) !== n); };
   const first = leave();
   await queue(1);
   const second = leave();
@@ -140,8 +156,52 @@ test("a caller that leaves before its turn is dropped, and after it frees the ca
   await queue(1);
   first.destroy();
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await request("/v1/mbongo/status")).json().queue, 1, "the running task keeps its place");
+  assert.equal(await queued(), 1, "the running task keeps its place");
   finish();
   await queue(0);
   assert.equal(calls.length, 1);
+});
+
+test("each user has a key, and one that is removed stops working at once", async () => {
+  const key = users.add("Grace");
+  const status = (await request("/v1/mbongo/status", { key })).json();
+  assert.deepEqual([status.user, status.requests_per_day], ["Grace", 100]);
+  assert.equal((await ask({}, { key })).status, 200);
+  assert.equal((await request("/v1/mbongo/status", { key })).json().requests_today, 1);
+  users.remove("Grace");
+  assert.equal((await ask({}, { key })).status, 401);
+  assert.equal((await ask()).status, 200, "another user is not affected");
+  assert.ok(!readFileSync(path.join(dir, "users.json"), "utf8").includes(KEY), "a key is kept in clear");
+});
+test("a user's requests of the day end, and what reached no provider does not count", async () => {
+  const key = users.add("Linus", { requests_per_day: 2 });
+  behave = async () => { throw new ComputeError("provider_unavailable", "away", { task_id: null }); };
+  for (let i = 0; i < 3; i++) assert.equal((await ask({}, { key })).status, 503);
+  behave = async () => done;
+  assert.deepEqual([(await ask({}, { key })).status, (await ask({}, { key })).status], [200, 200]);
+  const third = await ask({}, { key });
+  assert.deepEqual([third.status, third.json().error.code], [429, "quota_exceeded"]);
+  assert.equal((await ask()).status, 200, "another user is not affected");
+  users.remove("Linus");
+});
+test("one user cannot fill the queue", async () => {
+  const key = users.add("Edsger", { max_waiting: 2 });
+  const finish = [];
+  behave = () => new Promise((r) => finish.push(() => r(done)));
+  const first = [ask({}, { key }), ask({}, { key })];
+  while ((await request("/v1/mbongo/status", { key })).json().waiting < 2);
+  const third = await ask({}, { key });
+  assert.deepEqual([third.status, third.json().error.code], [429, "busy"]);
+  const other = ask();
+  for (let i = 0; i < 3; i++) { while (!finish[i]) await new Promise((r) => setTimeout(r, 5)); finish[i](); }
+  assert.deepEqual((await Promise.all([...first, other])).map((r) => r.status), [200, 200, 200]);
+  users.remove("Edsger");
+});
+test("a user sees and uses only the providers they were given", async () => {
+  const key = users.add("Alan", { providers: ["Another"] });
+  assert.deepEqual((await request("/v1/mbongo/status", { key })).json().providers, []);
+  assert.equal((await ask({ provider: "One" }, { key })).status, 404);
+  assert.equal((await ask({}, { key })).status, 503);
+  assert.equal(calls.length, 0);
+  users.remove("Alan");
 });
