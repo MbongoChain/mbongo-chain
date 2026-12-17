@@ -680,6 +680,12 @@ jobs:
         run: npm test
         working-directory: sdk/typescript
 
+      # Mbongo Chat uses the SDK built above. No model and no node: both are
+      # replaced by stand-ins.
+      - name: Mbongo Chat tests
+        run: npm test
+        working-directory: mbongo-chat
+
       # mbongo-job:v1 vectors, recomputed independently of the Rust code.
       - name: Job contract vectors
         run: node --test scripts/job-vectors.test.mjs

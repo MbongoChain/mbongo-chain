@@ -16,6 +16,7 @@ Guides for people who integrate with MbongoChain without working on the blockcha
 | Read the chain from your code | [API and SDK](API_AND_SDK.md) |
 | Send work to a compute provider | [Compute consumer](COMPUTE_CONSUMER.md) |
 | Run work for others | [Compute provider](COMPUTE_PROVIDER.md) |
+| Chat with a model on your own machine, with a receipt for each answer. **Private preview** | [Mbongo Chat](../../mbongo-chat/README.md) |
 | Run the supported AI workflow | [AI inference](AI_INFERENCE.md) |
 | Check a receipt yourself | [Verify a receipt](VERIFY_RECEIPTS.md) |
 | Call the AI workflow from your own application | [External application](EXTERNAL_APPLICATION.md) |

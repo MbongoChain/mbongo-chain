@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mbongo Chat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2316a34a'/%3E%3Cpath d='M8 23V9l8 8 8-8v14' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main id="sign-in" hidden>
+    <form id="key-form">
+      <h1>Mbongo Chat</h1>
+      <p>Private preview by Mbongo Labs. Enter the access key of this installation.</p>
+      <label for="key">Access key</label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false" required>
+      <p id="key-error" class="error" role="alert"></p>
+      <button class="primary">Open</button>
+    </form>
+  </main>
+
+  <div id="app" hidden>
+    <nav id="side" aria-label="Conversations">
+      <div class="brand">Mbongo Chat <span>Private preview</span></div>
+      <button id="new" type="button">New conversation</button>
+      <ul id="conversations"></ul>
+      <p class="note">Conversations stay in this browser tab, and are lost when it closes.</p>
+    </nav>
+
+    <section id="chat" aria-label="Conversation">
+      <header>
+        <button id="menu" type="button" aria-expanded="false" aria-controls="side">Conversations</button>
+        <label for="model">Model</label>
+        <select id="model"></select>
+        <span id="network" role="status"></span>
+      </header>
+      <div id="messages" tabindex="-1"></div>
+      <form id="composer">
+        <label for="prompt" class="hidden">Message</label>
+        <textarea id="prompt" rows="1" placeholder="Write a message" maxlength="6000"></textarea>
+        <button id="send" class="primary">Send</button>
+        <button id="cancel" type="button" hidden>Stop waiting</button>
+        <p>Do not enter personal or confidential data: the provider reads messages in clear. Answers can be wrong.</p>
+      </form>
+    </section>
+  </div>
+  <p id="announce" class="hidden" role="status"></p>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
