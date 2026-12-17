@@ -2,9 +2,8 @@
 // on its own, from the blocks of the consumer's node. This side is a CONSUMER: it knows nothing about the model server.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   MbongoClient, assertReceiptBoundToTask, computeTaskId, computeTasksInBlock, receiptsInBlock, verifyReceiptSignature,
@@ -98,10 +97,15 @@ export function createNode(config) {
   };
 }
 
-/** Runs job_client. Resolves with its exit code and what it printed, and never rejects. */
-function jobClient(config, args) {
+/**
+ * Runs job_client. Resolves with its exit code and what it printed, and never rejects. `job` goes through a pipe: a
+ * question in an argument is seen by every account of the machine, and one in a file can outlive the request.
+ */
+function jobClient(config, args, job) {
   const provider = config.endpoint_file ? ["--provider-endpoint", config.endpoint_file] : ["--provider", config.provider_url, "--executor", config.executor.replace(/^0x/, "")];
-  const child = spawn(config.job_client, [...(config.genesis ? ["--genesis", config.genesis] : ["--dev"]), ...provider, "--key-file", config.client_key_file, ...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawn(config.job_client, [...(config.genesis ? ["--genesis", config.genesis] : ["--dev"]), ...provider, "--key-file", config.client_key_file, ...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  child.stdin.on("error", () => {}); // it ended first: its exit code says why
+  child.stdin.end(job && JSON.stringify({ job_spec: job.spec.toString("hex"), input: job.input.toString("hex") }));
   let stdout = "", stderr = "";
   child.stdout.on("data", (d) => { stdout += d; });
   child.stderr.on("data", (d) => { stderr += d; });
@@ -165,70 +169,62 @@ export function createCompute(config) {
     const input = Buffer.from(chatInput(request.messages, randomBytes(32).toString("hex")));
     const commitment = inputCommitment(input);
     const found = { next: (await client.getBlockHeight()) + 1n };
-    const dir = mkdtempSync(path.join(config.work_dir, "request-"));
+    onStatus({ status: "submitting" });
+    const job = jobClient(config, [
+      "--rpc-url", config.rpc_url, "--rest-url", config.rest_url,
+      "--stdin", "--timeout-secs", String(config.timeout_secs),
+    ], { spec, input });
+    let result, gone = 0, left = false, running = false;
+    job.ended.then((r) => { result = r; });
+    const watch = elsewhere ? setInterval(async () => {
+      gone = (await declaration([model]))?.eligible ? 0 : gone + 1;
+      if (gone >= PROBES && !result) { left = true; job.kill(); }
+    }, PROBE_MS) : null;
     try {
-      writeFileSync(path.join(dir, "job.json"), spec, { mode: 0o600 });
-      writeFileSync(path.join(dir, "input.json"), input, { mode: 0o600 });
-      onStatus({ status: "submitting" });
-      const job = jobClient(config, [
-        "--rpc-url", config.rpc_url, "--rest-url", config.rest_url,
-        "--job-spec", path.join(dir, "job.json"), "--input", path.join(dir, "input.json"),
-        "--timeout-secs", String(config.timeout_secs),
-      ]);
-      let result, gone = 0, left = false, running = false;
-      job.ended.then((r) => { result = r; });
-      const watch = elsewhere ? setInterval(async () => {
-        gone = (await declaration([model]))?.eligible ? 0 : gone + 1;
-        if (gone >= PROBES && !result) { left = true; job.kill(); }
-      }, PROBE_MS) : null;
-      try {
-        while (!result) {
-          await sleep(300);
-          try { await scan(found, commitment); } catch { /* job_client reports a node that stays away */ }
-          if (found.task && !running) {
-            running = true;
-            onStatus({ status: "running", ...evidence(found) });
-          }
+      while (!result) {
+        await sleep(300);
+        try { await scan(found, commitment); } catch { /* job_client reports a node that stays away */ }
+        if (found.task && !running) {
+          running = true;
+          onStatus({ status: "running", ...evidence(found) });
         }
-      } finally { clearInterval(watch); }
-      if (left) throw new ComputeError("provider_unavailable", "The provider stopped answering.", evidence(found));
-      if (result.exit !== 0) {
-        const error = classify(result.line);
-        error.evidence = evidence(found);
-        throw error;
       }
-      const { stdout } = result;
-
-      onStatus({ status: "verifying", ...evidence(found) });
-      const output = Buffer.from(JSON.parse(stdout).output, "hex");
-      try { await scan(found, commitment); } catch { throw new ComputeError("node_unavailable", "The node cannot be reached: the receipt was not verified.", evidence(found)); }
-      if (!found.task || !found.receipt) {
-        throw new ComputeError("receipt_verification_failed", "The answer is withheld, because its task or its receipt is not on the chain.", evidence(found));
-      }
-      let checks, answer;
-      try {
-        checks = verifyExecution({ task: found.task.value, receipt: found.receipt.value, executor, spec, input, output });
-        answer = readAnswer(output);
-      } catch (error) {
-        error.evidence = evidence(found);
-        throw error;
-      }
-      return {
-        content: answer.content,
-        finishReason: answer.finishReason,
-        usage: answer.usage,
-        mbongo: {
-          status: "verified",
-          ...evidence(found),
-          checks,
-          duration_ms: Math.round(performance.now() - started),
-          inference_ms: answer.inferenceMs,
-          model_identity: "declared by the provider, not verified",
-        },
-      };
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    } finally { clearInterval(watch); }
+    if (left) throw new ComputeError("provider_unavailable", "The provider stopped answering.", evidence(found));
+    if (result.exit !== 0) {
+      const error = classify(result.line);
+      error.evidence = evidence(found);
+      throw error;
     }
+    const { stdout } = result;
+
+    onStatus({ status: "verifying", ...evidence(found) });
+    const output = Buffer.from(JSON.parse(stdout).output, "hex");
+    try { await scan(found, commitment); } catch { throw new ComputeError("node_unavailable", "The node cannot be reached: the receipt was not verified.", evidence(found)); }
+    if (!found.task || !found.receipt) {
+      throw new ComputeError("receipt_verification_failed", "The answer is withheld, because its task or its receipt is not on the chain.", evidence(found));
+    }
+    let checks, answer;
+    try {
+      checks = verifyExecution({ task: found.task.value, receipt: found.receipt.value, executor, spec, input, output });
+      answer = readAnswer(output);
+    } catch (error) {
+      error.evidence = evidence(found);
+      throw error;
+    }
+    return {
+      content: answer.content,
+      finishReason: answer.finishReason,
+      usage: answer.usage,
+      mbongo: {
+        status: "verified",
+        ...evidence(found),
+        checks,
+        duration_ms: Math.round(performance.now() - started),
+        inference_ms: answer.inferenceMs,
+        model_identity: "declared by the provider, not verified",
+      },
+    };
   }
   return { node, declaration, infer };
 }

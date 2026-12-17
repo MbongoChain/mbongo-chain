@@ -1,23 +1,23 @@
 // The consumer's side of acceptance.sh: real requests, each receipt checked independently, then attacks from inside a job.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canonical } from "../../mbongo-chat/canonical.mjs";
 import { createCompute } from "../../mbongo-chat/compute.mjs";
+import { NOWHERE, search } from "./traces.mjs";
 
 const [programs, work, executor, sha256, only] = process.argv.slice(2);
 // The dev network, unless these two name another one.
 const { MBONGO_GENESIS: genesis = null, MBONGO_CHAIN_ID: chain = "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4" } = process.env;
-const requests = path.join(work, "requests");
-mkdirSync(requests, { recursive: true });
 const base = {
   rpc_url: "http://127.0.0.1:9944/rpc", rest_url: "http://127.0.0.1:8080", provider_url: "http://127.0.0.1:8760",
   client_key_file: path.join(work, "client.key"), job_client: path.join(programs, "job_client"), executor,
 };
 const compute = createCompute({
   ...base, chain_id: chain, genesis, explorer_url: null,
-  model: { id: "qwen3-4b-instruct-2507-q4_k_m", sha256 }, work_dir: requests, timeout_secs: 240,
+  model: { id: "qwen3-4b-instruct-2507-q4_k_m", sha256 }, timeout_secs: 240,
 });
 const engine = () => execFileSync("systemctl", ["show", "-p", "MainPID", "--value", "mbongo-model"], { encoding: "utf8" }).trim();
 async function ask(content, maxTokens = 60) {
@@ -51,6 +51,25 @@ console.log("engine killed during a request");
 await interrupted;
 assert.notEqual(engine(), loaded);
 console.log("the request was answered by the restarted engine");
+
+// A question is in no file, log, argument or environment variable of this computer, while it is answered and after.
+const canary = `canary-${randomBytes(12).toString("hex")}`;
+const traces = search(canary, ["/run/mbongo-model", ...["bin", "host", "keys", "state", "status", "work", "artifacts"].map((d) => `/srv/mbongo/${d}`)]);
+const planted = path.join(work, "planted");
+writeFileSync(planted, `xx${canary}xx`);
+assert.deepEqual(traces().files, [planted], "the search finds nothing at all");
+rmSync(planted);
+let answered = false, searches = 0;
+const asked = ask(`Repeat this, then count from one to fifteen in words: ${canary}`, 120).finally(() => { answered = true; });
+while (!answered) {
+  assert.deepEqual(traces(), NOWHERE, "a question was written while it was answered");
+  searches += 1;
+  await new Promise((r) => setTimeout(r, 200));
+}
+assert.ok((await asked).content.includes(canary), "the question did not reach the model");
+assert.deepEqual(traces(), NOWHERE, "a question was left behind");
+assert.ok(searches >= 5, `only ${searches} searches`);
+console.log(`a question, searched ${searches} times while it was answered and once after: in no file, argument, environment or log`);
 
 // From inside a job, with a connection to the engine: everything else a runner could try.
 function job(params, limits = { max_wall_ms: 60_000, max_memory_mib: 256 }) {

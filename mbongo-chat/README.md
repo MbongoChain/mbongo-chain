@@ -125,6 +125,8 @@ it starts them, but that is the provider checking itself: a consumer only has it
   runner. Add it with `admin.mjs`. It also runs under [WSL2](../docs/integration/COMPUTE_PROVIDER.md#on-wsl2).
 - **The gateway listens on loopback only.** To reach it from another computer, use an SSH tunnel, with an account for each person.
 - **Synthetic, non-sensitive text only.** No personal information, confidential document or recruitment data.
+- **The gateway writes no question and no answer to a file, an argument or a log.** They are in its memory while it answers, and memory can reach the disk through the
+  system's swap. Its operator can still read them.
 - **The operator of the gateway and the provider read conversations in clear.** The page says so before and during use. The provider's encrypted state keeps inputs for an hour and results for a day. The chain
   holds only hashes, and a random salt keeps short messages from being guessed from them.
 - **The page keeps the key and the conversations in the browser tab's storage,** until the tab closes.

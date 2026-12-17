@@ -19,10 +19,14 @@
 //! declaration, verifies it, and prints it with the decision of
 //! `provider-policy-v1` for the `--model` values given.
 //!
+//! `--stdin` takes the job spec and the input from standard input, as
+//! `{"job_spec": "<hex>", "input": "<hex>"}`, so that neither is in a file.
+//!
 //! Prints a JSON report and exits 0 on a verified result; exits 3 when the
 //! job failed or could not be verified, with the code on stderr. The key is
 //! read from a file, never the command line.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -35,6 +39,9 @@ use mbongo_compute::network::NetworkArgs;
 use mbongo_compute::provider::client::{run_job, ProviderClient, WaitPolicy};
 use mbongo_compute::provider::endpoint::ProviderEndpoint;
 use mbongo_core::Address;
+
+/// Largest job read from standard input.
+const MAX_STDIN_BYTES: u64 = 512 * 1024;
 
 #[derive(Parser)]
 #[command(name = "job_client", about = "Submit a generic job to one provider")]
@@ -50,16 +57,19 @@ struct Cli {
     #[arg(long, requires = "provider")]
     executor: Option<String>,
     /// Print the provider's verified declaration, and submit nothing.
-    #[arg(long, conflicts_with_all = ["job_spec", "input"])]
+    #[arg(long, conflicts_with_all = ["job_spec", "input", "stdin"])]
     declaration: bool,
+    /// Read the job spec and the input from standard input.
+    #[arg(long, conflicts_with_all = ["job_spec", "input"])]
+    stdin: bool,
     /// With `--declaration`: an acceptable model, `<id>@<SHA-256>`.
     #[arg(long, requires = "declaration")]
     model: Vec<String>,
     /// The canonical job spec.
-    #[arg(long, required_unless_present = "declaration")]
+    #[arg(long, required_unless_present_any = ["declaration", "stdin"])]
     job_spec: Option<PathBuf>,
     /// The input bytes.
-    #[arg(long, required_unless_present = "declaration")]
+    #[arg(long, required_unless_present_any = ["declaration", "stdin"])]
     input: Option<PathBuf>,
     /// File holding the client's key seed (64 hex characters).
     #[arg(long)]
@@ -76,6 +86,25 @@ struct Cli {
     /// The network the ComputeTask is signed for.
     #[command(flatten)]
     network: NetworkArgs,
+}
+
+/// The job, without a file that would hold it.
+fn from_stdin() -> Result<(Vec<u8>, Vec<u8>), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Job {
+        job_spec: String,
+        input: String,
+    }
+    let mut text = String::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("stdin: {}", e.kind()))?;
+    // No detail: an error must not quote the input.
+    let job: Job = serde_json::from_str(&text).map_err(|_| "stdin: not a job")?;
+    let bytes = |s: &str| hex::decode(s).map_err(|_| "stdin: not hex");
+    Ok((bytes(&job.job_spec)?, bytes(&job.input)?))
 }
 
 async fn run(cli: Cli) -> Result<String, String> {
@@ -117,7 +146,11 @@ async fn run(cli: Cli) -> Result<String, String> {
         let path = p.as_ref().ok_or("no job")?;
         std::fs::read(path).map_err(|e| format!("read: {}", e.kind()))
     };
-    let (job_spec, input) = (read(&cli.job_spec)?, read(&cli.input)?);
+    let (job_spec, input) = if cli.stdin {
+        from_stdin()?
+    } else {
+        (read(&cli.job_spec)?, read(&cli.input)?)
+    };
     let chain = RpcChainClient::new(cli.rpc_url, cli.rest_url);
     let wait = WaitPolicy {
         timeout,

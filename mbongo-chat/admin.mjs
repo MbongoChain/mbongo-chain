@@ -7,7 +7,7 @@
 //   node admin.mjs <directory> provider measure <name>
 //
 // `provider add` checks the provider's signed declaration, then runs three real jobs on it. It is not added if one fails.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { connection } from "./setup.mjs";
@@ -28,7 +28,6 @@ const printed = (m) => `answers in ${(m["commercial.latency_ms"] / 1000).toFixed
 
 async function checked(entry) {
   const { config, models, connect } = connection(dir);
-  mkdirSync(path.join(dir, "requests"), { recursive: true });
   const compute = connect(entry);
   if (!(await compute.node.status()).ready) stop(`the node at ${config.rpc_url} is not ready, or is on another network`);
   const told = await compute.declaration(models);
