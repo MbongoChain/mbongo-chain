@@ -35,6 +35,7 @@
 |---|---|
 | Model, engine, tokenizer, template, arguments and variables | `mbongo-replay-environment:v1`. A directory of weights has a digest too. The accelerator is the `instruction_profile` |
 | The runner, and what it adds to a request | `environment.runner` and `environment.request`. What llama.cpp is asked there is not asked of DeepInfer: its `request` is empty until someone shows what it needs |
+| Token probabilities | `environment.probabilities`. Absent, because nobody showed that its numbers repeat. If they are only close, it needs a format of its own, with its own rule: nothing of llama.cpp's is required of it |
 | Deterministic settings it must have | `replay::backend::DEEPINFER`: the two variables above, and no `min_p`, which it lacks |
 | What runs a job | The existing `RuntimeAdapter`, through an `mbongo-runner:v1` program that calls its Python library |
 | Whether it may give T2 | `Standing::Intended`: **the verifier answers `BACKEND_NOT_DEMONSTRATED`, whatever the environment says** |

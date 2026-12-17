@@ -76,5 +76,8 @@ It prints the report and exits 0, **whatever the outcome**: read `outcome`. It e
 | `CALLER_NOT_AUTHORIZED` | The verifier's operator must `allow` the account |
 | `EVIDENCE_REFUSED: TASK_NOT_ON_CHAIN` | Your node is on another network, or behind |
 | `DIFFERENT:engine.files_sha256` | The provider used another engine. Nothing is wrong with the answer, and you cannot check it |
+| `PROBABILITIES_DIFFER` | The text is the same, and not the numbers behind it: the answer was not made as the order says, or its probabilities were made up |
+| `PROBABILITIES_MISSING`, `PROBABILITIES_MALFORMED` | The order asks for them, and the signed answer has none that can be read |
+| `DIFFERENT:probabilities` | One side declares token probabilities and the other does not. Nothing is wrong with the answer. Bring both to the same version |
 | `DIFFERENT:runner.files_sha256`, `DIFFERENT:request` | The provider and the verifier have different versions of Mbongo Chat's runner. Nothing is wrong with the answer. Bring both to the same version |
 | `VERIFIER_NOT_REPRODUCIBLE` | The verifier's two answers differ. Look at its computer, not at the provider |

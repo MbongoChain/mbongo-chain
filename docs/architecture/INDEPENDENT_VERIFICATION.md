@@ -49,6 +49,7 @@ A verifier takes the order, the question and the answer, reads the task and its 
 | Context size, one request at a time, no GPU, no reuse of a previous prompt | `environment.arguments` |
 | **Runner:** its contract, and the digest of its own files | `environment.runner` |
 | What the runner adds to a request for this engine, by the engine's own names | `environment.request` |
+| **Whether the engine gives the same token probabilities each time,** and in which format they are bound | `environment.probabilities`, absent if nobody showed it |
 | Seed, temperature, `top_p`, `top_k`, `min_p`, penalties, the order of the samplers, length limit | The order's `params` |
 | Output format (JSON schema) | `params.response_schema` |
 | Messages, the whole conversation included | The input, committed to by the task |
@@ -65,10 +66,39 @@ Two sides with different runners, or different additions, get `INCOMPATIBLE_ENVI
 **`request` belongs to one engine.** Here it holds `reasoning_format: none` for an order with a schema, which keeps llama.cpp from answering with its reasoning only. The runner sends what the order's environment says,
 and the verifier compares it without knowing what it means. DeepInfer's is empty: nothing says that it knows this setting.
 
-**A change to `runner.mjs` or `canonical.mjs` is therefore another environment.** Put the result of `node mbongo-chat/environment.mjs runner mbongo-chat` in the reference, and correct the vector: a test fails until both are done.
+**A change to `runner.mjs`, `canonical.mjs` or `probabilities.mjs` is therefore another environment.** Put the result of `node mbongo-chat/environment.mjs runner mbongo-chat` in the reference, and correct the vector: a test fails until both are done.
 Then providers, verifiers and gateways change together. Until they have, answers are only signed, or `INCOMPATIBLE_ENVIRONMENT`.
 
 **Left out of the answer:** the time the model took. It was in the signed bytes, and made every answer unique. These answers show only the total time that the gateway measured.
+
+## Token probabilities
+
+**The same text can come from another computation.** With other kernels, the engine gave the same text for all 20 answers of a word or two, and for 3 to 5 of 20 longer ones. The text then shows nothing, and the numbers behind it do.
+So in an environment that declares `probabilities`, the signed answer also holds
+
+```json
+"probabilities": { "format": "mbongo-token-probabilities:v1", "sha256": "…" }
+```
+
+| | |
+|---|---|
+| What is hashed | One line of canonical JSON, then a record for each token |
+| The line | `format`; `job`, the digest of the order that the task on the chain holds; the SHA-256 of the `input` and of the `text`; the number of `tokens` |
+| A token | Its record, then those of the **five likeliest tokens** in its place, in the engine's order |
+| A record | The length of the token's bytes (4 bytes), those bytes, the natural logarithm of its probability (IEEE 754 binary64). Big-endian, `-0` written as `0`, nothing rounded |
+| Vector | [`token-probabilities-v1.json`](../../test-vectors/job/token-probabilities-v1.json), read by the runner's tests and by a second implementation in Rust. Read its decimals exactly: one bit off is another digest |
+
+- **It is bound to both sides.** To the signed result: it is inside the bytes that the receipt commits to, and covers the text. To the execution profile: it covers the order, which holds the environment, the model and the sampling. It serves for no other request.
+- **The verifier computes it again** with the rest of the answer, and compares. If only this part differs, the reason is `PROBABILITIES_DIFFER`, `PROBABILITIES_MISSING` or `PROBABILITIES_MALFORMED`, not `OUTPUT_DIFFERS`. All are a `MISMATCH`.
+- **If the verifier's own engine gives none,** the outcome is `UNAVAILABLE`. Nobody is accused.
+- **Why five others.** A model is often sure of a short answer. The number of the token alone, close to zero, was then the same under other kernels for the first token of 6 or 7 answers out of 20. With one rival token or more: none.
+
+**It is a capability that an engine declares, not a rule for all.** This format needs equal numbers, and [`replay/backend.rs`](../../crates/mbongo-compute/src/replay/backend.rs) lists the engines that were shown to give them: llama.cpp.
+An engine that declares none is compared on its answer alone. One that gives only close numbers needs another format, with a rule to compare them. A format nobody showed gives `PROBABILITIES_NOT_DEMONSTRATED`, and two sides that do not declare the same one give
+`DIFFERENT:probabilities`. Both are `INCOMPATIBLE_ENVIRONMENT`: nothing is computed and nobody is suspended.
+
+**What it does not show.** It is not attestation, nor a proof that the provider ran anything. Whoever has the numbers, from any run of the same request, can sign the right digest: a test does exactly that, and gets `REPRODUCED` with `original_execution: NOT_ESTABLISHED`.
+Two computations that give the same numbers are the same for this test.
 
 ## Another engine
 
@@ -94,8 +124,7 @@ It asks for replayable answers from the providers that declare the reference env
 
 ## Acceptance criteria
 
-> **These figures are from before the runner was named in the environment.** A request without a schema is the same as then. The acceptance in CI runs again with the present environment, and adds answers with a schema;
-> the comparison of 900 answers on six machines does not.
+> **V1 and V2 are from before the runner and the probabilities were in the environment.** Requests without a schema are the same as then. V4 to V11 were run again with the present one, and the next section compares the probabilities on other machines.
 
 Fixed before the work, in the proposal. Run on 2026-12-17, with llama.cpp b11669 and Qwen3-4B, on disposable GitHub machines and a laptop. Every comparison first checks how many items it has.
 
@@ -104,23 +133,38 @@ Fixed before the work, in the proposal. Run on 2026-12-17, with llama.cpp b11669
 | V1 | 150 of 150 identical, with restarts | **900 of 900:** 50 questions, three runs on each of six machines | Met |
 | V2 | The same on two processor makers, other thread counts | One digest on all six: AMD EPYC 7763 and 9V74, Intel Xeon 6975P-C, 1 to 4 threads | Met |
 | V3 | 20 answers **of the private network**, on another machine | 20 of 20 on each of three machines, **but the answers come from a local test chain** made on an Intel laptop | **Not met** |
-| V4 | Invented, other settings, stale: all `MISMATCH` | 8 of 8 false answers | Met |
-| V5 | Another model and another precision seen, over 20 questions each | Qwen2.5 1.5B: 20 seen. The same model in Q5_K_M: 18 seen, **2 gave the same bytes** | Met |
-| V6 | Another instruction set: incompatible if said, `MISMATCH` if hidden | Said: yes. Hidden: 15 of 20 seen, **5 gave the same bytes** | **Partly met** |
+| V4 | Invented, other settings, stale: all `MISMATCH` | 8 of 8 false answers. Right text with changed, missing or made-up probabilities: 9 of 9 | Met |
+| V5 | Another model and another precision seen, over 20 questions each | Qwen2.5 1.5B: 20 seen. The same model in Q5_K_M: 20 seen, 2 of them by their probabilities alone | Met |
+| V6 | Another instruction set: incompatible if said, `MISMATCH` if hidden | Said: yes. Hidden: 20 of 20 seen, 5 of them by their probabilities alone, and 10 of 10 answers of one to four tokens | Met, **except where the numbers are the same:** see below |
 | V7 | Any changed evidence refused, with the check's name, before computing | Ten cases, and nothing computed | Met |
-| V8 | Another build, instruction set or model at the verifier: never a match, never an accusation | Ten cases, the field named each time | Met |
+| V8 | Another build, instruction set or model at the verifier: never a match, never an accusation | Seventeen cases, the field named each time | Met |
 | V9 | Lies about time, tokens or hardware not shown as verified | Hardware: not seen, and not shown. Time: no longer signed. **Tokens: seen,** because they are in the signed bytes | Met, better than expected for tokens |
 | V10 | 200 honest answers, no `MISMATCH` | 200 of 200 reproduced | Met |
 | V11 | Provider suspended, answer marked, evidence that others can check again | Yes, and checked again from the evidence file alone | Met, by the same person |
 | V12 | Every existing test unchanged and passing | All pass. One existing assertion lists the gateway's status, and gained the new `verifier` field | Met, with that change |
 
-**V3** needs the private network, which the laptop could not reach that day. **V6** cannot be met as it was written: an answer that another computation also gives is the right answer, and nothing in it shows how it was made.
-One verification is therefore weak evidence about a provider's set-up, and many are strong. With 15 of 20 seen, four answers verified at random leave a hidden instruction set less than 1 % unseen.
+**V3** needs the private network, which the laptop could not reach that day. **V6** was partly met, 15 of 20, when only the text was compared.
 
 Also tested: a verifier or its engine killed while it computes (`UNAVAILABLE`, and both come back), a caller nobody accepted, a forged report, a report by another verifier or about another task.
 
 **Plaintext.** A question with a random mark was searched for, as text, hex and base64, in temporary files, both services' directories, the journal, and every process's arguments and environment: continuously while it was answered and
 while it was verified, and once after each. Nothing was found. Memory was not searched: the question is there while it is needed.
+
+### Probabilities under each set of kernels
+
+[`probabilities.mjs`](../../scripts/verification/probabilities.mjs): 40 requests, half of them answered in a word or two. The reference, twice and after a restart with other threads, then every other set of kernels of the official archive that the processor runs.
+
+Seven machines, five processors: Intel i7-8850H and Xeon 6975P-C, AMD EPYC 7763, 9V74 and 9V45. **The reference gave the same answers with the same numbers everywhere:** 840 answers to the 40 requests, one digest.
+
+| Kernels | Machines | Same text: longer answers, of 20 | Same text: short, of 20 | Same numbers, of 40 |
+|---|---|---|---|---|
+| `x64`, `sse42`, `sandybridge`, `ivybridge`, `piledriver` | 7 | 3 to 5 | 20 | **0** |
+| `skylakex`, `cannonlake`, `cascadelake`, `cooperlake`, `icelake`, `zen4` (AVX-512) | 5 | 4 | 20 | **0** |
+| `sapphirerapids` (AVX-512, AMX) | 3 | 3 | 20 | **0** |
+| `alderlake` (AVX2 with AVX-VNNI) | 4 | 20 | 20 | **40** |
+
+- **`alderlake` gives the same numbers as the reference,** so the same answers. A provider that hides it is not seen, and the client loses nothing.
+- **Every other set is seen on every request,** where the text alone showed none of the short answers. That is 2,720 answers, from 68 runs.
 
 ### What it costs
 
@@ -128,6 +172,9 @@ while it was verified, and once after each. Nothing was found. Memory was not se
 |---|---|---|
 | Laptop, Intel i7-8850H, 20 answers of up to 120 tokens | 17.3 s | 11.8 s |
 | GitHub, 4 virtual processors, 200 answers of up to 70 tokens | 7.6 s | 5.3 s |
+
+**The probabilities cost almost nothing.** The same 40 requests, twice with and twice without, on each of the seven machines: between 0.7 % less and 1.6 % more time, the same for the processor, and 5 to 8 MiB more memory in the engine, on 5,543. They change no text.
+The signed answer grows by about 130 bytes.
 
 Medians. A mismatch takes twice as long. The verifier needs about 3 GB of memory of its own, and the model file. Waiting for blocks is part of an answer's time, not of a verification's.
 
@@ -137,6 +184,7 @@ Medians. A mismatch takes twice as long. The verifier needs about 3 GB of memory
 - **The runner is measured when a service starts,** like the engine, and not again for each job. Node.js, which runs it, is not named: no difference between its versions was looked for.
 - **AVX2 only.** A provider or verifier without it cannot take part. One engine, one model, one request at a time.
 - **An answer that was not computed again is only signed.** Nothing follows for it from the others.
-- **A liar is not seen when another computation gives the same bytes.** The table above says how often.
+- **A computation that gives the same numbers is not seen,** nor is a provider that got them from somebody else's run.
+- **A character made of several tokens has one number:** this engine gives only that of its last token.
 - **Verifying costs as much as answering,** and twice that for a mismatch.
 - **The engine's own faults** are repeated faithfully, like the model's mistakes and any instruction hidden in the question.
