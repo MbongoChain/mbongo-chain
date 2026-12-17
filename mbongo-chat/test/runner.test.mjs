@@ -8,9 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { conforming } from "./schema.mjs";
 import { canonical } from "../canonical.mjs";
 import { chatInput, chatJob } from "../job.mjs";
-import { conforming } from "./schema.mjs";
 
 const MODEL = { id: "m", sha256: "ab".repeat(32) };
 const dir = mkdtempSync(path.join(os.tmpdir(), "runner-"));
