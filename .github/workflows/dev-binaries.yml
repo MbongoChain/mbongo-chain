@@ -1,12 +1,17 @@
 # Unpublished development binaries, protocol v0.4 (S3 C1).
 #
 # Manual dispatch only. It builds Linux x86_64 binaries in a container pinned
-# by digest, writes build metadata and SHA256SUMS, and keeps them as a
-# workflow artifact for 7 days. It creates no release, tag, package, npm
-# publication or attestation, and it is not a required check.
+# by digest, and a Windows x86_64 mbongo-node on a hosted Windows runner,
+# writes build metadata and SHA256SUMS, and keeps each as a workflow artifact
+# for 7 days. It creates no release, tag, package, npm publication or
+# attestation, and it is not a required check.
 #
-# The build itself is scripts/dev-binaries/build.sh, so a manual build in the
-# same image runs exactly what this workflow runs.
+# The Linux build itself is scripts/dev-binaries/build.sh, so a manual build in
+# the same image runs exactly what this workflow runs. The Windows build is
+# written out below, because it must also build commits that predate it.
+#
+# source_commit builds an earlier commit with this workflow: the jobs check out
+# that exact commit and refuse anything else. Empty means the dispatched commit.
 #
 # A single build establishes nothing about reproducibility.
 #
@@ -17,6 +22,11 @@ name: Development Binaries
 
 on:
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "Full 40-character commit SHA to build (empty: the dispatched commit)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -24,6 +34,9 @@ permissions:
 concurrency:
   group: dev-binaries-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
 
 jobs:
   linux-x86_64:
@@ -39,7 +52,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
+
+      - name: Confirm the source commit
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$PWD"
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "source_commit must be a full commit SHA"; exit 1; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$SOURCE_COMMIT" ] || { echo "checked out $head, expected $SOURCE_COMMIT"; exit 1; }
 
       # No rust-cache step: a build that is handed out never reads a shared cache.
       - name: Build binaries, metadata and checksums
@@ -50,7 +72,128 @@ jobs:
       - name: Keep the artifact for 7 days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dev-binaries-linux-x86_64-${{ github.sha }}
+          name: dev-binaries-linux-x86_64-${{ env.SOURCE_COMMIT }}
           path: dev-binaries
+          retention-days: 7
+          if-no-files-found: error
+
+  # mbongo-node only: the node is what a Windows operator runs (OPERATOR_GUIDE
+  # section 3.5 covers its key files there). The C runtime is linked
+  # statically, so the machine needs no Visual C++ redistributable.
+  windows-x86_64:
+    name: Development binaries (Windows x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      RUST_VERSION: 1.94.0
+      TARGET: x86_64-pc-windows-msvc
+      OUT: dev-binaries-windows
+
+    steps:
+      # The committed bytes, not a CRLF rendering of them.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+
+      - name: Confirm the source commit
+        shell: bash
+        run: |
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "source_commit must be a full commit SHA"; exit 1; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$SOURCE_COMMIT" ] || { echo "checked out $head, expected $SOURCE_COMMIT"; exit 1; }
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || { git status --short; echo "tree differs from the commit"; exit 1; }
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+
+      # No rust-cache step: a build that is handed out never reads a shared cache.
+      - name: Build mbongo-node
+        shell: bash
+        run: |
+          export CARGO_INCREMENTAL=0
+          src=$(cygpath -w "$PWD"); cargo_home=$(cygpath -w "${CARGO_HOME:-$USERPROFILE/.cargo}")
+          export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$src=/build --remap-path-prefix=$cargo_home=/cargo"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
+          rustc -vV; cargo -V
+          cargo build --locked --release --target "$TARGET" -p mbongo-node --bin mbongo-node
+
+      - name: Collect the binary and check it starts
+        shell: pwsh
+        run: |
+          $exe = "target\$env:TARGET\release\mbongo-node.exe"
+          [byte[]]$magic = Get-Content $exe -AsByteStream -TotalCount 2
+          if ([System.Text.Encoding]::ASCII.GetString($magic) -ne 'MZ') { throw "$exe is not a PE file" }
+          New-Item -ItemType Directory $env:OUT | Out-Null
+          Copy-Item $exe "$env:OUT\mbongo-node.exe"
+          & "$env:OUT\mbongo-node.exe" --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:OUT\mbongo-node.exe" --help | Out-Null; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          # The DLLs it loads: Windows system libraries only, no C runtime.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
+          $deps = & $dumpbin.FullName /nologo /dependents "$env:OUT\mbongo-node.exe" | Where-Object { $_ -match '\.dll\s*$' } | ForEach-Object { $_.Trim() }
+          $deps
+          [System.IO.File]::WriteAllText("$PWD\$env:OUT\dependents.txt", (($deps | Sort-Object) -join "`n") + "`n")
+          if ($deps | Where-Object { $_ -match '^(vcruntime|msvcp|api-ms-win-crt|ucrtbase)' }) { throw "the C runtime is linked dynamically" }
+
+          # Start on the built-in dev genesis, read /status, stop.
+          $data = Join-Path $env:RUNNER_TEMP 'node-smoke'
+          $p = Start-Process "$env:OUT\mbongo-node.exe" -ArgumentList '--dev','--no-mdns','--data-dir',$data -PassThru -NoNewWindow
+          try {
+            $status = $null
+            for ($i = 0; $i -lt 30 -and -not $status; $i++) {
+              Start-Sleep -Seconds 1
+              try { $status = Invoke-RestMethod http://127.0.0.1:8080/status } catch {}
+            }
+            if (-not $status) { throw "no /status answer within 30 s" }
+            $status | ConvertTo-Json -Compress
+          } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+
+      - name: Write metadata and checksums
+        shell: bash
+        run: |
+          rustflags="-C target-feature=+crt-static --remap-path-prefix=<source>=/build --remap-path-prefix=<cargo home>=/cargo"
+          cat > "$OUT/metadata.json" <<EOF
+          {
+            "schema": "mbongo-dev-binaries:v1",
+            "published": false,
+            "reproducible": "not established",
+            "protocol": "v0.4",
+            "source_commit": "$(git rev-parse HEAD)",
+            "source_ref": "$GITHUB_REF",
+            "workflow_commit": "$GITHUB_SHA",
+            "source_tree_modified": false,
+            "workflow_run": "$GITHUB_RUN_ID",
+            "runner_image": "${ImageOS:-unknown} ${ImageVersion:-unknown}",
+            "target": "$TARGET",
+            "profile": "release",
+            "c_runtime": "static",
+            "rustc": "$(rustc -V)",
+            "rustc_commit_hash": "$(rustc -vV | sed -n 's/^commit-hash: //p')",
+            "llvm_version": "$(rustc -vV | sed -n 's/^LLVM version: //p')",
+            "cargo": "$(cargo -V)",
+            "cargo_lock_sha256": "$(git cat-file blob HEAD:Cargo.lock | sha256sum | cut -d' ' -f1)",
+            "rustflags": "$rustflags",
+            "source_date_epoch": $(git log -1 --format=%ct),
+            "packages": {
+              "mbongo-node": ["mbongo-node"]
+            }
+          }
+          EOF
+          ( cd "$OUT" && sha256sum mbongo-node.exe metadata.json dependents.txt | sed 's/ \*/  /' > SHA256SUMS && cat SHA256SUMS )
+
+      - name: Keep the artifact for 7 days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-binaries-windows-x86_64-${{ env.SOURCE_COMMIT }}
+          path: ${{ env.OUT }}
           retention-days: 7
           if-no-files-found: error
