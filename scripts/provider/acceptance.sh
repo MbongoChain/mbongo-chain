@@ -86,6 +86,7 @@ node -e '
   must(s.samples.length >= 2 && s.samples.at(-1).cpu_percent !== null, "samples");
   const done = s.provider.tasks.filter((t) => t.state === "completed" && t.receipt_height > 0 && t.run_ms > 0);
   must(done.length >= 8, "completed tasks: " + done.length);
+  must(s.calibration?.["x.mbongo.writing_millitokens_per_second"] > 0, "calibration");
   must(!JSON.stringify(s).includes("Ottawa"), "content in the console");
   console.log(JSON.stringify({ state: s.provider.state, height: s.provider.height, parts: s.parts, cpu_percent: s.samples.at(-1).cpu_percent, completed: done.length, last: s.provider.tasks[0] }, null, 1));' "$WORK/console.json" || fail "console figures"
 for f in keys/executor.key keys/state.key state/provider-state.journal; do

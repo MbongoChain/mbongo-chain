@@ -34,20 +34,21 @@ function chart(target, samples, value, most, write) {
   const from = points[0].at, to = points.at(-1).at;
   const x = (s) => ((s.at - from) / (to - from)) * W, y = (s) => H - (Math.min(value(s), most) / most) * H;
   const path = points.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)} ${y(s).toFixed(1)}`).join("");
-  const guide = svg("line", { class: "guide", y1: 0, y2: H, x1: -9, x2: -9 }), dot = svg("circle", { class: "dot", r: 4, cx: -9, cy: -9 });
+  const guide = svg("line", { class: "guide", y1: 0, y2: H }), dot = svg("circle", { class: "dot", r: 4 }), pointer = svg("g", { visibility: "hidden" }, guide, dot);
   const minutes = Math.max(1, Math.round((to - from) / 60_000));
   const drawing = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `From ${write(value(points[0]))} to ${write(value(points.at(-1)))} in ${minutes} min` },
     svg("line", { class: "axis", x1: 0, x2: W, y1: H, y2: H }), svg("line", { class: "axis", x1: 0, x2: W, y1: 0, y2: 0 }),
-    svg("path", { class: "area", d: `${path}L${W} ${H}L0 ${H}Z` }), svg("path", { class: "line", d: path }), guide, dot);
+    svg("path", { class: "area", d: `${path}L${W} ${H}L0 ${H}Z` }), svg("path", { class: "line", d: path }), pointer);
   const tip = el("p", { className: "tip" }, `Last ${minutes} min, of ${write(most)}`), said = tip.textContent;
   drawing.addEventListener("pointermove", (event) => {
     const at = ((event.clientX - drawing.getBoundingClientRect().left) / drawing.clientWidth) * W;
     const near = points.reduce((a, b) => (Math.abs(x(b) - at) < Math.abs(x(a) - at) ? b : a));
     for (const end of ["x1", "x2"]) guide.setAttribute(end, x(near));
     dot.setAttribute("cx", x(near)); dot.setAttribute("cy", y(near));
+    pointer.setAttribute("visibility", "visible");
     tip.textContent = `${new Date(near.at).toLocaleTimeString()}: ${write(value(near))}`;
   });
-  drawing.addEventListener("pointerleave", () => { tip.textContent = said; for (const end of ["x1", "x2"]) guide.setAttribute(end, -9); dot.setAttribute("cx", -9); });
+  drawing.addEventListener("pointerleave", () => { tip.textContent = said; pointer.setAttribute("visibility", "hidden"); });
   box.replaceChildren(drawing, tip);
 }
 

@@ -288,6 +288,7 @@ calibrate)
   # shellcheck disable=SC1091
   . "$ETC/model.env"
   as_provider "$BASE/bin/node" "$BASE/bin/calibrate.mjs" "$SOCKET" "$MODEL_ID" "$MODEL_SHA256" >"$BASE/host/calibration.next"
+  chown mbongo-console "$BASE/host/calibration.next"
   chmod 0640 "$BASE/host/calibration.next"
   mv "$BASE/host/calibration.next" "$BASE/host/calibration.json"
   cat "$BASE/host/calibration.json"

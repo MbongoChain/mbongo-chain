@@ -52,9 +52,17 @@ function physicalCores() {
   return cores.size || null;
 }
 
+/** The disk under a directory. WSL's is a file that grows on a Windows disk: what is free there is what counts. */
+function disk(directory) {
+  const of = (path) => { const d = fs.statfsSync(path); return { size: d.blocks * d.bsize, free: d.bavail * d.bsize }; };
+  const here = of(directory);
+  if (!/microsoft/i.test(os.release())) return here;
+  try { const windows = of("/mnt/c"); return windows.free < here.free ? windows : here; } catch { return here; }
+}
+
 /** Everything about this computer, as numbers. `directory` is on the disk that counts. */
 export async function measure(directory) {
-  const disk = fs.statfsSync(directory);
+  const storage = disk(directory);
   return {
     measured_at: Math.floor(Date.now() / 1000),
     system: `${os.type()} ${os.release()} ${os.arch()}`,
@@ -63,8 +71,8 @@ export async function measure(directory) {
     logical_cores: os.cpus().length,
     memory_bytes: os.totalmem(),
     available_memory_bytes: availableMemory(),
-    storage_bytes: disk.blocks * disk.bsize,
-    storage_available_bytes: disk.bavail * disk.bsize,
+    storage_bytes: storage.size,
+    storage_available_bytes: storage.free,
     gpus: await gpus(),
   };
 }
