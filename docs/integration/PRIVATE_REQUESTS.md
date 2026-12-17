@@ -64,18 +64,23 @@ The answer goes to standard output, and the checks to standard error. `--schema 
 | 5 | The receipt verifies, and there is no verdict. The reason is printed |
 | 1 | No verified answer |
 
-Each question uses about two of your day's requests at the gateway.
+Each connection to a provider counts as one of your day's requests at the gateway: about two for a question.
 
 ## Serve private requests
 
 **A provider or a verifier** installed with the scripts of this version does it already: `private_bind` in its configuration, on loopback (`8762` and `8782`). Run `configure` again after an update. **A gateway** started with `start.mjs` relays to the providers and the verifier that
-`admin.mjs` registered, with the same rules as for its page: a user's list of providers, no suspended provider, and one without isolation for its operator only.
+`admin.mjs` registered, with the same rules as for its page: a user's list of providers, no suspended provider, and one without isolation for its operator only. **Its operator says where each one takes private requests,** and nothing else decides it:
+
+```bash
+node mbongo-chat/admin.mjs <directory> provider private <name> http://127.0.0.1:8762
+node mbongo-chat/admin.mjs <directory> verifier private http://127.0.0.1:8782
+```
 
 ## If it does not work
 
 | You see | Do |
 |---|---|
-| `PRIVATE_GATEWAY_REFUSED` | The access key is wrong, the gateway does not know this address, or the service has no `private_bind` |
+| `PRIVATE_GATEWAY_REFUSED` | The access key is wrong, the gateway does not know this address, its operator registered no private address for it, or the service has no `private_bind` |
 | `PRIVATE_GATEWAY_UNREACHABLE` | The gateway or your tunnel is down |
 | `PRIVATE_IDENTITY_BAD_SIGNATURE`, `PRIVATE_IDENTITY_WRONG_PURPOSE` | **Stop.** Either your `private.json` has a wrong address, or something in between answered in place of the service |
 | `PRIVATE_IDENTITY_EXPIRED` | Compare the clocks of the two computers |

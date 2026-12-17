@@ -51,8 +51,9 @@ export async function privateRequests({ programs, work, executor, identity, liar
   mkdirSync(gatewayDir); mkdirSync(mine);
   const chain = { chain_id: "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4", genesis: null, rpc_url: "http://127.0.0.1:9944/rpc", rest_url: "http://127.0.0.1:8080" };
   json(path.join(gatewayDir, "chat.json"), { ...chain, explorer_url: null, port: PORT, programs, local_provider: false, client_key_file: at("client.key") });
-  json(path.join(gatewayDir, "providers.json"), { providers: [{ name: "Isolated", executor, url: "http://127.0.0.1:8760", client_key_file: at("client.key") }, { name: "Liar", executor: liar.address, url: liar.url, client_key_file: at("client.key") }] });
-  json(path.join(gatewayDir, "verifier.json"), { name: "Verifier", address: identity, url: "http://127.0.0.1:8780", client_key_file: at("client.key"), operator: null, automatic: false });
+  // Where private requests go is the operator's to say, for each service, and not the service's.
+  json(path.join(gatewayDir, "providers.json"), { providers: [{ name: "Isolated", executor, url: "http://127.0.0.1:8760", private_url: "http://127.0.0.1:8762", client_key_file: at("client.key") }, { name: "Liar", executor: liar.address, url: liar.url, private_url: liar.private_url, client_key_file: at("client.key") }] });
+  json(path.join(gatewayDir, "verifier.json"), { name: "Verifier", address: identity, url: "http://127.0.0.1:8780", private_url: "http://127.0.0.1:8782", client_key_file: at("client.key"), operator: null, automatic: false });
   const admin = (...args) => execFileSync(process.execPath, [path.join(chat, "admin.mjs"), gatewayDir, ...args], { encoding: "utf8" });
   const access = admin("user", "add", "Ada", "--providers", "Isolated,Liar").trim().split("\n").pop();
   const log = openSync(at("private-gateway.log"), "a");
@@ -177,6 +178,7 @@ export async function privateRequests({ programs, work, executor, identity, liar
       change = null;
       assert.deepEqual([r.status, r.out], [1, ""], `${name}: ${r.err}`);
       assert.match(r.err, expected, name);
+      assert.doesNotMatch(r.err, /answer|receipt/i, name);
       console.log(`  ${name}: ${r.err.trim().split("\n").pop()}`);
     }
     // The gateway offers another provider than the one that the consumer pinned, or another verifier.
@@ -193,19 +195,21 @@ export async function privateRequests({ programs, work, executor, identity, liar
     console.log("  another provider: refused. Another verifier: the answer stays unverified");
   }
 
-  step("a recorded private question, sent again");
+  step("a recorded private question, sent again: the TLS of the connection that carried the job");
   {
     seen = [];
-    const ups = [];
-    change = (d, way) => { if (way === "up") ups.push(d); return null; };
+    const tunnels = [];
+    change = (d, way, c) => { if (way === "up" && c.tunnel) { if (!c.recorded) { c.recorded = []; tunnels.push(c.recorded); } c.recorded.push(d); } return null; };
     assert.equal((await run(["ask", "--max-tokens", "5"], "What is the capital of Canada? One word.")).status, 0);
     change = null;
+    // The job's connection is the one that carried the most: the job, its input, its tracking and its result.
+    const recorded = Buffer.concat(tunnels.map((t) => Buffer.concat(t)).sort((a, b) => b.length - a.length)[0]);
     await new Promise((r) => setTimeout(r, 3000));
-    const before = status().tasks.length, recorded = Buffer.concat(ups);
-    assert.ok(recorded.length > 8000);
+    const before = status().tasks.length;
+    assert.ok(recorded.length > 8000, `${recorded.length} bytes`);
     const again = net.connect(8762, "127.0.0.1");
     again.on("error", () => {});
-    again.write(recorded.subarray(recorded.indexOf(Buffer.from([0x16, 0x03, 0x01]))));
+    again.write(recorded.subarray(recorded.indexOf("\r\n\r\n") + 4));
     await new Promise((done) => { again.on("close", done).resume(); setTimeout(() => again.destroy(), 15_000); });
     await new Promise((r) => setTimeout(r, 3000));
     assert.equal(status().tasks.length, before);

@@ -58,7 +58,7 @@ const claims = at("claims.json");
 const ours = path.join(here, "..", "..", "mbongo-chat");
 const runnerFiles = (dir) => RUNNER_FILES.map((f) => path.join(dir, f));
 async function provider(name, command, environment = ENVIRONMENT, runner = ours) {
-  const dir = at(`provider-${name}`), port = ports++;
+  const dir = at(`provider-${name}`), port = ports++, privatePort = ports++;
   for (const d of ["state", "artifacts", "work", "lies"]) mkdirSync(path.join(dir, d), { recursive: true });
   const key = path.join(dir, "executor.key");
   for (const f of [key, path.join(dir, "state.key")]) writeFileSync(f, randomBytes(32).toString("hex"), { mode: 0o600 });
@@ -69,7 +69,7 @@ async function provider(name, command, environment = ENVIRONMENT, runner = ours)
   const accept = (...accounts) => writeFileSync(path.join(dir, "consumers.json"), JSON.stringify({ consumers: ["0xe734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58", ...accounts].map((account, i) => ({ name: `acceptance ${i}`, account })) }));
   accept();
   writeFileSync(path.join(dir, "provider.json"), JSON.stringify({
-    bind: `127.0.0.1:${port}`, private_bind: `127.0.0.1:${ports++}`, rpc_url: base.rpc_url, rest_url: base.rest_url, executor_key_file: key, state_dir: path.join(dir, "state"),
+    bind: `127.0.0.1:${port}`, private_bind: `127.0.0.1:${privatePort}`, rpc_url: base.rpc_url, rest_url: base.rest_url, executor_key_file: key, state_dir: path.join(dir, "state"),
     state_key_file: path.join(dir, "state.key"), artifact_dir: path.join(dir, "artifacts"), work_dir: path.join(dir, "work"), isolation: { mode: "none" },
     consumers_file: path.join(dir, "consumers.json"), claims_files: existsSync(claims) ? [claims] : [],
     runtimes: [{
@@ -81,7 +81,7 @@ async function provider(name, command, environment = ENVIRONMENT, runner = ours)
   const service = start(name, path.join(programs, "provider_service"), ["--config", path.join(dir, "provider.json"), "--dev"]);
   const compute = createCompute({ ...base, environment, executor: address, provider_url: `http://127.0.0.1:${port}` });
   await until(name, async () => (await compute.declaration([MODEL]))?.eligible);
-  return { name, compute, address, accept, url: `http://127.0.0.1:${port}`, lies: path.join(dir, "lies"), stop: service.stop };
+  return { name, compute, address, accept, private_url: `http://127.0.0.1:${privatePort}`, url: `http://127.0.0.1:${port}`, lies: path.join(dir, "lies"), stop: service.stop };
 }
 const honestRunner = path.join(ours, "runner.mjs");
 const liar = (how, url) => (lies, env) => [path.join(here, "dishonest-runner.mjs"), how, lies, url, MODEL.sha256, "--environment", env];

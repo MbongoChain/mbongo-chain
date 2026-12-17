@@ -133,10 +133,6 @@ pub struct SignedIdentity {
     pub identity: String,
     /// Hex signature.
     pub signature: String,
-    /// The loopback port of the channel. Not signed, and only for the relay:
-    /// a wrong one leads to a certificate that is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
 }
 
 /// Why there is no private channel. Nothing was sent.
@@ -223,18 +219,13 @@ pub struct PrivateChannel {
     chain_id: ChainId,
     anchor: Vec<u8>,
     tls: Arc<ServerConfig>,
-    port: u16,
 }
 
 impl PrivateChannel {
-    /// A channel for the service whose chain key is `key`, on `port`. Its TLS
-    /// key is new, and exists in this process only.
-    pub fn new(
-        key: LocalKey,
-        role: Role,
-        chain_id: ChainId,
-        port: u16,
-    ) -> Result<Self, PrivateError> {
+    /// A channel for the service whose chain key is `key`. Its TLS key is new,
+    /// and exists in this process only. Where it listens is the operator's
+    /// business: a gateway is told that by its own operator, not by this.
+    pub fn new(key: LocalKey, role: Role, chain_id: ChainId) -> Result<Self, PrivateError> {
         let failed = |_| PrivateError::Channel;
         let mut authority = CertificateParams::new(Vec::new());
         authority.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -262,7 +253,6 @@ impl PrivateChannel {
             chain_id,
             anchor: authority.serialize_der().map_err(failed)?,
             tls: Arc::new(tls),
-            port,
         })
     }
 
@@ -284,7 +274,6 @@ impl PrivateChannel {
         SignedIdentity {
             identity,
             signature,
-            port: Some(self.port),
         }
     }
 
@@ -392,13 +381,18 @@ impl Gateway {
             .join(&format!("{GATEWAY_IDENTITY_PATH}{name}"))
             .map_err(|_| PrivateError::Gateway)?;
         let answer = http.get(url).bearer_auth(&self.key).send().await;
-        let answer = answer.map_err(|_| PrivateError::Unreachable)?;
+        let mut answer = answer.map_err(|_| PrivateError::Unreachable)?;
         if !answer.status().is_success() {
             return Err(PrivateError::Refused);
         }
-        let bytes = answer.bytes().await.map_err(|_| PrivateError::Unreachable)?;
-        if bytes.len() > MAX_IDENTITY_BYTES {
-            return Err(PrivateError::Malformed);
+        // Read in parts, and no further than the limit: a gateway cannot make
+        // this program hold more.
+        let mut bytes = Vec::new();
+        while let Some(part) = answer.chunk().await.map_err(|_| PrivateError::Unreachable)? {
+            if bytes.len() + part.len() > MAX_IDENTITY_BYTES {
+                return Err(PrivateError::Malformed);
+            }
+            bytes.extend_from_slice(&part);
         }
         serde_json::from_slice(&bytes).map_err(|_| PrivateError::Malformed)
     }
@@ -470,9 +464,7 @@ pub fn open(
         None => None,
         Some(address) => {
             let listener = bind(address)?;
-            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-            let channel =
-                PrivateChannel::new(key, role, chain_id, port).map_err(|e| e.to_string())?;
+            let channel = PrivateChannel::new(key, role, chain_id).map_err(|e| e.to_string())?;
             Some((Arc::new(channel), listener))
         }
     };
@@ -498,7 +490,7 @@ mod tests {
     }
 
     fn channel() -> PrivateChannel {
-        PrivateChannel::new(key(9), Role::Provider, NETWORK, 1).unwrap()
+        PrivateChannel::new(key(9), Role::Provider, NETWORK).unwrap()
     }
 
     fn refused(s: &SignedIdentity, role: Role, seed: u8, chain: ChainId, now: u64) -> PrivateError {
@@ -551,7 +543,6 @@ mod tests {
             let s = SignedIdentity {
                 identity,
                 signature,
-                port: None,
             };
             refused(&s, Role::Provider, 9, NETWORK, NOW)
         };

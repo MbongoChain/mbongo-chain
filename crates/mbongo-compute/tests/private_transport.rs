@@ -189,7 +189,7 @@ impl Evil {
             Attack::OldIdentity => {
                 // It kept one. Here it is made with the provider's key, at a
                 // date past.
-                let old = PrivateChannel::new(self.provider.clone(), Role::Provider, network(), 1);
+                let old = PrivateChannel::new(self.provider.clone(), Role::Provider, network());
                 let then = SystemClock.now() - IDENTITY_TTL_SECS - 5;
                 serde_json::to_string(&old.unwrap().identity(then)).unwrap()
             }
@@ -317,7 +317,7 @@ async fn offer(
     let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let private_address = private.local_addr().unwrap();
     let key = LocalKey::from_seed(&seed);
-    let channel = PrivateChannel::new(key, role, network(), private_address.port()).unwrap();
+    let channel = PrivateChannel::new(key, role, network()).unwrap();
     let channel = Arc::new(channel);
     let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plain_address = plain.local_addr().unwrap();
@@ -391,7 +391,7 @@ async fn start(attack: Attack) -> Stack {
     let (verifier_plain, verifier_private, verifier_requests) =
         offer(verifier.router(), VERIFIER, Role::Verifier).await;
 
-    let own = PrivateChannel::new(LocalKey::from_seed(&ATTACKER), Role::Provider, network(), 1);
+    let own = PrivateChannel::new(LocalKey::from_seed(&ATTACKER), Role::Provider, network());
     let evil = Arc::new(Evil {
         attack: Mutex::new(attack),
         services: vec![
@@ -701,14 +701,9 @@ async fn the_channel_ends_at_the_signed_certificate_or_not_at_all() {
     ] {
         let s = start(attack).await;
         let client = s.client().await.unwrap();
+        // At the handshake, and not by any other failure.
         let refused = s.job(&client).await;
-        assert!(
-            matches!(
-                refused,
-                Err(JobClientError::TlsRefused | JobClientError::Unavailable(_))
-            ),
-            "{attack:?}: {refused:?}"
-        );
+        assert_eq!(refused, Err(JobClientError::TlsRefused), "{attack:?}");
         assert_eq!(
             s.evil.read.load(Ordering::SeqCst),
             0,

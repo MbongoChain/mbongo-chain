@@ -60,9 +60,9 @@ The gateway carries the certificate, so a certificate alone proves nothing. The 
 | changes one bit, anywhere along an exchange, both ways | The connection ends, or the bit carried nothing. Nothing else is ever read |
 | gives its own identity, changes the real one, or gives an old one or another service's | `PRIVATE_IDENTITY_BAD_SIGNATURE`, `_EXPIRED` or `_WRONG_PURPOSE`. No connection is opened |
 | ends TLS itself, offers TLS 1.2, or leads to the plain port or another service | TLS is refused. It reads no request |
-| sends a recorded connection again | No request is served, and no task appears |
+| sends a recorded connection again | No request is served, and no task appears. This is TLS refusing a replay. A request that the consumer sent twice inside channels is refused as before, by its signed identifier (`provider_access`, `provider_durability`) |
 | names another verifier | Refused. The answer stays, marked as not verified |
-| is asked to connect elsewhere | `404`. It reaches registered services only, for the users allowed to use them |
+| is asked to connect elsewhere | `404`. A tunnel leads only to the private address that **the gateway's operator registered** for a service (`admin.mjs provider private`), never one that the service or the consumer names |
 
 ## Run on the private network
 
@@ -89,7 +89,7 @@ The same cases, and the search of the gateway's memory under Linux, run in CI wi
 | Which of its users connects, when, for how long | It can tie a person to a moment |
 | Which provider and verifier | By the name in `CONNECT` |
 | **How many bytes, each way** | Close to the length of the question and of the answer. There is no padding |
-| How many connections | About three for a question: the declaration, the job, the verification |
+| How many connections | About three for a question: the declaration, the job, the verification. **The day's quota counts connections to providers,** and one connection may carry several requests: a consumer's own program can do more with one |
 
 And the **chain**, for anybody: the consumer's account, the provider's, the time, and hashes. With the times above, **the gateway can guess which task belongs to which of its users.** An ordinary request hides the person behind the gateway's account, and a private one does not.
 The hashes say nothing of the content: the question, the answer and the job each hold 32 random bytes. The job's are new (`params.blind`): without them, a schema could be guessed from its hash.
@@ -119,7 +119,9 @@ The verifier must read the question, as before. In a private request **the consu
 - **The gateway can refuse, delay or cut.** It cannot do so for a chosen content, which it does not see.
 - **Inclusion in the chain is read from the consumer's own node.** A consumer without one believes the node it asks, for that part only: the signatures are checked anyway.
 - **Each consumer needs an account** that exists on the chain, accepted by the provider and by the verifier.
-- `provider-endpoint-v1`, for a provider on another computer, is not relayed yet: its services must be reachable from the gateway on loopback.
+- `provider-endpoint-v1`, for a provider on another computer, is not relayed yet. Such a provider must be reachable from the gateway on loopback, through a tunnel whose port its operator registers.
+- **Denial of service by an accepted user:** four tunnels at once, held up to 30 minutes, by trickling a request. The gateway can always refuse anybody: it cannot be stopped from doing so.
+- A service stopping cuts the private requests in flight, rather than finishing them.
 
 ## Cryptographic agility statement ([RFC process](../RFC_PROCESS.md#cryptographic-agility-statement))
 

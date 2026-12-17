@@ -3,6 +3,8 @@
 // open it: docs/architecture/GATEWAY_CONFIDENTIAL_COMPUTE.md
 //
 // The gateway still decides who may connect, where, how often and for how long. It sees that, and the number of bytes.
+// Where a tunnel leads is the address that the OPERATOR registered for that service (`private_url`, set with admin.mjs), never one
+// that the service or anybody else names.
 import { connect } from "node:net";
 
 const TUNNELS = 16, TUNNELS_PER_USER = 4; // at once
@@ -19,29 +21,34 @@ export function createRelay({ pool, verifier, users }) {
   const open = new Map(); // user → tunnels open now
   const total = () => [...open.values()].reduce((a, b) => a + b, 0);
 
-  /** The plain address of a service that this user may reach, or null. Only what the operator registered exists here. */
+  /** A service that this user may reach: its plain address, and the private one its operator registered. Or null. */
   async function find(user, name) {
     const role = NAME.exec(name)?.[1];
     if (role === "provider") return pool.permitted(user, name);
     const chosen = role === "verifier" ? verifier() : null;
-    return chosen && serverName("verifier", chosen.address) === name ? chosen.url : null;
+    return chosen?.private_url && serverName("verifier", chosen.address) === name ? { url: chosen.url, private_url: chosen.private_url } : null;
   }
+  const place = (url) => { const u = new URL(url); return { host: u.hostname.replace(/[[\]]/g, ""), port: Number(u.port) }; };
 
-  async function statement(url) {
-    try {
-      const answer = await fetch(`${url}/v1/encryption-identity`, { signal: AbortSignal.timeout(3000), redirect: "error" });
-      const text = await answer.text();
-      if (!answer.ok || text.length > IDENTITY_BYTES) return null;
-      const { identity, signature, port } = JSON.parse(text);
-      return typeof identity === "string" && typeof signature === "string" && Number.isInteger(port) && port > 0 && port < 65536 ? { identity, signature, port } : null;
-    } catch { return null; }
+  /** At most `limit` bytes of a body, or null: a service cannot make this gateway hold more. */
+  async function bounded(answer, limit) {
+    if (Number(answer.headers.get("content-length") ?? 0) > limit) return null;
+    const parts = [];
+    let size = 0;
+    for await (const part of answer.body ?? []) { size += part.length; if (size > limit) return null; parts.push(part); }
+    return Buffer.concat(parts).toString("utf8");
   }
 
   /** What the service signed about its channel, as it signed it. The consumer checks it; a change here would be refused there. */
   async function identity(user, name) {
-    const url = await find(user, name);
-    const said = url && await statement(url);
-    return said ? { identity: said.identity, signature: said.signature } : null;
+    const found = await find(user, name);
+    if (!found) return null;
+    try {
+      const answer = await fetch(`${found.url}/v1/encryption-identity`, { signal: AbortSignal.timeout(3000), redirect: "error" });
+      const text = answer.ok ? await bounded(answer, IDENTITY_BYTES) : null;
+      const { identity, signature } = JSON.parse(text);
+      return typeof identity === "string" && typeof signature === "string" ? { identity, signature } : null;
+    } catch { return null; }
   }
 
   async function tunnel(req, socket, head) {
@@ -50,17 +57,18 @@ export function createRelay({ pool, verifier, users }) {
     const user = key && users.find(key);
     if (!user) return refuse(407, "Proxy Authentication Required");
     const name = /^([a-z0-9.]+):443$/.exec(req.url)?.[1] ?? "";
-    const url = await find(user, name);
-    const said = url && await statement(url);
-    if (!said) return refuse(404, "Not Found");
+    const found = await find(user, name);
+    if (!found) return refuse(404, "Not Found");
     const mine = open.get(user.name) ?? 0;
     if (mine >= TUNNELS_PER_USER || total() >= TUNNELS) return refuse(429, "Too Many Requests");
+    // A connection to a provider counts as one request, once it is made: one connection can carry several of a job's requests.
     // A verification is not counted, as on the page.
-    if (name.includes(".provider.") && !users.take(user)) return refuse(429, "Too Many Requests");
+    const counted = name.includes(".provider.");
+    if (counted && users.used(user) >= user.requests_per_day) return refuse(429, "Too Many Requests");
     if (socket.destroyed) return;
 
     open.set(user.name, mine + 1);
-    const service = connect({ host: new URL(url).hostname.replace(/[[\]]/g, ""), port: said.port });
+    const service = connect(place(found.private_url));
     let ended = false;
     const end = () => {
       if (ended) return;
@@ -75,10 +83,14 @@ export function createRelay({ pool, verifier, users }) {
     for (const s of [socket, service]) {
       s.setTimeout(IDLE_MS, end);
       s.on("error", end).on("close", end);
-      let bytes = 0;
-      s.on("data", (chunk) => { bytes += chunk.length; if (bytes > BYTES) end(); });
     }
     service.on("connect", () => {
+      if (counted && !users.take(user)) return end();
+      // Counted from here: bytes that came early wait in the socket, and are not lost.
+      for (const s of [socket, service]) {
+        let bytes = 0;
+        s.on("data", (chunk) => { bytes += chunk.length; if (bytes > BYTES) end(); });
+      }
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length > 0) service.write(head);
       socket.pipe(service).pipe(socket);

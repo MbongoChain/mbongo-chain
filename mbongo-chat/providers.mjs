@@ -179,11 +179,14 @@ export function createPool({ entries, compute, models, now = Date.now }) {
       }
     }
   }
-  /** Where the provider of this name answers, for a private connection, if this user may use it. The same rules as for a request. */
+  /**
+   * Where the provider of this name answers a private connection, if this user may use it: the same rules as for a request,
+   * and an address that the operator registered for it (`private_url`). Nothing the provider says can change it.
+   */
   async function permitted(user, name) {
     const p = current().find(({ entry }) => serverName("provider", entry.executor) === name);
-    if (!p?.entry.url || p.entry.suspended || !allowed(user, p)) return null;
-    return trusted(user, p, await state(p)) ? p.entry.url : null;
+    if (!p?.entry.url || !p.entry.private_url || p.entry.suspended || !allowed(user, p)) return null;
+    return trusted(user, p, await state(p)) ? { url: p.entry.url, private_url: p.entry.private_url } : null;
   }
   return { providers, infer, permitted, names: () => entries().map((e) => e.name) };
 }

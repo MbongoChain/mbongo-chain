@@ -19,18 +19,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const model = { id: "m", name: "M", sha256: "ab".repeat(32) };
 const [A, B, OPEN, V] = ["0x" + "a1".repeat(32), "0x" + "b2".repeat(32), "0x" + "c3".repeat(32), "0x" + "d4".repeat(32)];
 const MARK = "a-secret-question-4711";
-let gateway, port, users, dir, entries, services, verifier, received, listening;
+let gateway, port, users, dir, entries, services, verifier, received, listening, decoy, lure, decoyReceived = [];
 
-/** A service: says who it is on one port, and echoes on the other. */
+/** A service: says who it is on one port, and echoes on the other. It names a decoy as its port: the relay must not listen. */
 async function service() {
   const echo = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { received.push(d); s.write(d); }); });
   const privatePort = await new Promise((r) => echo.listen(0, "127.0.0.1", () => r(echo.address().port)));
   const plain = http.createServer((req, res) => {
     if (req.url !== "/v1/encryption-identity") return res.writeHead(404).end();
-    res.end(JSON.stringify({ identity: "signed text", signature: "ab", port: privatePort, extra: "internal" }));
+    res.end(JSON.stringify({ identity: "signed text", signature: "ab", port: decoy, extra: "internal" }));
   });
   const p = await new Promise((r) => plain.listen(0, "127.0.0.1", () => r(plain.address().port)));
-  return { url: `http://127.0.0.1:${p}`, privatePort, close: () => { echo.close(); plain.close(); plain.closeAllConnections(); } };
+  return { url: `http://127.0.0.1:${p}`, private_url: `http://127.0.0.1:${privatePort}`, privatePort, close: () => { echo.close(); plain.close(); plain.closeAllConnections(); } };
 }
 const keys = {};
 before(async () => {
@@ -38,21 +38,23 @@ before(async () => {
   users = createUsers(dir);
   keys.Ada = users.add("Ada", { requests_per_day: 6 });
   keys.Bob = users.add("Bob", { providers: ["B"] });
+  lure = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => decoyReceived.push(d)); });
+  decoy = await new Promise((r) => lure.listen(0, "127.0.0.1", () => r(lure.address().port)));
   services = await Promise.all([service(), service(), service(), service()]);
   const claims = (isolation) => ({ eligible: true, declaration: { claims: { "x.mbongo.isolation": isolation, "x.mbongo.models": [] } } });
   entries = [
-    { name: "A", executor: A, url: services[0].url, client_key_file: "k" }, { name: "B", executor: B, url: services[1].url, client_key_file: "k" },
-    { name: "Open", executor: OPEN, url: services[2].url, client_key_file: "k" },
+    { name: "A", executor: A, url: services[0].url, private_url: services[0].private_url, client_key_file: "k" }, { name: "B", executor: B, url: services[1].url, private_url: services[1].private_url, client_key_file: "k" },
+    { name: "Open", executor: OPEN, url: services[2].url, private_url: services[2].private_url, client_key_file: "k" },
   ];
   const pool = createPool({ entries: () => entries, compute: (e) => ({ declaration: async () => claims(e.name === "Open" ? "NONE" : "ENFORCED") }), models: [model] });
-  verifier = { name: "V", address: V, url: services[3].url };
+  verifier = { name: "V", address: V, url: services[3].url, private_url: services[3].private_url };
   const relay = createRelay({ pool, verifier: () => verifier, users });
   port = await new Promise((r) => { const s = http.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
   const verification = { describe: () => null, verify: async () => { throw new Error("not here"); } };
   gateway = createGateway({ verification, relay, pool, node: { status: async () => ({ ready: true, height: 1 }) }, users, models: [model], port });
   await new Promise((r) => gateway.listen(port, "127.0.0.1", r));
 });
-after(() => { gateway.close(); gateway.closeAllConnections(); for (const s of services) s.close(); });
+after(() => { gateway.close(); gateway.closeAllConnections(); for (const s of services) s.close(); lure.close(); });
 beforeEach(() => { received = []; listening = []; });
 
 /** Opens a tunnel. Resolves with the status, and the socket if there is one. */
@@ -98,6 +100,27 @@ test("a tunnel leads to a registered service, or nowhere", async () => {
   assert.equal(received.length, 0);
   await closed();
 });
+test("the tunnel goes where the operator registered, whatever the service says", async () => {
+  const { status, socket } = await tunnel(to("provider", A));
+  assert.equal(status, 200);
+  const back = new Promise((r) => socket.once("data", r));
+  socket.write(MARK);
+  await back;
+  assert.equal(Buffer.concat(received).toString(), MARK);
+  assert.equal(decoyReceived.length, 0, "the port that the service named was used");
+  await closed();
+  // Not registered for private requests: no tunnel, and no statement.
+  const { private_url, ...unregistered } = entries[1];
+  entries[1] = unregistered;
+  assert.equal((await tunnel(to("provider", B), keys.Bob)).status, 404);
+  assert.equal((await identity(serverName("provider", B), keys.Bob)).status, 404);
+  entries[1] = { ...unregistered, private_url };
+  const v = verifier;
+  verifier = { ...v, private_url: undefined };
+  assert.equal((await tunnel(to("verifier", V))).status, 404);
+  verifier = v;
+  await closed();
+});
 test("a tunnel needs a key, and follows the rules of a request", async () => {
   for (const key of [null, "wrong"]) assert.equal((await tunnel(to("provider", A), key)).status, 407);
   assert.equal((await identity(serverName("provider", A), "wrong")).status, 401);
@@ -131,6 +154,7 @@ test("connections to a provider are counted, those to the verifier are not, and 
   await closed();
   let opened = 0;
   while ((await tunnel(to("provider", A))).status === 200) { opened++; await closed(); assert.ok(opened < 10); }
+  // Counted once the connection to the service is made, not before.
   assert.equal(before + opened, 6);
   assert.equal((await tunnel(to("verifier", V))).status, 200, "the day's limit is for providers");
   await closed();
