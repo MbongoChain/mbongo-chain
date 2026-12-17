@@ -1,0 +1,11 @@
+# What a reboot loses: the cgroup, the firewall rules, the socket directory.
+[Unit]
+Description=Mbongo provider: cgroup, firewall and socket directory
+Before=mbongo-model.service mbongo-provider.service
+
+[Service]
+SyslogIdentifier=mbongo-provider-setup
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/mbongo/provider.env
+ExecStart=/bin/bash @BASE@/bin/provider-containment-linux.sh restore @BASE@

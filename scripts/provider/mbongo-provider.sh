@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Installs and runs a Mbongo compute provider on one Linux computer.
+# docs/integration/COMPUTE_PROVIDER.md explains each step.
+#
+#   install <programs>                        accounts, files, firewall, services
+#   model <engine dir> <model file> <sha256> <model id>
+#   configure <node rpc> <node rest> --dev | --genesis <file>
+#   detect                                    what this computer has
+#   start | stop | status
+#   calibrate                                 how fast the model runs here
+#
+# <programs> is the directory that holds the built provider_service.
+# `install` needs MBONGO_INBOUND_ALLOW: the TCP ports this computer accepts
+# connections on, comma-separated, or `none`. FORGETTING THE SSH PORT LOCKS YOU
+# OUT: every other new connection is dropped.
+#
+# Environment: MBONGO_BASE (/srv/mbongo), NODE (node on PATH, 20.19 or later).
+set -euo pipefail
+
+BASE=${MBONGO_BASE:-/srv/mbongo}
+ETC=/etc/mbongo
+HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+SOCKET=/run/mbongo-model/model.sock
+UNITS="mbongo-provider-setup mbongo-model mbongo-provider"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+[ "$(uname -s)" = Linux ] || die "Linux only: no other platform isolates a provider"
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -d /run/systemd/system ] || die "systemd is required"
+
+install_provider() {
+  local programs=$1 node unit
+  [ -n "${MBONGO_INBOUND_ALLOW:-}" ] || die "MBONGO_INBOUND_ALLOW is required: list your SSH port"
+  for tool in nft setpriv unshare sha256sum curl; do
+    command -v "$tool" >/dev/null || die "$tool is missing: install nftables, curl, util-linux and coreutils"
+  done
+  node=$(command -v "${NODE:-node}") || die "Node.js is missing"
+  "$node" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 20 || (a === 20 && b >= 19) ? 0 : 1)' ||
+    die "Node.js 20.19 or later is required"
+  [ -f "$programs/provider_service" ] || die "no provider_service in $programs"
+
+  install -d -m 0755 "$BASE" "$BASE/bin" "$BASE/models" "$ETC"
+  install -m 0755 "$programs/provider_service" "$BASE/bin/"
+  install -m 0755 "$(realpath "$node")" "$BASE/bin/node"
+  install -m 0755 "$REPO/scripts/provider-containment-linux.sh" "$BASE/bin/"
+  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$HERE/calibrate.mjs" "$BASE/bin/"
+  [ -f "$ETC/provider.env" ] || printf 'MBONGO_INBOUND_ALLOW=\nMBONGO_NETWORK=\n' >"$ETC/provider.env"
+  sed -i "s|^MBONGO_INBOUND_ALLOW=.*|MBONGO_INBOUND_ALLOW=$MBONGO_INBOUND_ALLOW|" "$ETC/provider.env"
+  for unit in $UNITS; do
+    sed "s|@BASE@|$BASE|g" "$HERE/$unit.service" >"/etc/systemd/system/$unit.service"
+  done
+  bash "$BASE/bin/provider-containment-linux.sh" prepare "$BASE" >"$ETC/ids"
+  systemctl daemon-reload
+  echo "installed in $BASE"
+}
+
+add_model() {
+  local engine=$1 file=$2 sha256=$3 id=$4 target size
+  [ -f "$ETC/ids" ] || die "run install first"
+  [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "the SHA-256 must be 64 lowercase hex characters"
+  [[ $id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the model id may hold letters, digits, dots, dashes and underscores"
+  [ -x "$engine/llama-server" ] || die "no llama-server in $engine"
+  systemctl stop mbongo-model 2>/dev/null || true
+  rm -rf "$BASE/engine"
+  cp -r "$engine" "$BASE/engine"
+  chown -R root:root "$BASE/engine"
+  chmod -R go=rX "$BASE/engine"
+  # Named by its content, so that a model is stored once. The copy is checked,
+  # and checked again before each start.
+  target=$BASE/models/$sha256.gguf
+  [ -f "$target" ] || install -m 0640 -o root -g mbongo-model "$file" "$target"
+  echo "$sha256  $target" | sha256sum --check --status || {
+    rm -f "$target"
+    die "the model file does not have this SHA-256"
+  }
+  size=$(stat -c %s "$target")
+  printf 'MODEL_FILE=%s\nMODEL_SHA256=%s\nMODEL_ID=%s\nMODEL_CONTEXT=%s\nMODEL_THREADS=%s\n' \
+    "$target" "$sha256" "$id" "${MODEL_CONTEXT:-8192}" "${MODEL_THREADS:-$(physical_cores)}" >"$ETC/model.env"
+  # Twice the file, because the engine repacks it, and 2 GiB to work in.
+  install -d /etc/systemd/system/mbongo-model.service.d
+  printf '[Service]\nMemoryMax=%s\n' "$((size * 2 + 2147483648))" >/etc/systemd/system/mbongo-model.service.d/memory.conf
+  systemctl daemon-reload
+  echo "model $id stored as $target"
+}
+
+physical_cores() {
+  local cores
+  cores=$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)
+  [ "$cores" -gt 0 ] && echo "$cores" || nproc
+}
+
+configure() {
+  local rpc=$1 rest=$2 name
+  shift 2
+  [ -f "$ETC/model.env" ] || die "run model first"
+  case "$*" in
+  --dev) ;;
+  "--genesis "*)
+    [ -f "$2" ] || die "no genesis file: $2"
+    install -m 0644 "$2" "$BASE/genesis.json"
+    set -- --genesis "$BASE/genesis.json"
+    ;;
+  *) die "name the network: --dev, or --genesis <file>" ;;
+  esac
+  sed -i "s|^MBONGO_NETWORK=.*|MBONGO_NETWORK=$*|" "$ETC/provider.env"
+  # The identity is made once and never replaced: receipts are signed with it.
+  for name in executor state; do
+    [ -f "$BASE/keys/$name.key" ] || (
+      umask 077
+      od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$BASE/keys/$name.key"
+    )
+  done
+  (
+    set -a
+    # shellcheck disable=SC1091
+    . "$ETC/ids"
+    . "$ETC/model.env"
+    BASE=$BASE SOCKET=$SOCKET RPC=$rpc REST=$rest "$BASE/bin/node" -e '
+      const e = process.env, b = e.BASE;
+      console.log(JSON.stringify({
+        bind: "127.0.0.1:8760", rpc_url: e.RPC, rest_url: e.REST,
+        executor_key_file: `${b}/keys/executor.key`, state_key_file: `${b}/keys/state.key`,
+        state_dir: `${b}/state`, artifact_dir: `${b}/artifacts`, work_dir: `${b}/work`,
+        isolation: {
+          mode: "required", runner_uid: +e.RUNNER_UID, runner_gid: +e.RUNNER_GID, cgroup_root: e.CGROUP_ROOT,
+          max_memory_mib: 512, max_pids: 64, network: "denied", model_uid: +e.MODEL_UID,
+        },
+        runtimes: [{
+          family: "openai-chat-completions", revision: "experimental-1", accelerator_class: "cpu", binary_sha256: null,
+          command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "inherited", e.MODEL_SHA256], model_socket: e.SOCKET,
+        }],
+      }, null, 2));'
+  ) >"$BASE/provider.json"
+  MBONGO_INBOUND_ALLOW=$(sed -n 's/^MBONGO_INBOUND_ALLOW=//p' "$ETC/provider.env") \
+    bash "$BASE/bin/provider-containment-linux.sh" prepare "$BASE" >"$ETC/ids"
+  # shellcheck disable=SC2086
+  echo "EXECUTOR=$("$BASE/bin/provider_service" --config "$BASE/provider.json" $* --identity)"
+  echo "back up $BASE/keys/executor.key: it is this provider's identity"
+}
+
+# Read from this computer, and worth what its owner's word is worth.
+detect() {
+  local gpu=none
+  if command -v nvidia-smi >/dev/null; then
+    gpu=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader 2>/dev/null | head -8 | paste -sd ';') || gpu=none
+  fi
+  cat <<J
+{
+  "evidence": "CLAIM",
+  "cpu": "$(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)",
+  "physical_cores": $(physical_cores),
+  "hardware.memory_bytes": $(awk '/^MemTotal/{printf "%d", $2 * 1024}' /proc/meminfo),
+  "hardware.available_memory_bytes": $(awk '/^MemAvailable/{printf "%d", $2 * 1024}' /proc/meminfo),
+  "storage_available_bytes": $(df -B1 --output=avail "$(dirname "$BASE")" | tail -1 | tr -d ' '),
+  "gpu": "$gpu",
+  "gpu_used": "no: this version runs models on the processor"
+}
+J
+}
+
+# Says why a service is not running, rather than where to look.
+explain() {
+  journalctl --no-pager -o cat -n 15 -t "$1" >&2
+  die "$1 is not running: its last lines are above"
+}
+
+model_ready() {
+  as_provider curl -sf --unix-socket "$SOCKET" http://model/health >/dev/null
+}
+as_provider() {
+  setpriv --reuid=mbongo-provider --regid=mbongo-provider --clear-groups "$@"
+}
+
+start() {
+  local i
+  [ -f "$BASE/provider.json" ] || die "run configure first"
+  systemctl enable --now $UNITS 2>/dev/null || true
+  systemctl restart mbongo-model || explain mbongo-model
+  for i in $(seq 300); do
+    model_ready && break
+    sleep 1
+    [ "$i" -lt 300 ] || explain mbongo-model
+  done
+  systemctl restart mbongo-provider
+  for i in $(seq 60); do
+    curl -sf http://127.0.0.1:8760/v1/capabilities >/dev/null && break
+    sleep 1
+    [ "$i" -lt 60 ] || explain mbongo-provider
+  done
+  echo "the provider is running: http://127.0.0.1:8760"
+}
+
+command=${1:-}
+[ $# = 0 ] || shift
+case "$command" in
+install) [ $# = 1 ] || die "usage: $0 install <programs>"; install_provider "$1" ;;
+model) [ $# = 4 ] || die "usage: $0 model <engine dir> <model file> <sha256> <model id>"; add_model "$@" ;;
+configure) [ $# -ge 3 ] || die "usage: $0 configure <node rpc> <node rest> --dev|--genesis <file>"; configure "$@" ;;
+detect) detect ;;
+start) start ;;
+stop) systemctl disable --now mbongo-provider mbongo-model ;;
+status) systemctl --no-pager --lines=5 status $UNITS || true ;;
+calibrate)
+  # shellcheck disable=SC1091
+  . "$ETC/model.env"
+  as_provider "$BASE/bin/node" "$BASE/bin/calibrate.mjs" "$SOCKET" "$MODEL_ID"
+  ;;
+*) die "usage: $0 install|model|configure|detect|start|stop|status|calibrate" ;;
+esac

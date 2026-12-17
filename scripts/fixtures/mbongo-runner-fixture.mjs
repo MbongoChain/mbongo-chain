@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 
@@ -143,6 +144,30 @@ function udpAttempt(host, port) {
   });
 }
 
+function unixAttempt(path) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ path: path.startsWith("@") ? `\0${path.slice(1)}` : path });
+    const done = (outcome) => {
+      socket.destroy();
+      resolve(outcome);
+    };
+    socket.once("connect", () => done("OK"));
+    socket.once("error", (e) => done(e.code ?? "ERROR"));
+  });
+}
+
+// One HTTP exchange over the connection the service left open.
+function askModel() {
+  const socket = new net.Socket({ fd: Number(process.env.MBONGO_MODEL_FD) });
+  return new Promise((resolve, reject) => {
+    http.get({ createConnection: () => socket, path: "/" }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    }).on("error", reject);
+  });
+}
+
 // The same attempt from a descendant in its own session.
 function descendantAttempt(proto, host, port) {
   const script = `if (exec 3<>/dev/${proto}/${host}/${port}; echo x >&3) 2>/dev/null; then exit 0; else exit 7; fi`;
@@ -209,14 +234,39 @@ switch (params.mode) {
     respond(Buffer.from(JSON.stringify(sorted(results))));
     break;
   }
+  case "unix": {
+    const results = { run: fs.existsSync("/run") ? fs.readdirSync("/run").sort() : [] };
+    for (const { name, path: address } of params.targets) results[name] = await unixAttempt(address);
+    respond(Buffer.from(JSON.stringify(sorted(results))));
+    break;
+  }
+  case "model": {
+    const held = fs.readdirSync("/proc/self/fd").filter((fd) => {
+      try {
+        return fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("socket:");
+      } catch {
+        return false;
+      }
+    });
+    const answer = await askModel();
+    respond(Buffer.from(JSON.stringify(sorted({ again: await unixAttempt(params.socket), answer, sockets_held: held.length }))));
+    break;
+  }
   case "listen": {
     let connections = 0;
     const server = net.createServer((socket) => {
       connections += 1;
       socket.destroy();
     });
-    await new Promise((resolve) => server.listen(params.port, "0.0.0.0", resolve));
+    const refused = await new Promise((resolve) => {
+      server.once("error", (e) => resolve(e.code ?? "ERROR"));
+      server.listen(params.port, "0.0.0.0", () => resolve(null));
+    });
     fs.writeFileSync(params.marker, "listening\n");
+    if (refused) {
+      respond(Buffer.from(JSON.stringify({ connections, refused })));
+      break;
+    }
 
     await new Promise((resolve) => setTimeout(resolve, params.hold_ms));
     server.close();

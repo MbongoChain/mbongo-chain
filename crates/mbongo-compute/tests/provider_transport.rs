@@ -319,6 +319,7 @@ async fn start(seed: u8) -> Stack {
             ],
             pass_env: vec!["SystemRoot".to_owned()],
             work_dir: dir.join("work"),
+            model_socket: None,
         },
         Arc::clone(&store) as Arc<dyn JobSource>,
     );

@@ -109,6 +109,7 @@ fn runner_config(dir: &Path) -> RunnerConfig {
         ],
         pass_env: vec!["SystemRoot".to_owned()],
         work_dir: dir.join("work"),
+        model_socket: None,
     }
 }
 
@@ -679,6 +680,9 @@ fn a_root_runner_is_refused_before_anything_else() {
         work_dir: dir.join("work"),
         denied_paths: Vec::new(),
         network_denied: true,
+        model_sockets: Vec::new(),
+        model_uid: None,
+        expected_paths: Vec::new(),
     })
     .unwrap_err();
     let expected: &[&str] = if cfg!(target_os = "linux") {
