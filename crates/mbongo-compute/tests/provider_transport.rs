@@ -25,6 +25,7 @@ use mbongo_compute::clock::SystemClock;
 use mbongo_compute::data_plane::LocalKey;
 use mbongo_compute::inference::canonical;
 use mbongo_compute::job::{JobSource, MeteringSink, RuntimeAdapter, RuntimeIdentity};
+use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::client::{
     run_job, JobClientError, JobReport, ProviderClient, WaitPolicy,
 };
@@ -337,7 +338,10 @@ async fn start(seed: u8) -> Stack {
             metering: Arc::new(MeteringLog::default()) as Arc<dyn MeteringSink>,
         },
         Arc::new(durable),
-        ProviderConfig::default(),
+        ProviderConfig {
+            consumers: Consumers::accounts(&[LocalKey::from_seed(&[0xAA; 32]).address()]),
+            ..ProviderConfig::default()
+        },
     )
     .await
     .unwrap();

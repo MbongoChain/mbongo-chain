@@ -449,6 +449,11 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// The chain's height when it was last observed.
+    pub fn latest_height(&self) -> u64 {
+        self.latest_height
+    }
+
     /// The coordination record for a task.
     pub fn task(&self, task_id: [u8; 32]) -> Option<&TaskRecord> {
         self.tasks.get(&task_id)

@@ -35,10 +35,13 @@ use crate::job::{
     UntrustedMetering, JOB_TAG,
 };
 use crate::mvp::client::random_bytes;
+use crate::policy::dimension;
 use crate::worker::{AttemptOutcome, Worker};
 
+use super::access::{Consumer, Consumers};
 use super::auth::{self, AuthHeaders, Received};
 use super::containment::ContainmentProof;
+use super::declaration::{claims_of, ClaimValue, Claims, Declaration, MODELS};
 use super::durable::{
     AcceptError, DurableStore, HexBytes, RetentionPolicy, StoreError, TaskEntry, Terminal,
     UploadEntry,
@@ -50,6 +53,12 @@ use super::runner::RUNNER_CONTRACT;
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Most job specs held at once.
 const MAX_JOB_SPECS: usize = 256;
+/// Most job specs one account keeps here. Its own oldest makes room.
+const MAX_JOB_SPECS_PER_CONSUMER: usize = 32;
+/// An unused job spec can make room for another account's after this long.
+const JOB_SPEC_IDLE_SECS: u64 = 3_600;
+/// Most runs timed, and most tasks in a status report.
+const MAX_REPORTED_TASKS: usize = 100;
 /// Most metering records kept.
 const MAX_METERING_RECORDS: usize = 1_024;
 /// A task the control plane observed for this executor is kept across a
@@ -63,6 +72,14 @@ pub const ATTEMPTS_EXHAUSTED: &str = "PROVIDER_ATTEMPTS_EXHAUSTED";
 const TASK_NOT_ADMITTED: &str = "PROVIDER_TASK_NOT_ADMITTED";
 /// A task on the journal that the chain no longer shows.
 pub const TASK_LOST: &str = "PROVIDER_TASK_LOST";
+/// A task whose submitter was accepted when it was registered, and is not now.
+pub const CONSUMER_REVOKED: &str = "PROVIDER_CONSUMER_REVOKED";
+/// A signed request from an account that is not accepted.
+pub const CONSUMER_NOT_AUTHORIZED: &str = "CONSUMER_NOT_AUTHORIZED";
+/// A job above its account's limits.
+pub const CONSUMER_LIMIT_EXCEEDED: &str = "CONSUMER_LIMIT_EXCEEDED";
+/// An account with as many open tasks as it may have.
+pub const CONSUMER_TOO_MANY_TASKS: &str = "CONSUMER_TOO_MANY_TASKS";
 
 /// What this provider accepts. A job above any of these is refused before
 /// it reaches the chain.
@@ -90,6 +107,43 @@ pub struct ProviderConfig {
     pub limits: ProviderLimits,
     /// Set once every runtime runs inside an established containment.
     pub contained: Option<ContainmentProof>,
+    /// The accounts accepted. The default is nobody.
+    pub consumers: Consumers,
+    /// The models it says it serves.
+    pub models: Vec<ServedModel>,
+    /// What the operator's tools measured of this computer, for the
+    /// declaration ([`claims_of`]).
+    pub claims_files: Vec<PathBuf>,
+}
+
+/// A model this provider says it serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServedModel {
+    /// Its name.
+    pub id: String,
+    /// SHA-256 of its file.
+    pub sha256: String,
+    /// The Unix socket of its server, where there is one: the model is loaded
+    /// exactly when it accepts a connection.
+    #[serde(skip)]
+    pub socket: Option<PathBuf>,
+}
+
+impl ServedModel {
+    fn tag(&self) -> String {
+        format!("{}@{}", self.id, self.sha256)
+    }
+
+    /// Whether it can answer now. Without a socket, nothing here can tell, and
+    /// it is taken to be loaded.
+    fn loaded(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(socket) = &self.socket {
+            return std::os::unix::net::UnixStream::connect(socket).is_ok();
+        }
+        self.socket.is_none()
+    }
 }
 
 impl Default for ProviderConfig {
@@ -109,14 +163,25 @@ impl Default for ProviderConfig {
                 max_output_bytes: 65_536,
             },
             contained: None,
+            consumers: Consumers::default(),
+            models: Vec::new(),
+            claims_files: Vec::new(),
         }
     }
+}
+
+/// A job spec held, and for whom.
+struct HeldSpec {
+    bytes: Vec<u8>,
+    /// Who sent it last. `None`: loaded from the journal.
+    by: Option<Address>,
+    at: u64,
 }
 
 /// Job specs in memory, artifacts in a directory the provider manages, named
 /// by digest. A client names an artifact; it never supplies one.
 pub struct ProviderStore {
-    specs: StdMutex<BTreeMap<[u8; 32], Vec<u8>>>,
+    specs: StdMutex<BTreeMap<[u8; 32], HeldSpec>>,
     artifact_dir: PathBuf,
 }
 
@@ -129,18 +194,52 @@ impl ProviderStore {
         }
     }
 
-    fn holds(&self, digest: &[u8; 32]) -> bool {
-        self.specs.lock().is_ok_and(|s| s.contains_key(digest))
+    /// Whether this spec is held. If so, it was used now.
+    fn touch(&self, digest: &[u8; 32], by: Address, at: u64) -> bool {
+        self.specs.lock().is_ok_and(|mut specs| {
+            specs.get_mut(digest).is_some_and(|held| {
+                held.by = Some(by);
+                held.at = at;
+                true
+            })
+        })
     }
 
-    fn is_full(&self) -> bool {
-        self.specs.lock().map_or(true, |s| s.len() >= MAX_JOB_SPECS)
-    }
-
-    fn insert(&self, digest: [u8; 32], bytes: Vec<u8>) {
+    fn insert(&self, digest: [u8; 32], bytes: Vec<u8>, by: Option<Address>, at: u64) {
         if let Ok(mut specs) = self.specs.lock() {
-            specs.insert(digest, bytes);
+            specs.insert(digest, HeldSpec { bytes, by, at });
         }
+    }
+
+    fn remove(&self, digest: &[u8; 32]) {
+        if let Ok(mut specs) = self.specs.lock() {
+            specs.remove(digest);
+        }
+    }
+
+    /// Which specs to drop so that `by` can add one, or `None` if there is no
+    /// room. None that is `used` by an open task, and one account never drops
+    /// what another used recently.
+    fn room_for(&self, by: Address, used: &BTreeSet<[u8; 32]>, now: u64) -> Option<Vec<[u8; 32]>> {
+        let specs = self.specs.lock().ok()?;
+        let mut idle: Vec<(u64, [u8; 32], Option<Address>)> = specs
+            .iter()
+            .filter(|(digest, _)| !used.contains(*digest))
+            .map(|(digest, held)| (held.at, *digest, held.by))
+            .collect();
+        idle.sort_unstable_by_key(|(at, digest, _)| (*at, *digest));
+        let own = specs.values().filter(|held| held.by == Some(by)).count();
+        let mut dropped = Vec::new();
+        if own >= MAX_JOB_SPECS_PER_CONSUMER {
+            let oldest = idle.iter().find(|(_, _, holder)| *holder == Some(by))?;
+            dropped.push(oldest.1);
+        } else if specs.len() >= MAX_JOB_SPECS {
+            let spare = |(at, _, holder): &&(u64, [u8; 32], Option<Address>)| {
+                holder.is_none_or(|h| h == by || at.saturating_add(JOB_SPEC_IDLE_SECS) < now)
+            };
+            dropped.push(idle.iter().find(spare)?.1);
+        }
+        Some(dropped)
     }
 }
 
@@ -150,7 +249,7 @@ impl JobSource for ProviderStore {
     }
 
     fn job_spec(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
-        self.specs.lock().ok()?.get(digest).cloned()
+        self.specs.lock().ok()?.get(digest).map(|held| held.bytes.clone())
     }
 
     fn artifact(&self, sha256: &str) -> Option<Vec<u8>> {
@@ -218,9 +317,44 @@ struct TrackedProfile {
     job: JobProfile,
     store: Arc<DurableStore>,
     admitted: StdMutex<Option<Admitted>>,
+    clock: Arc<dyn Clock>,
+    /// The last runs, timed here. Not kept across a restart.
+    runs: StdMutex<VecDeque<RunTime>>,
+}
+
+/// One run, as this service timed it.
+#[derive(Debug, Clone, Copy)]
+struct RunTime {
+    task_id: [u8; 32],
+    started_at: u64,
+    /// `None` while it runs.
+    run_ms: Option<u64>,
 }
 
 impl TrackedProfile {
+    fn timed<T>(&self, task_id: [u8; 32], run: impl FnOnce() -> T) -> T {
+        let note = |run: RunTime| {
+            if let Ok(mut runs) = self.runs.lock() {
+                runs.retain(|r| r.task_id != task_id);
+                if runs.len() == MAX_REPORTED_TASKS {
+                    runs.pop_front();
+                }
+                runs.push_back(run);
+            }
+        };
+        let mut time = RunTime {
+            task_id,
+            started_at: self.clock.now(),
+            run_ms: None,
+        };
+        note(time);
+        let started = std::time::Instant::now();
+        let result = run();
+        time.run_ms = u64::try_from(started.elapsed().as_millis()).ok();
+        note(time);
+        result
+    }
+
     fn admit(&self, task: Option<Admitted>) {
         if let Ok(mut admitted) = self.admitted.lock() {
             *admitted = task;
@@ -246,7 +380,10 @@ impl TrackedProfile {
             return Ok(output);
         }
         self.store.started(task_id).map_err(|e| state_failed(&e))?;
-        match self.job.run(execution_spec, input_commitment, input) {
+        let outcome = self.timed(task_id, || {
+            self.job.run(execution_spec, input_commitment, input)
+        });
+        match outcome {
             Ok(output) => {
                 self.store.output(task_id, &output).map_err(|e| state_failed(&e))?;
                 Ok(output)
@@ -322,6 +459,65 @@ pub struct Capabilities {
     pub memory_limit_enforced: bool,
     /// Whether startup proved the runner has no loopback network.
     pub runner_network_denied: bool,
+}
+
+/// What the operator's own page shows: `provider-status-v1`. Identities, states,
+/// counts and times, and never an input or an output.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    /// `provider-status-v1`.
+    pub schema: &'static str,
+    /// When it was written.
+    pub written_at: u64,
+    /// `READY`, `BUSY`, `MODEL_UNAVAILABLE` or `CHAIN_UNAVAILABLE`.
+    pub state: &'static str,
+    /// Hex chain id of the network it signs for.
+    pub chain_id: String,
+    /// Whether the node answered the last time it was asked.
+    pub node_answers: bool,
+    /// The node's height then.
+    pub height: u64,
+    /// The unsigned part of the declaration.
+    pub capabilities: Capabilities,
+    /// The claims a consumer is sent.
+    pub claims: Claims,
+    /// Accepted accounts. `None`: the list cannot be read, so nobody is.
+    pub consumers: Option<Vec<ConsumerStatus>>,
+    /// The last tasks, newest first.
+    pub tasks: Vec<TaskStatus>,
+}
+
+/// An accepted account, in a [`StatusReport`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsumerStatus {
+    /// Its entry.
+    #[serde(flatten)]
+    pub consumer: Consumer,
+    /// Tasks with no outcome yet.
+    pub open_tasks: usize,
+}
+
+/// A task, in a [`StatusReport`].
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskStatus {
+    /// Hex task id.
+    pub task_id: String,
+    /// Hex account, if known.
+    pub submitter: Option<String>,
+    /// `waiting`, `running`, `anchoring`, `completed` or `failed`.
+    pub state: &'static str,
+    /// When it was registered.
+    pub registered_at: Option<u64>,
+    /// When its last run started, if this process ran it.
+    pub started_at: Option<u64>,
+    /// How long that run took.
+    pub run_ms: Option<u64>,
+    /// When its outcome was seen.
+    pub finished_at: Option<u64>,
+    /// Height of its receipt.
+    pub receipt_height: Option<u64>,
+    /// Its failure code.
+    pub failure_code: Option<String>,
 }
 
 /// `PUT /v1/job-specs` response.
@@ -429,6 +625,15 @@ struct Inner<C> {
     profile: Arc<TrackedProfile>,
     config: ProviderConfig,
     busy: AtomicBool,
+    /// Whether the node answered last time, and the height it gave.
+    node_seen: StdMutex<(bool, u64)>,
+}
+
+/// An authenticated caller that this provider accepts.
+#[derive(Debug, Clone)]
+struct Caller {
+    address: Address,
+    consumer: Consumer,
 }
 
 /// The service. Cheap to clone; every clone shares one state.
@@ -526,7 +731,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             metering,
         } = parts;
         for bytes in durable.read(|s| s.specs.clone())? {
-            store.insert(job_spec_digest(&bytes), bytes);
+            store.insert(job_spec_digest(&bytes), bytes, None, clock.now());
         }
         let identities = runtimes.iter().map(|r| r.identity()).collect();
         let job = JobProfile::new(Arc::clone(&store) as Arc<dyn JobSource>, runtimes, metering);
@@ -534,6 +739,8 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             job,
             store: Arc::clone(&durable),
             admitted: StdMutex::new(None),
+            clock: Arc::clone(&clock),
+            runs: StdMutex::new(VecDeque::new()),
         });
         let mut ids = IdSource::new(seed);
         let owner = LocalKey::from_seed(&ids.next("provider-owner"));
@@ -551,6 +758,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             config.control_plane.clone(),
         );
         cp.observe(&chain).await?;
+        let node_seen = StdMutex::new((true, cp.latest_height()));
         let dp = InMemoryDataPlane::new(Arc::clone(&clock), IdSource::new(ids.next("data-plane")));
         let worker = Worker::new(
             &mut ids,
@@ -581,6 +789,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 profile,
                 config,
                 busy: AtomicBool::new(false),
+                node_seen,
             }),
         };
         service.recover().await?;
@@ -733,8 +942,15 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 ),
                 None => (Vec::new(), [0u8; 32], 0),
             };
-            let admitted =
-                entry.ok_or(TASK_LOST).and_then(|entry| self.admit(core, task_id, &entry));
+            // The list cannot be read: nothing new runs until it can.
+            let Some(accepted) = self.still_accepted(core, task_id) else {
+                return Ok(());
+            };
+            let admitted = if accepted {
+                entry.ok_or(TASK_LOST).and_then(|entry| self.admit(core, task_id, &entry))
+            } else {
+                Err(CONSUMER_REVOKED)
+            };
             if let Err(reason) = admitted {
                 self.park_entry(task_id, reason, attempts, self.inner.clock.now())?;
                 core.open.remove(&task_id);
@@ -749,6 +965,21 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             break;
         }
         Ok(())
+    }
+
+    /// Whether the account that submitted this task is accepted now. `None`: the
+    /// list cannot be read.
+    fn still_accepted(&self, core: &Core, task_id: [u8; 32]) -> Option<bool> {
+        let Some(task) = core.cp.task(task_id) else {
+            return Some(true); // not a question of access: it is lost
+        };
+        match self.inner.config.consumers.find(&task.task.submitter) {
+            Ok(found) => Some(found.is_some()),
+            Err(e) => {
+                log::error!("provider: nobody is accepted: {e}");
+                None
+            }
+        }
     }
 
     /// Makes a receipt observed on-chain a durable outcome. The stored output
@@ -823,6 +1054,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/v1/capabilities", get(capabilities_route::<C>))
+            .route("/v1/declaration", get(declaration_route::<C>))
             .route("/v1/job-specs", put(job_spec_route::<C>))
             .route("/v1/inputs", put(upload_route::<C>))
             .route("/v1/tasks/:task_id/register", post(register_route::<C>))
@@ -861,6 +1093,129 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
         }
     }
 
+    /// The claims this provider signs, and its state.
+    fn claims(&self) -> (Claims, &'static str) {
+        let inner = &self.inner;
+        let mut claims = claims_of(&inner.config.claims_files);
+        let loaded: Vec<&ServedModel> = inner.config.models.iter().filter(|m| m.loaded()).collect();
+        let state = if !inner.node_seen.lock().is_ok_and(|seen| seen.0) {
+            "CHAIN_UNAVAILABLE"
+        } else if loaded.is_empty() && !inner.config.models.is_empty() {
+            "MODEL_UNAVAILABLE"
+        } else if inner.busy.load(Ordering::SeqCst) {
+            "BUSY"
+        } else {
+            "READY"
+        };
+        let set = |values: Vec<String>| ClaimValue::Set(values.into_iter().collect());
+        let runtimes = |part: fn(&RuntimeIdentity) -> &String| {
+            set(inner.identities.iter().map(|i| part(i).clone()).collect())
+        };
+        let word =
+            |yes: bool, a: &str, b: &str| ClaimValue::Token(if yes { a } else { b }.to_owned());
+        let contained = inner.config.contained;
+        let network_denied = contained.is_some_and(ContainmentProof::network_denied);
+        let own = [
+            (
+                dimension::AVAILABILITY_STATE,
+                ClaimValue::Token(state.to_owned()),
+            ),
+            (dimension::RUNTIME_FAMILY, runtimes(|i| &i.family)),
+            (dimension::RUNTIME_VERSION, runtimes(|i| &i.revision)),
+            (
+                dimension::HARDWARE_ACCELERATOR_CLASS,
+                runtimes(|i| &i.accelerator_class),
+            ),
+            (
+                dimension::EGRESS_MODE,
+                word(network_denied, "NONE", "UNRESTRICTED"),
+            ),
+            (
+                "x.mbongo.isolation",
+                word(contained.is_some(), "ENFORCED", "NONE"),
+            ),
+            (MODELS, set(loaded.iter().map(|m| m.tag()).collect())),
+        ];
+        // After the files: the service's own word about itself wins.
+        claims.extend(own.map(|(key, value)| (key.to_owned(), value)));
+        (claims, state)
+    }
+
+    /// The state of this provider, for its operator. It waits for no running
+    /// task.
+    pub fn report(&self) -> Result<StatusReport, JournalError> {
+        let inner = &self.inner;
+        let (claims, state) = self.claims();
+        let (node_answers, height) = inner.node_seen.lock().map_or((false, 0), |seen| *seen);
+        let runs: BTreeMap<[u8; 32], RunTime> = inner
+            .profile
+            .runs
+            .lock()
+            .map(|runs| runs.iter().map(|r| (r.task_id, *r)).collect())
+            .unwrap_or_default();
+        let accepted = inner.config.consumers.all().ok();
+        inner.durable.read(|s| {
+            let mut tasks: Vec<TaskStatus> = s
+                .tasks
+                .iter()
+                .map(|(task_id, t)| {
+                    let run = runs.get(task_id);
+                    let (state, receipt_height, failure_code) = match &t.terminal {
+                        Some(Terminal::Completed { receipt_height, .. }) => {
+                            ("completed", Some(*receipt_height), None)
+                        }
+                        Some(Terminal::Parked { code, .. }) => ("failed", None, Some(code.clone())),
+                        None if s.outputs.contains_key(task_id) => ("anchoring", None, None),
+                        None if s.started.contains_key(task_id) => ("running", None, None),
+                        None => ("waiting", None, s.last_failure.get(task_id).cloned()),
+                    };
+                    TaskStatus {
+                        task_id: hex::encode(task_id),
+                        submitter: t.submitter.map(|a| hex::encode(a.0)),
+                        state,
+                        registered_at: t.registered_at,
+                        started_at: run.map(|r| r.started_at),
+                        run_ms: run.and_then(|r| r.run_ms),
+                        finished_at: t.terminal_at,
+                        receipt_height,
+                        failure_code,
+                    }
+                })
+                .collect();
+            tasks.sort_by_key(|t| {
+                std::cmp::Reverse((t.finished_at.unwrap_or(u64::MAX), t.registered_at))
+            });
+            tasks.truncate(MAX_REPORTED_TASKS);
+            StatusReport {
+                schema: "provider-status-v1",
+                written_at: inner.clock.now(),
+                state,
+                chain_id: hex::encode(inner.chain_id.0),
+                node_answers,
+                height,
+                capabilities: self.capabilities(),
+                claims,
+                consumers: accepted.map(|list| {
+                    list.into_iter()
+                        .map(|(address, consumer)| ConsumerStatus {
+                            open_tasks: s.open_tasks(&address),
+                            consumer,
+                        })
+                        .collect()
+                }),
+                tasks,
+            }
+        })
+    }
+
+    async fn observe(&self, core: &mut Core) -> Result<(), crate::chain::ChainError> {
+        let seen = core.cp.observe(&self.inner.chain).await;
+        if let Ok(mut node_seen) = self.inner.node_seen.lock() {
+            *node_seen = (seen.is_ok(), core.cp.latest_height());
+        }
+        seen
+    }
+
     // ── the task loop ────────────────────────────────────────────────
 
     /// One step: observe the chain, park finished failures, run one attempt
@@ -868,7 +1223,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
     pub async fn tick(&self) -> Result<Option<AttemptOutcome>, crate::chain::ChainError> {
         let mut guard = self.inner.core.lock().await;
         let core = &mut *guard;
-        core.cp.observe(&self.inner.chain).await?;
+        self.observe(core).await?;
         core.cp.sweep(&mut core.dp);
         self.settle(core).await;
         if core.session_stale && Self::quiet(core) {
@@ -895,7 +1250,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 Ok(o) => outcome = Some(o),
                 Err(e) => log::warn!("provider: worker attempt error: {e}"),
             }
-            core.cp.observe(&self.inner.chain).await?;
+            self.observe(core).await?;
             self.settle(core).await;
             if let Err(e) = self.persist_control_plane(core) {
                 log::error!("provider: control-plane state not persisted: {e}");
@@ -949,17 +1304,19 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             .open
             .iter()
             .filter_map(|id| {
-                let failure = known.get(id);
+                let r = core.cp.task(*id)?;
+                if r.state != TaskState::Failed || r.lease.is_some() {
+                    return None;
+                }
+                let revoked = CONSUMER_REVOKED.to_owned();
+                let failure = match self.still_accepted(core, *id) {
+                    Some(false) => Some(&revoked),
+                    _ => known.get(id),
+                };
                 let terminal = failure.is_some_and(|f| *f != retryable);
-                core.cp.task(*id).and_then(|r| {
-                    (r.state == TaskState::Failed
-                        && r.lease.is_none()
-                        && (terminal || r.attempt_count >= max))
-                        .then(|| {
-                            let reason =
-                                failure.cloned().unwrap_or_else(|| ATTEMPTS_EXHAUSTED.to_owned());
-                            (*id, reason, r.attempt_count)
-                        })
+                (terminal || r.attempt_count >= max).then(|| {
+                    let reason = failure.cloned().unwrap_or_else(|| ATTEMPTS_EXHAUSTED.to_owned());
+                    (*id, reason, r.attempt_count)
                 })
             })
             .collect();
@@ -1000,7 +1357,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
         uri: &Uri,
         headers: &HeaderMap,
         body: &[u8],
-    ) -> Result<Address, ApiError> {
+    ) -> Result<Caller, ApiError> {
         // The signature does not cover a query, and no route takes one.
         if uri.query().is_some() {
             return Err(ApiError(
@@ -1028,6 +1385,17 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             },
         )
         .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        // Before anything is kept: an account that is not accepted leaves no trace.
+        let consumer = self
+            .inner
+            .config
+            .consumers
+            .find(&verified.signer)
+            .map_err(|e| {
+                log::error!("provider: nobody is accepted: {e}");
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "CONSUMERS_UNAVAILABLE")
+            })?
+            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, CONSUMER_NOT_AUTHORIZED))?;
         // Durable before acknowledged. If it cannot be recorded, the request
         // is refused: replay protection fails closed.
         self.inner
@@ -1045,7 +1413,10 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                     "AUTH_REPLAY_STORE_UNAVAILABLE".to_owned(),
                 ),
             })?;
-        Ok(verified.signer)
+        Ok(Caller {
+            address: verified.signer,
+            consumer,
+        })
     }
 
     /// Refuses, before anything reaches the chain, a job this provider
@@ -1084,7 +1455,16 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
         Ok(())
     }
 
-    async fn put_job_spec(&self, body: &[u8]) -> Result<Response, ApiError> {
+    fn declaration(&self) -> Result<Response, ApiError> {
+        let (claims, _) = self.claims();
+        let declaration = Declaration::new(self.executor(), claims, self.inner.clock.now());
+        let signed = declaration.sign(&self.inner.executor).map_err(|_| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "DECLARATION_UNAVAILABLE")
+        })?;
+        Ok(Json(signed).into_response())
+    }
+
+    async fn put_job_spec(&self, caller: &Caller, body: &[u8]) -> Result<Response, ApiError> {
         let refused = |e: &JobError| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
         let spec = JobSpec::from_canonical_bytes(body).map_err(|e| refused(&e))?;
         let limits = self.inner.config.limits;
@@ -1097,18 +1477,37 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 "PROVIDER_LIMIT_EXCEEDED",
             ));
         }
+        if !caller.consumer.admits(&spec) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                CONSUMER_LIMIT_EXCEEDED,
+            ));
+        }
         self.preflight(&spec).map_err(|e| refused(&e))?;
         let digest = job_spec_digest(body);
-        if !self.inner.store.holds(&digest) {
-            if self.inner.store.is_full() {
-                return Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "TOO_MANY_JOB_SPECS",
-                ));
+        let now = self.inner.clock.now();
+        if !self.inner.store.touch(&digest, caller.address, now) {
+            // Registration holds this too: a spec is not dropped under a task.
+            let mut core = self.inner.core.lock().await;
+            let used = self.inner.durable.read(|s| {
+                let open = s.tasks.values().filter(|t| t.terminal.is_none());
+                open.map(|t| t.job_digest).collect::<Option<BTreeSet<_>>>()
+            });
+            // `None`: a task from an older journal does not say which it uses.
+            let used = used.map_err(|e| state_error(&e))?;
+            let used =
+                used.unwrap_or_else(|| self.inner.store.job_spec_digests().into_iter().collect());
+            let dropped =
+                self.inner.store.room_for(caller.address, &used, now).ok_or_else(|| {
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_JOB_SPECS")
+                })?;
+            for old in dropped {
+                self.inner.durable.forget_spec(old).map_err(|e| state_error(&e))?;
+                self.inner.store.remove(&old);
             }
             self.inner.durable.add_spec(body).map_err(|e| state_error(&e))?;
-            self.inner.store.insert(digest, body.to_vec());
-            self.inner.core.lock().await.session_stale = true;
+            self.inner.store.insert(digest, body.to_vec(), Some(caller.address), now);
+            core.session_stale = true;
         }
         Ok((
             StatusCode::CREATED,
@@ -1119,13 +1518,14 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             .into_response())
     }
 
-    fn upload(&self, caller: Address, body: &[u8]) -> Result<Response, ApiError> {
+    fn upload(&self, caller: &Caller, body: &[u8]) -> Result<Response, ApiError> {
         let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
         let req: UploadRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
         let task_id = parse_hex32(&req.task_id, "INVALID_TASK_ID")?;
         let bytes = hex::decode(&req.input).map_err(|_| invalid())?;
-        if u64::try_from(bytes.len()).map_or(true, |n| n > self.inner.config.limits.max_input_bytes)
-        {
+        let most = self.inner.config.limits.max_input_bytes;
+        let most = caller.consumer.max_input_bytes.map_or(most, |own| own.min(most));
+        if u64::try_from(bytes.len()).map_or(true, |n| n > most) {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "INPUT_TOO_LARGE",
@@ -1143,15 +1543,17 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
                 "TASK_ALREADY_REGISTERED",
             ));
         }
+        self.has_room(caller)?;
         let object_ref = random_bytes::<32>();
         let upload = UploadEntry {
-            caller,
+            caller: caller.address,
             object_ref,
             input_commitment: commitment,
             input: HexBytes(bytes),
             uploaded_at: self.inner.clock.now(),
         };
-        self.inner.durable.add_upload(task_id, upload).map_err(|e| match e {
+        let held = caller.consumer.max_open_tasks;
+        self.inner.durable.add_upload(task_id, upload, held).map_err(|e| match e {
             StoreError::Full => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "STORE_FULL"),
             StoreError::State(e) => state_error(&e),
         })?;
@@ -1165,9 +1567,21 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             .into_response())
     }
 
+    /// Refuses an account that has as many open tasks as it may have.
+    fn has_room(&self, caller: &Caller) -> Result<(), ApiError> {
+        let open = self.inner.durable.read(|s| s.open_tasks(&caller.address));
+        if open.map_err(|e| state_error(&e))? >= caller.consumer.max_open_tasks {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                CONSUMER_TOO_MANY_TASKS,
+            ));
+        }
+        Ok(())
+    }
+
     async fn register(
         &self,
-        caller: Address,
+        caller: &Caller,
         task_id: [u8; 32],
         body: &[u8],
     ) -> Result<Response, ApiError> {
@@ -1178,8 +1592,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
 
         let mut guard = self.inner.core.lock().await;
         let core = &mut *guard;
-        core.cp
-            .observe(&self.inner.chain)
+        self.observe(core)
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "CHAIN_UNAVAILABLE"))?;
         let task = core
@@ -1188,7 +1601,7 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "TASK_NOT_ON_CHAIN"))?
             .task
             .clone();
-        if task.submitter != caller {
+        if task.submitter != caller.address {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "NOT_TASK_SUBMITTER"));
         }
         if task.executor != self.executor() {
@@ -1205,16 +1618,22 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             }
             return self.view_response(core, task_id);
         }
-        let known = parse_execution_spec(&task.execution_spec)
-            .ok()
-            .is_some_and(|digest| self.inner.store.job_spec(&digest).is_some());
-        if !known {
+        self.has_room(caller)?;
+        let known = parse_execution_spec(&task.execution_spec).ok().and_then(|digest| {
+            let bytes = self.inner.store.job_spec(&digest)?;
+            Some((digest, JobSpec::from_canonical_bytes(&bytes).ok()?))
+        });
+        let Some((job_digest, spec)) = known else {
             return Err(unprocessable("UNKNOWN_JOB_SPEC"));
+        };
+        // Checked here too: another account may have sent this job spec.
+        if !caller.consumer.admits(&spec) {
+            return Err(unprocessable(CONSUMER_LIMIT_EXCEEDED));
         }
         let upload = self
             .inner
             .durable
-            .read(|s| s.uploads.get(&(task_id, caller)).cloned())
+            .read(|s| s.uploads.get(&(task_id, caller.address)).cloned())
             .map_err(|e| state_error(&e))?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "INPUT_NOT_UPLOADED"))?;
         if upload.object_ref != object_ref {
@@ -1227,6 +1646,9 @@ impl<C: ChainClient + Clone + 'static> ProviderService<C> {
             input: Some(upload.input),
             input_commitment: upload.input_commitment,
             object_ref,
+            submitter: Some(caller.address),
+            job_digest: Some(job_digest),
+            registered_at: Some(self.inner.clock.now()),
             terminal: None,
             terminal_at: None,
         };
@@ -1347,6 +1769,19 @@ async fn capabilities_route<C: ChainClient + Clone + 'static>(
     Json(service.capabilities()).into_response()
 }
 
+/// For accepted accounts only: it describes the operator's computer.
+async fn declaration_route<C: ChainClient + Clone + 'static>(
+    State(service): State<ProviderService<C>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let r = service.authenticate(&method, &uri, &headers, &body);
+    r.and_then(|_| service.declaration())
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
 async fn job_spec_route<C: ChainClient + Clone + 'static>(
     State(service): State<ProviderService<C>>,
     method: Method,
@@ -1355,7 +1790,7 @@ async fn job_spec_route<C: ChainClient + Clone + 'static>(
     body: Bytes,
 ) -> Response {
     let r = match service.authenticate(&method, &uri, &headers, &body) {
-        Ok(_) => service.put_job_spec(&body).await,
+        Ok(caller) => service.put_job_spec(&caller, &body).await,
         Err(e) => Err(e),
     };
     r.unwrap_or_else(IntoResponse::into_response)
@@ -1369,7 +1804,7 @@ async fn upload_route<C: ChainClient + Clone + 'static>(
     body: Bytes,
 ) -> Response {
     let r = match service.authenticate(&method, &uri, &headers, &body) {
-        Ok(caller) => service.upload(caller, &body),
+        Ok(caller) => service.upload(&caller, &body),
         Err(e) => Err(e),
     };
     r.unwrap_or_else(IntoResponse::into_response)
@@ -1385,7 +1820,7 @@ async fn register_route<C: ChainClient + Clone + 'static>(
 ) -> Response {
     let auth = service.authenticate(&method, &uri, &headers, &body);
     let r = match (auth, parse_hex32(&task_id, "INVALID_TASK_ID")) {
-        (Ok(caller), Ok(id)) => service.register(caller, id, &body).await,
+        (Ok(caller), Ok(id)) => service.register(&caller, id, &body).await,
         (Err(e), _) | (_, Err(e)) => Err(e),
     };
     r.unwrap_or_else(IntoResponse::into_response)
@@ -1401,7 +1836,7 @@ async fn status_route<C: ChainClient + Clone + 'static>(
 ) -> Response {
     let auth = service.authenticate(&method, &uri, &headers, &body);
     let r = match (auth, parse_hex32(&task_id, "INVALID_TASK_ID")) {
-        (Ok(caller), Ok(id)) => service.status(caller, id).await,
+        (Ok(caller), Ok(id)) => service.status(caller.address, id).await,
         (Err(e), _) | (_, Err(e)) => Err(e),
     };
     r.unwrap_or_else(IntoResponse::into_response)
@@ -1417,7 +1852,7 @@ async fn result_route<C: ChainClient + Clone + 'static>(
 ) -> Response {
     let auth = service.authenticate(&method, &uri, &headers, &body);
     let r = match (auth, parse_hex32(&task_id, "INVALID_TASK_ID")) {
-        (Ok(caller), Ok(id)) => service.result(caller, id).await,
+        (Ok(caller), Ok(id)) => service.result(caller.address, id).await,
         (Err(e), _) | (_, Err(e)) => Err(e),
     };
     r.unwrap_or_else(IntoResponse::into_response)

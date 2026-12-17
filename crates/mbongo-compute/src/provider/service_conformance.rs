@@ -30,8 +30,8 @@ use mbongo_verification::RECEIPT_VERSION;
 use tokio::sync::MutexGuard;
 
 use super::{
-    Core, MeteringLog, ProviderConfig, ProviderLimits, ProviderParts, ProviderService,
-    ProviderStore, RegisterRequest, SharedProfile, UploadRequest, UploadResponse,
+    Caller, Consumer, Consumers, Core, MeteringLog, ProviderConfig, ProviderLimits, ProviderParts,
+    ProviderService, ProviderStore, RegisterRequest, SharedProfile, UploadRequest, UploadResponse,
 };
 use crate::chain::testing::FakeChain;
 use crate::chain::ChainClient;
@@ -191,6 +191,7 @@ impl ProviderSubject {
                 max_wall_ms: TEST_MAX_WALL_MS,
                 ..defaults.limits
             },
+            consumers: Consumers::accounts(&[ExecutorKey::from_seed(&SEED_CLIENT).address()]),
             ..defaults
         };
         let service = block_on(ProviderService::open(
@@ -264,6 +265,15 @@ impl ProviderSubject {
             Actor::OtherExecutor => self.other.clone(),
             Actor::Client => self.service.inner.owner.clone(),
             Actor::Stranger => self.stranger.clone(),
+        }
+    }
+
+    /// The client, as the service sees it once authenticated.
+    fn caller(&self) -> Caller {
+        let address = self.client.address();
+        Caller {
+            address,
+            consumer: Consumer::new("client", address),
         }
     }
 
@@ -454,19 +464,18 @@ impl Subject for ProviderSubject {
     /// The client's path: the job spec, the task on-chain, the input, the
     /// registration. A first tick lets the worker's session learn the job spec.
     async fn commit_task(&mut self) {
-        let accepted = self.service.put_job_spec(&self.spec).await;
+        let accepted = self.service.put_job_spec(&self.caller(), &self.spec).await;
         assert!(accepted.is_ok(), "job spec refused");
         self.service.tick().await.expect("tick");
         let task = self.task.clone();
         self.commit(&task).await;
         let task_id = task.task_id();
-        let client = self.client.address();
         let request = UploadRequest {
             task_id: hex::encode(task_id),
             input: hex::encode(INPUT),
         };
         let body = serde_json::to_vec(&request).expect("request");
-        let Ok(uploaded) = self.service.upload(client, &body) else {
+        let Ok(uploaded) = self.service.upload(&self.caller(), &body) else {
             panic!("input refused");
         };
         let bytes = axum::body::to_bytes(uploaded.into_body(), usize::MAX).await.expect("body");
@@ -475,7 +484,7 @@ impl Subject for ProviderSubject {
             object_ref: uploaded.object_ref,
         };
         let body = serde_json::to_vec(&request).expect("request");
-        let registered = self.service.register(client, task_id, &body).await;
+        let registered = self.service.register(&self.caller(), task_id, &body).await;
         assert!(registered.is_ok(), "registration refused");
         let mut core = self.core();
         self.service.admit_next(&mut core).expect("admission");
@@ -496,7 +505,7 @@ impl Subject for ProviderSubject {
             object_ref: hex::encode([0u8; 32]),
         };
         let body = serde_json::to_vec(&request).expect("request");
-        let registered = self.service.register(self.client.address(), probe.task_id(), &body).await;
+        let registered = self.service.register(&self.caller(), probe.task_id(), &body).await;
         assert!(
             registered.is_err(),
             "a task with no job spec was registered"

@@ -36,7 +36,7 @@ const MEMORY_CEILING_MIB: u64 = 512;
 /// Processes and threads in one job, in the contained run.
 const MAX_PIDS: u64 = 256;
 /// Every way a contained start must be refused.
-const REFUSALS: usize = 31;
+const REFUSALS: usize = 32;
 /// Two key files, two directories, the journal, the lock, two `/proc` entries.
 const PROBED_PATHS: u64 = 8;
 const NO_CAPABILITIES: &str = "0000000000000000";
@@ -365,6 +365,16 @@ impl Stack {
     }
 
     fn client_command(&self, name: &str, spec: &[u8], input: &[u8]) -> Result<Command, String> {
+        self.client_command_as("client.key", name, spec, input)
+    }
+
+    fn client_command_as(
+        &self,
+        key: &str,
+        name: &str,
+        spec: &[u8],
+        input: &[u8],
+    ) -> Result<Command, String> {
         let spec_file = self.base.join(format!("{name}.job.json"));
         let input_file = self.base.join(format!("{name}.input"));
         std::fs::write(&spec_file, spec).map_err(|e| e.to_string())?;
@@ -377,7 +387,7 @@ impl Stack {
             .arg("--input")
             .arg(&input_file)
             .arg("--key-file")
-            .arg(self.base.join("client.key"))
+            .arg(self.base.join(key))
             .args(["--rpc-url", &format!("http://127.0.0.1:{RPC_PORT}/rpc")])
             .args(["--rest-url", &format!("http://127.0.0.1:{REST_PORT}")])
             .args(["--timeout-secs", "90"])
@@ -438,6 +448,57 @@ async fn prove_vectors(stack: &Stack, chain: &RpcChainClient) -> Result<(), Stri
 }
 
 /// A failing runner: a named code, three attempts, no receipt.
+fn list_consumers(file: &Path, accounts: &[Address]) -> Result<(), String> {
+    let entries: Vec<Value> = accounts
+        .iter()
+        .map(|a| json!({"name": "harness", "account": hex::encode(a.0), "max_open_tasks": 8}))
+        .collect();
+    std::fs::write(file, json!({ "consumers": entries }).to_string()).map_err(|e| e.to_string())
+}
+
+/// An account that is not listed is refused, and so is one that was removed
+/// while the service runs. Listed again, it is served.
+fn prove_access(stack: &Stack, client: Address) -> Result<(), String> {
+    let file = stack.base.join("consumers.json");
+    std::fs::write(stack.base.join("stranger.key"), hex::encode([0x5Eu8; 32]))
+        .map_err(|e| e.to_string())?;
+    let spec = fixture_spec(
+        json!({}),
+        64,
+        json!({"max_wall_ms": 30_000, "max_memory_mib": 256}),
+    )?;
+    let run = |key: &str, name: &str| {
+        let out = stack
+            .client_command_as(key, name, &spec, b"[1]")?
+            .output()
+            .map_err(|e| format!("job_client: {e}"))?;
+        Ok::<_, String>((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    };
+    let refused = |(code, err): (Option<i32>, String), who: &str| {
+        if code == Some(3) && err.contains("CONSUMER_NOT_AUTHORIZED") {
+            Ok(())
+        } else {
+            Err(format!("{who}: {code:?} {}", err.trim()))
+        }
+    };
+    refused(
+        run("stranger.key", "stranger")?,
+        "an account that is not listed",
+    )?;
+    list_consumers(&file, &[])?;
+    refused(run("client.key", "revoked")?, "a revoked account")?;
+    list_consumers(&file, &[client])?;
+    let (code, err) = run("client.key", "listed-again")?;
+    if code != Some(0) {
+        return Err(format!("a listed account: {code:?} {}", err.trim()));
+    }
+    println!("  access: an unlisted account and a revoked one are refused, without a restart");
+    Ok(())
+}
+
 fn prove_failure(stack: &Stack) -> Result<(), String> {
     let path = repo_root().join("test-vectors/job/job-contract-v1.json");
     let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
@@ -679,6 +740,14 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             "PROTECTED_PATH",
             format!("chmod 0777 {base}/keys"),
             format!("chmod 0700 {base}/keys"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "consumers file readable by a runner",
+            "PROBE_READABLE",
+            format!("chmod 0644 {base}/consumers.json"),
+            format!("chmod 0640 {base}/consumers.json"),
             json!({}),
             Start::Launcher,
         ),
@@ -2396,6 +2465,14 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             }
             None => repo_root().join("scripts/fixtures/mbongo-runner-fixture.mjs"),
         };
+        // The operator's file: the provider reads it, and a runner must not.
+        let consumers = base.join("consumers.json");
+        list_consumers(&consumers, &[client.address()])?;
+        if let Some(c) = &contained {
+            let gid = c.provider_gid;
+            let file = consumers.display();
+            shell(&format!("chown root:{gid} {file} && chmod 0640 {file}"))?;
+        }
         let isolation = match &contained {
             Some(c) => json!({
                 "mode": "required",
@@ -2419,6 +2496,7 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             "artifact_dir": base.join("artifacts"),
             "work_dir": base.join("work"),
             "isolation": isolation,
+            "consumers_file": consumers,
             "runtimes": [{
                 "family": "test-fixture",
                 "revision": "1",
@@ -2466,6 +2544,7 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             prove_transport(&stack, &mut provider, &provider_log, &config_file, &config).await?;
         }
         prove_vectors(&stack, &chain).await?;
+        prove_access(&stack, client.address())?;
         prove_failure(&stack)?;
         prove_exclusive_state(&stack, &config_file)?;
         if stack.contained.is_some() {

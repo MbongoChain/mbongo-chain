@@ -9,7 +9,9 @@
 //! configuration: no endpoint chooses it.
 //!
 //! The configuration names the node, the executor key file, the artifact
-//! directory, the runtimes and the isolation mode, which has no default.
+//! directory, the runtimes, the file that lists the accounts it accepts, and
+//! the isolation mode. Neither of the last two has a default, and an account
+//! that is not listed is refused.
 //! `required` is Linux only and refuses to start unless containment is proven
 //! (`docs/runbooks/PROVIDER_CONTAINMENT_LINUX.md`). `none` isolates nothing,
 //! and is for controlled local testing only.
@@ -23,16 +25,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use mbongo_compute::chain::RpcChainClient;
+use mbongo_compute::chain::{ChainClient, RpcChainClient};
 use mbongo_compute::clock::SystemClock;
 use mbongo_compute::job::{JobSource, MeteringSink, RuntimeAdapter, RuntimeIdentity};
 use mbongo_compute::mvp::client::{load_key_file, parse_hex32, random_bytes};
 use mbongo_compute::network::NetworkArgs;
+use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::containment::{Containment, ContainmentConfig};
 use mbongo_compute::provider::durable::DurableStore;
 use mbongo_compute::provider::runner::{RunnerConfig, SubprocessRuntime, RUNNER_CONTRACT};
 use mbongo_compute::provider::service::{
-    MeteringLog, ProviderConfig, ProviderParts, ProviderService, ProviderStore,
+    MeteringLog, ProviderConfig, ProviderParts, ProviderService, ProviderStore, ServedModel,
 };
 use mbongo_core::ChainId;
 use serde::Deserialize;
@@ -68,6 +71,9 @@ struct RuntimeEntry {
     /// open connection to it, and can open no other. Needs `isolation` with
     /// the network denied.
     model_socket: Option<PathBuf>,
+    /// The models it serves, for the declaration.
+    #[serde(default)]
+    models: Vec<ServedModel>,
 }
 
 /// The runner's network. It has no default either.
@@ -119,6 +125,16 @@ struct Config {
     work_dir: PathBuf,
     isolation: Isolation,
     runtimes: Vec<RuntimeEntry>,
+    /// The accounts accepted: `{"consumers": [{"name", "account", ...}]}`.
+    /// Read again for each request, so a change needs no restart.
+    consumers_file: PathBuf,
+    /// What the operator's tools measured of this computer, for the
+    /// declaration.
+    #[serde(default)]
+    claims_files: Vec<PathBuf>,
+    /// Where to write this provider's state for its operator. No input and no
+    /// output goes there.
+    status_file: Option<PathBuf>,
 }
 
 /// Runs after the state is open: the lock is held, so the jobs a crash left
@@ -145,6 +161,8 @@ fn contain(config: &Config, config_file: &Path) -> Result<Option<Arc<Containment
     let mut denied = denied_paths.clone();
     let state = std::fs::read_dir(&config.state_dir).map_err(|e| format!("state: {}", e.kind()))?;
     denied.extend(state.filter_map(Result::ok).map(|e| e.path()));
+    denied.push(config.consumers_file.clone());
+    denied.extend(config.status_file.clone());
     let mut expected = vec![std::env::current_exe().unwrap_or_default()];
     expected.extend(std::fs::canonicalize(config_file).ok());
     let programs = config.runtimes.iter().flat_map(|r| &r.command).map(PathBuf::from);
@@ -198,6 +216,23 @@ async fn bind(address: SocketAddr) -> Result<tokio::net::TcpListener, String> {
     }
 }
 
+/// Replaces the status file every two seconds. A reader never sees half of one.
+async fn report<C: ChainClient + Clone + 'static>(service: ProviderService<C>, file: PathBuf) {
+    let next = file.with_extension("next");
+    loop {
+        let written = service
+            .report()
+            .map_err(|e| e.to_string())
+            .and_then(|report| serde_json::to_vec(&report).map_err(|e| e.to_string()))
+            .and_then(|bytes| std::fs::write(&next, bytes).map_err(|e| e.kind().to_string()))
+            .and_then(|()| std::fs::rename(&next, &file).map_err(|e| e.kind().to_string()));
+        if let Err(e) = written {
+            log::warn!("provider: status not written: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Ctrl-C, or `SIGTERM` where there is one.
 async fn stop_signal() {
     #[cfg(unix)]
@@ -226,15 +261,32 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
         .ok()
         .and_then(|k| parse_hex32(k.trim()))
         .ok_or("state key: expected 64 hex characters")?;
-    let mut provider_config = ProviderConfig::default();
+    let mut provider_config = ProviderConfig {
+        consumers: Consumers::File(config.consumers_file.clone()),
+        claims_files: config.claims_files.clone(),
+        ..ProviderConfig::default()
+    };
+    let accepted = provider_config.consumers.all().map_err(|e| e.to_string())?.len();
+    for runtime in &config.runtimes {
+        let socket = runtime.model_socket.clone();
+        provider_config.models.extend(runtime.models.iter().map(|m| ServedModel {
+            socket: socket.clone(),
+            ..m.clone()
+        }));
+    }
     let durable = DurableStore::open(&config.state_dir, &state_key, provider_config.retention)
         .map_err(|e| e.to_string())?;
+    // It must exist to be proven unreadable for a runner.
+    if let Some(file) = &config.status_file {
+        std::fs::write(file, "{}").map_err(|e| format!("status file: {}", e.kind()))?;
+    }
     let containment = contain(&config, config_file)?;
     provider_config.contained = containment.as_ref().map(|c| c.proof());
     let network = provider_config.contained.is_some_and(|p| p.network_denied());
     let models: BTreeSet<_> =
         config.runtimes.iter().filter_map(|r| r.model_socket.clone()).collect();
     let models = models.len();
+    let status_file = config.status_file.clone();
     let store = Arc::new(ProviderStore::new(config.artifact_dir));
     let mut runtimes: Vec<Arc<dyn RuntimeAdapter>> = Vec::new();
     for r in config.runtimes {
@@ -292,6 +344,7 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
     println!("RUNNER_NETWORK={}", if network { "DENIED" } else { "OPEN" });
     println!("RUNNER_SOCKETS={}", if network { "DENIED" } else { "OPEN" });
     println!("MODEL_SERVERS={models}");
+    println!("CONSUMERS={accepted}");
     println!("STATE=DURABLE");
     println!("EXECUTION=AT_LEAST_ONCE (one receipt per task; a runner may run twice)");
     let ticker = {
@@ -306,6 +359,9 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
         })
     };
     let stop_ticking = ticker.abort_handle();
+    if let Some(file) = status_file {
+        tokio::spawn(report(service.clone(), file));
+    }
     let result = axum::serve(listener, service.router())
         .with_graceful_shutdown(async move {
             stop_signal().await;

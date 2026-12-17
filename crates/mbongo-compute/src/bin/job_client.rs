@@ -15,6 +15,10 @@
 //! that provider's own trust anchors. `--provider <url> --executor <hex>` is
 //! plain HTTP, for a provider on this host only.
 //!
+//! `--declaration` submits nothing: it asks the provider for its signed
+//! declaration, verifies it, and prints it with the decision of
+//! `provider-policy-v1` for the `--model` values given.
+//!
 //! Prints a JSON report and exits 0 on a verified result; exits 3 when the
 //! job failed or could not be verified, with the code on stderr. The key is
 //! read from a file, never the command line.
@@ -25,6 +29,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use mbongo_compute::chain::RpcChainClient;
+use mbongo_compute::clock::{Clock, SystemClock};
 use mbongo_compute::mvp::client::{load_key_file, parse_hex32};
 use mbongo_compute::network::NetworkArgs;
 use mbongo_compute::provider::client::{run_job, ProviderClient, WaitPolicy};
@@ -44,12 +49,18 @@ struct Cli {
     /// recipient and the task's executor.
     #[arg(long, requires = "provider")]
     executor: Option<String>,
+    /// Print the provider's verified declaration, and submit nothing.
+    #[arg(long, conflicts_with_all = ["job_spec", "input"])]
+    declaration: bool,
+    /// With `--declaration`: an acceptable model, `<id>@<SHA-256>`.
+    #[arg(long, requires = "declaration")]
+    model: Vec<String>,
     /// The canonical job spec.
-    #[arg(long)]
-    job_spec: PathBuf,
+    #[arg(long, required_unless_present = "declaration")]
+    job_spec: Option<PathBuf>,
     /// The input bytes.
-    #[arg(long)]
-    input: PathBuf,
+    #[arg(long, required_unless_present = "declaration")]
+    input: Option<PathBuf>,
     /// File holding the client's key seed (64 hex characters).
     #[arg(long)]
     key_file: PathBuf,
@@ -70,21 +81,46 @@ struct Cli {
 async fn run(cli: Cli) -> Result<String, String> {
     let chain_id = cli.network.chain_id()?;
     let key = load_key_file(&cli.key_file)?;
-    let read = |p: &PathBuf| std::fs::read(p).map_err(|e| format!("read: {}", e.kind()));
-    let (job_spec, input) = (read(&cli.job_spec)?, read(&cli.input)?);
-    let chain = RpcChainClient::new(cli.rpc_url, cli.rest_url);
-    let client = if let Some(file) = &cli.provider_endpoint {
+    let (executor, client) = if let Some(file) = &cli.provider_endpoint {
         let endpoint = ProviderEndpoint::load(file).map_err(|e| e.to_string())?;
-        ProviderClient::secure(&endpoint, key.clone())
+        (
+            endpoint.executor(),
+            ProviderClient::secure(&endpoint, key.clone()),
+        )
     } else {
         let provider = cli.provider.as_deref().ok_or("no provider")?;
         let executor = cli.executor.as_deref().and_then(parse_hex32);
         let executor = executor.ok_or("executor is not 32 bytes of hex")?;
-        ProviderClient::new(provider, key.clone(), Address(executor))
+        let executor = Address(executor);
+        (
+            executor,
+            ProviderClient::new(provider, key.clone(), executor),
+        )
+    };
+    let client = client.map_err(|e| e.to_string())?;
+    let timeout = Duration::from_secs(cli.timeout_secs);
+    if cli.declaration {
+        let asked = tokio::time::timeout(timeout, client.declaration()).await;
+        let (declaration, signed) =
+            asked.map_err(|_| "timed out: the declaration")?.map_err(|e| e.to_string())?;
+        let decision = declaration.assess(executor, &cli.model, SystemClock.now());
+        let codes: Vec<String> = decision.codes().iter().map(ToString::to_string).collect();
+        return Ok(serde_json::json!({
+            "declaration": declaration,
+            "signed": signed,
+            "eligible": decision.eligible,
+            "reasons": codes,
+        })
+        .to_string());
     }
-    .map_err(|e| e.to_string())?;
+    let read = |p: &Option<PathBuf>| {
+        let path = p.as_ref().ok_or("no job")?;
+        std::fs::read(path).map_err(|e| format!("read: {}", e.kind()))
+    };
+    let (job_spec, input) = (read(&cli.job_spec)?, read(&cli.input)?);
+    let chain = RpcChainClient::new(cli.rpc_url, cli.rest_url);
     let wait = WaitPolicy {
-        timeout: Duration::from_secs(cli.timeout_secs),
+        timeout,
         poll: Duration::from_millis(300),
     };
     let report = run_job(&client, &chain, &key, &chain_id, &job_spec, &input, wait)
