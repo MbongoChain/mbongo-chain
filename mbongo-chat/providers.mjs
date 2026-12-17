@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ComputeError } from "./compute.mjs";
+import { serverName } from "./relay.mjs";
 import { replace } from "./users.mjs";
 
 export const QUEUE = 4; // per provider: the running request and three behind it
@@ -178,5 +179,11 @@ export function createPool({ entries, compute, models, now = Date.now }) {
       }
     }
   }
-  return { providers, infer, names: () => entries().map((e) => e.name) };
+  /** Where the provider of this name answers, for a private connection, if this user may use it. The same rules as for a request. */
+  async function permitted(user, name) {
+    const p = current().find(({ entry }) => serverName("provider", entry.executor) === name);
+    if (!p?.entry.url || p.entry.suspended || !allowed(user, p)) return null;
+    return trusted(user, p, await state(p)) ? p.entry.url : null;
+  }
+  return { providers, infer, permitted, names: () => entries().map((e) => e.name) };
 }

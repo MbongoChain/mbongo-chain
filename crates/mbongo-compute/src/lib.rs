@@ -68,6 +68,7 @@ pub mod job;
 pub mod mvp;
 pub mod network;
 pub mod policy;
+pub mod private_transport;
 pub mod profiles;
 pub mod provider;
 pub mod replay;

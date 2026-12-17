@@ -2680,6 +2680,8 @@ dependencies = [
  "env_logger",
  "getrandom 0.2.16",
  "hex",
+ "hyper 1.8.1",
+ "hyper-util",
  "log",
  "mbongo-core",
  "mbongo-verification",

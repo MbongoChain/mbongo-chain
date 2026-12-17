@@ -14,6 +14,7 @@ import { LIKELIEST } from "../../mbongo-chat/probabilities.mjs";
 import { ENVIRONMENT, MODEL } from "../../mbongo-chat/setup.mjs";
 import { conforming } from "../../mbongo-chat/test/schema.mjs";
 import { createVerification } from "../../mbongo-chat/verification.mjs";
+import { privateRequests } from "../private/acceptance.mjs";
 import { NOWHERE, search } from "../provider/traces.mjs";
 
 const [programs, work, engineDir, modelFile, executor, identity] = process.argv.slice(2);
@@ -65,9 +66,10 @@ async function provider(name, command, environment = ENVIRONMENT, runner = ours)
   const operator = (...args) => execFileSync(path.join(programs, "mvp_service"), ["--dev", ...args], { encoding: "utf8", env: { ...process.env, MBONGO_MVP_EXECUTOR_KEY_FILE: key } });
   operator("fund-executor", "--funder-key-file", base.client_key_file);
   const address = operator("executor-address").trim();
-  writeFileSync(path.join(dir, "consumers.json"), JSON.stringify({ consumers: [{ name: "acceptance", account: "0xe734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58" }] }));
+  const accept = (...accounts) => writeFileSync(path.join(dir, "consumers.json"), JSON.stringify({ consumers: ["0xe734ea6c2b6257de72355e472aa05a4c487e6b463c029ed306df2f01b5636b58", ...accounts].map((account, i) => ({ name: `acceptance ${i}`, account })) }));
+  accept();
   writeFileSync(path.join(dir, "provider.json"), JSON.stringify({
-    bind: `127.0.0.1:${port}`, rpc_url: base.rpc_url, rest_url: base.rest_url, executor_key_file: key, state_dir: path.join(dir, "state"),
+    bind: `127.0.0.1:${port}`, private_bind: `127.0.0.1:${ports++}`, rpc_url: base.rpc_url, rest_url: base.rest_url, executor_key_file: key, state_dir: path.join(dir, "state"),
     state_key_file: path.join(dir, "state.key"), artifact_dir: path.join(dir, "artifacts"), work_dir: path.join(dir, "work"), isolation: { mode: "none" },
     consumers_file: path.join(dir, "consumers.json"), claims_files: existsSync(claims) ? [claims] : [],
     runtimes: [{
@@ -79,7 +81,7 @@ async function provider(name, command, environment = ENVIRONMENT, runner = ours)
   const service = start(name, path.join(programs, "provider_service"), ["--config", path.join(dir, "provider.json"), "--dev"]);
   const compute = createCompute({ ...base, environment, executor: address, provider_url: `http://127.0.0.1:${port}` });
   await until(name, async () => (await compute.declaration([MODEL]))?.eligible);
-  return { name, compute, address, url: `http://127.0.0.1:${port}`, lies: path.join(dir, "lies"), stop: service.stop };
+  return { name, compute, address, accept, url: `http://127.0.0.1:${port}`, lies: path.join(dir, "lies"), stop: service.stop };
 }
 const honestRunner = path.join(ours, "runner.mjs");
 const liar = (how, url) => (lies, env) => [path.join(here, "dishonest-runner.mjs"), how, lies, url, MODEL.sha256, "--environment", env];
@@ -380,5 +382,10 @@ step("no plaintext is left by a verification");
   assert.deepEqual(traces(), NOWHERE);
   assert.ok(searches >= 5, `only ${searches} searches`);
   console.log(`  searched ${searches} times during a verification and once after: in no file, argument, environment or log`);
+}
+{
+  const p = await provider("private-liar", liar("invented", "http://127.0.0.1:1"));
+  await privateRequests({ programs, work, executor, identity, liar: p, step, until });
+  await p.stop();
 }
 console.log("\nresults", JSON.stringify(results));
