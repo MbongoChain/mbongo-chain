@@ -86,6 +86,10 @@ name = "provider_service"
 path = "src/bin/provider_service.rs"
 
 [[bin]]
+name = "mbongo_verifier"
+path = "src/bin/mbongo_verifier.rs"
+
+[[bin]]
 name = "job_client"
 path = "src/bin/job_client.rs"
 

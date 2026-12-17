@@ -112,3 +112,9 @@ a { color: var(--green); }
 #providers dd { overflow-wrap: anywhere; }
 #messages { grid-row: 3; }
 #composer { grid-row: 4; }
+.verification { display: grid; gap: 8px; justify-items: start; }
+.verification b { color: var(--text); }
+.verification b.ok { color: var(--green); }
+.verification b.error { color: var(--red); }
+.verification button { padding: 5px 10px; color: var(--text); }
+.verification details { width: 100%; }

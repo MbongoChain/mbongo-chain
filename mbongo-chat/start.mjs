@@ -6,12 +6,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createNode } from "./compute.mjs";
+import { createNode, recompute } from "./compute.mjs";
 import { createGateway } from "./gateway.mjs";
 import { RUNTIME } from "./job.mjs";
 import { createPool, registry } from "./providers.mjs";
-import { connection, MODEL, prepare, secret } from "./setup.mjs";
+import { connection, MODEL, prepare, readVerifier, secret } from "./setup.mjs";
 import { createUsers } from "./users.mjs";
+import { createVerification } from "./verification.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tools = path.resolve(here, "..", "scripts", "provider");
@@ -152,7 +153,7 @@ async function startProvider() {
   await until("the provider", async () => (await connect(entry).declaration(models))?.eligible, 60);
   const known = registry(dir).list();
   const before = known.find((e) => e.name === LOCAL);
-  registry(dir).save([...known.filter((e) => e.name !== LOCAL), { ...(before?.executor === executor && { measured: before.measured }), ...entry }]);
+  registry(dir).save([...known.filter((e) => e.name !== LOCAL), { ...(before?.executor === executor && { measured: before.measured, suspended: before.suspended }), ...entry }]);
   console.log(`provider: ${executor}`);
 
   if (config.console_port) {
@@ -168,7 +169,8 @@ if (local) await startProvider();
 
 const entries = () => registry(dir).list().filter((e) => local || e.name !== LOCAL);
 if (entries().length === 0) stop("no provider: add one with admin.mjs, see README.md");
-const gateway = createGateway({ pool: createPool({ entries, compute: connect, models }), node, users, models, port: config.port });
+const verification = createVerification({ dir, providers: registry(dir), verifier: () => readVerifier(dir), recompute: (verifier, evidence) => recompute(config, verifier, evidence) });
+const gateway = createGateway({ verification, pool: createPool({ entries, compute: connect, models }), node, users, models, port: config.port });
 gateway.on("error", (e) => { console.error(`gateway: ${e.code}`); shutdown(1); });
 gateway.listen(config.port, "127.0.0.1", () => {
   console.log(`\nMbongo Chat: http://127.0.0.1:${config.port}\naccess key:  ${at("api.key")}\nproviders:   ${entries().map((e) => e.name).join(", ")}\nCtrl-C to stop.`);

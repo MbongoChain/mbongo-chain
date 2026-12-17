@@ -11,7 +11,7 @@
   <main id="sign-in" hidden>
     <form id="key-form">
       <h1>Mbongo Chat</h1>
-      <p>Private preview by Mbongo Labs, for synthetic and non-sensitive text only. <strong>The operator of this gateway and the compute provider can read your conversations.</strong></p>
+      <p>Private preview by Mbongo Labs, for synthetic and non-sensitive text only. <strong>The operator of this gateway, the compute provider, and a verifier if there is one, can read your conversations.</strong></p>
       <label for="key">Access key</label>
       <input id="key" type="password" autocomplete="off" spellcheck="false" required>
       <p id="key-error" class="error" role="alert"></p>
@@ -44,7 +44,7 @@
         <textarea id="prompt" rows="1" placeholder="Write a message" maxlength="6000"></textarea>
         <button id="send" class="primary">Send</button>
         <button id="cancel" type="button" hidden>Stop waiting</button>
-        <p>Synthetic, non-sensitive text only. The operator of this gateway, and the provider that answers, can read every conversation. Answers can be wrong.</p>
+        <p>Synthetic, non-sensitive text only. The operator of this gateway, and the provider that answers, can read every conversation.<span id="verifier"></span> Answers can be wrong.</p>
       </form>
     </section>
   </div>

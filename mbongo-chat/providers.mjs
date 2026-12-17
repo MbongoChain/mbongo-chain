@@ -15,6 +15,11 @@ const ELSEWHERE = ["provider_unavailable", "provider_refused", "timeout", "infer
 export const registry = (dir) => {
   const file = path.join(dir, "providers.json");
   return {
+    /** Says why a provider gets no new request, or, with null, that it does again. */
+    suspend(name, reason) {
+      const providers = this.list();
+      this.save(providers.map(({ suspended, ...e }) => (e.name !== name ? { ...e, ...(suspended && { suspended }) } : { ...e, ...(reason && { suspended: reason }) })));
+    },
     list: () => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).providers : []),
     save: (providers) => replace(file, { providers }),
   };
@@ -38,7 +43,7 @@ export async function measure(compute, model, now = Date.now) {
       name, task_id: r.mbongo.task_id, receipt_height: r.mbongo.receipt.height, duration_ms: r.mbongo.duration_ms,
       expected_answer: expected.test(r.content), answer_bytes: Buffer.byteLength(r.content),
       // The provider's own figure, kept because it must at least fit within ours.
-      declared_inference_ms: r.mbongo.inference_ms, declared_time_fits: r.mbongo.inference_ms <= r.mbongo.duration_ms,
+      declared_inference_ms: r.mbongo.inference_ms, declared_time_fits: r.mbongo.inference_ms === null || r.mbongo.inference_ms <= r.mbongo.duration_ms,
     });
   }
   const issued = Math.floor(now() / 1000);
@@ -119,8 +124,8 @@ export function createPool({ entries, compute, models, now = Date.now }) {
       return {
         name: p.entry.name,
         executor: p.entry.executor,
-        state: told === null ? "UNREACHABLE" : told.refused ? "REFUSED" : !trusted(user, p, told) ? "NOT_ISOLATED" : claims["availability.state"],
-        available: told?.eligible === true && trusted(user, p, told),
+        state: p.entry.suspended ? "SUSPENDED" : told === null ? "UNREACHABLE" : told.refused ? "REFUSED" : !trusted(user, p, told) ? "NOT_ISOLATED" : claims["availability.state"],
+        available: !p.entry.suspended && told?.eligible === true && trusted(user, p, told),
         queue: depth(p),
         queue_limit: QUEUE,
         models: models.filter((m) => serves(told, m)).map((m) => m.id),
@@ -132,7 +137,7 @@ export function createPool({ entries, compute, models, now = Date.now }) {
 
   /** Those that can answer this now. */
   async function candidates(user, request, tried) {
-    const list = current().filter((p) => allowed(user, p) && !tried.includes(p.entry.name) && (request.provider === null || p.entry.name === request.provider));
+    const list = current().filter((p) => !p.entry.suspended && allowed(user, p) && !tried.includes(p.entry.name) && (request.provider === null || p.entry.name === request.provider));
     const ready = [];
     for (const p of list) {
       const told = await state(p);

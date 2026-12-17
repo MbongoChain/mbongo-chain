@@ -15,6 +15,7 @@ function pool(providers, now = { at: 0 }) {
   const names = Object.keys(providers);
   const entries = () => names.filter((n) => !providers[n].removed).map((name) => ({
     name, executor: name, url: name, client_key_file: name,
+    ...(providers[name].suspended && { suspended: providers[name].suspended }),
     ...(providers[name].latency && { measured: { "commercial.latency_ms": providers[name].latency, expires_at: 1e9 } }),
   }));
   const compute = ({ name }) => ({
@@ -110,6 +111,16 @@ test("a provider taken out of the registry gets no new request", async () => {
   providers.a.removed = true;
   assert.equal((await ask(p)).content, "b");
   await assert.rejects(ask(p, "a"), { code: "provider_unavailable" });
+});
+test("a provider whose answer did not match gets nothing, even by name, until its operator resumes it", async () => {
+  const providers = { a: { latency: 1 }, b: { latency: 2 } };
+  const p = pool(providers);
+  providers.a.suspended = { reason: "VERIFICATION_MISMATCH" };
+  assert.equal((await ask(p)).content, "b");
+  await assert.rejects(ask(p, "a"), { code: "provider_unavailable" });
+  assert.deepEqual((await p.providers(user)).map((x) => [x.state, x.available]), [["SUSPENDED", false], ["READY", true]]);
+  delete providers.a.suspended;
+  assert.equal((await ask(p)).content, "a");
 });
 test("measurements are this gateway's, with their tasks and an end", async () => {
   let n = 0;

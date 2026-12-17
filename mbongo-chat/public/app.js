@@ -19,6 +19,7 @@ let conversations = store.get("conversations", []);
 let current = null; // a conversation
 let active = null; // { conversation, entry, controller, started }
 for (const c of conversations) for (const m of c.messages) if (m.pending) Object.assign(m, { pending: false, error: "The page was reloaded before the answer came." });
+  else if (m.verification?.state === "pending") m.verification = null;
 
 const save = () => store.set("conversations", conversations);
 const api = (route, options = {}) => fetch(route, {
@@ -81,8 +82,8 @@ function receipt(m) {
   const verified = m.evidence.status === "verified";
   const row = (name, value, mono) => [el("dt", {}, name), el("dd", { className: mono ? "mono" : "" }, value)];
   const box = el("details", { className: "receipt" },
-    el("summary", {}, el("span", { className: verified ? "ok" : "error" }, verified ? "✓ Receipt verified" : "Receipt not verified"),
-      verified ? ` · ${seconds(m.evidence.duration_ms)} in total, ${seconds(m.evidence.inference_ms)} for the model` : ""),
+    el("summary", {}, el("span", { className: !verified ? "error" : m.verification?.outcome === "MISMATCH" ? "" : "ok" }, verified ? "✓ Signed receipt verified" : "Receipt not verified"),
+      verified ? ` · ${seconds(m.evidence.duration_ms)} in total${m.evidence.inference_ms === null ? "" : `, ${seconds(m.evidence.inference_ms)} for the model`}` : ""),
     el("dl", {},
       ...row("Task", m.evidence.task_id ?? "None", true),
       ...row("Task recorded", block(m.evidence.task)),
@@ -92,13 +93,82 @@ function receipt(m) {
       ...(m.evidence.attempts?.length ? row("Tried before", m.evidence.attempts.map((a) => `${a.provider}: ${a.code.replaceAll("_", " ")}`).join("; ")) : []),
       ...(verified ? [
         ...row("Checked", el("ul", {}, ...m.evidence.checks.map((c) => el("li", {}, c)))),
-        ...row("Not proven", "That the answer is right, or which model wrote it: the provider declares its model and its time."),
+        ...row("Not proven", "That the answer is right. A receipt alone does not show which model wrote it: the provider declares it."),
         ...row("Tokens", `${m.evidence.usage.prompt_tokens} read, ${m.evidence.usage.completion_tokens} written`),
       ] : [])));
   box.open = m.open ?? false;
   box.addEventListener("toggle", () => { m.open = box.open; });
   const href = m.evidence.receipt?.explorer_url;
-  return el("div", {}, box, verified && href ? el("p", { className: "receipt" }, el("a", { href, target: "_blank", rel: "noopener noreferrer" }, "View the receipt in Mbongo Explorer")) : null);
+  return el("div", {}, box, verified && href ? el("p", { className: "receipt" }, el("a", { href, target: "_blank", rel: "noopener noreferrer" }, "View the receipt in Mbongo Explorer")) : null,
+    verified ? verification(m) : null);
+}
+
+// ---- computing an answer again: apart from its receipt, because it says something else
+const REASONS = {
+  VERIFIER_UNREACHABLE: "the verifier does not answer", VERIFIER_BUSY: "the verifier has too many requests", CALLER_NOT_AUTHORIZED: "the verifier does not accept this gateway",
+  ENGINE_FAILED: "its engine failed", VERIFIER_NOT_REPRODUCIBLE: "its own two answers differ, so it can say nothing",
+};
+const VERDICTS = {
+  REPRODUCED: ["ok", "✓ Independently reproduced"], MISMATCH: ["error", "▲ Verification mismatch"],
+  INCOMPATIBLE_ENVIRONMENT: ["", "Verification unavailable"], UNAVAILABLE: ["", "Verification unavailable"],
+};
+const NOT_SHOWN = "Not shown: who computed this answer first, on which computer, or that it is right. A copied answer with the same bytes would pass too.";
+function verification(m) {
+  const v = m.verification, who = status?.verifier;
+  const line = (...parts) => el("div", { className: "receipt verification" }, ...parts);
+  if (v?.state === "pending") return line(el("p", { id: v.started === verifying?.started ? "verifying" : "" }, verifyingText(v)));
+  if (!v || v.state === "failed") {
+    if (!m.evidence.replay) return line(el("p", {}, "Independent verification is not available: this provider’s answers cannot be computed again."));
+    if (!status) return null;
+    if (!who) return line(el("p", {}, "Independent verification is not available: this gateway has no verifier."));
+    return line(v ? el("p", {}, `${v.message} The answer was not verified again.`) : null,
+      el("button", { type: "button", disabled: Boolean(verifying), onclick: () => verify(m) }, "Compute it again to verify"),
+      el("p", {}, `${who.name} gets this conversation${who.operator ? `, and ${who.operator} can read it.` : ". The operator of this gateway runs it."}`));
+  }
+  const [tone, title] = VERDICTS[v.outcome];
+  const reasons = v.reasons.map((r) => REASONS[r.split(": ").at(-1)] ?? r.replace("DIFFERENT:", "different ").replaceAll("_", " ").toLowerCase()).join(", ");
+  const by = v.verifier.operator ? `${v.verifier.name}, run by ${v.verifier.operator}` : `${v.verifier.name}, run by this gateway’s operator: another engine and another identity, not another person`;
+  const text = {
+    REPRODUCED: `The same model, engine and settings gave exactly these bytes again. By ${by}. ${NOT_SHOWN}`,
+    MISMATCH: `Computed again twice, the same request gave another answer. Do not rely on this one. The provider gets no new request from this gateway until its operator has looked. By ${by}. A difference does not show why it happened.`,
+    INCOMPATIBLE_ENVIRONMENT: `Nothing was computed: the verifier does not have this answer’s environment (${reasons}). This says nothing against the answer or its provider.`,
+    UNAVAILABLE: `No result: ${reasons}. This says nothing against the answer or its provider.`,
+  }[v.outcome];
+  const again = v.outcome === "UNAVAILABLE" && who ? el("button", { type: "button", disabled: Boolean(verifying), onclick: () => verify(m) }, "Try again") : null;
+  const row = (name, value, mono) => [el("dt", {}, name), el("dd", { className: mono ? "mono" : "" }, value)];
+  const details = v.report && el("details", {}, el("summary", {}, "Signed report"), el("dl", {},
+    ...row("Verifier", `0x${v.report.verifier}`, true), ...row("Level reached", v.report.technical_level),
+    ...row("Computed", v.report.executions ? `${v.report.executions === 1 ? "Once" : "Twice"}, in ${seconds(v.report.execution_ms)}` : "No"),
+    ...row("Signed on", new Date(v.report.issued_at * 1000).toLocaleString()),
+    ...row("Hardware", "Not assessed"), ...row("Proof of execution", "None"),
+    ...row("Keep it", el("button", { type: "button", onclick: () => download(m) }, "Download the evidence")), ...row("", "The file holds your question and the answer. Anyone who has it can check this again.")));
+  if (details) { details.open = v.open ?? false; details.addEventListener("toggle", () => { v.open = details.open; }); }
+  return line(el("p", {}, el("b", { className: tone }, title)), el("p", {}, text), again, details);
+}
+let verifying = null; // one at a time
+const verifyingText = (v) => `Independent verification pending… ${Math.round((Date.now() - v.started) / 1000)} s`;
+async function verify(m) {
+  if (verifying) return;
+  const conversation = current, state = { state: "pending", started: Date.now() };
+  verifying = m.verification = state;
+  render();
+  try {
+    const response = await api("/v1/mbongo/verify", { method: "POST", body: JSON.stringify(m.evidence.replay) });
+    const result = await response.json();
+    m.verification = response.ok ? result : { state: "failed", message: result.error.message };
+  } catch { m.verification = { state: "failed", message: "The gateway cannot be reached." }; }
+  verifying = null;
+  if (!key) return;
+  save();
+  $("announce").textContent = VERDICTS[m.verification.outcome]?.[1] ?? "Verification failed";
+  if (conversation === current) render();
+  refresh();
+}
+function download(m) {
+  const { replay } = m.evidence, { signed } = m.verification;
+  const href = URL.createObjectURL(new Blob([JSON.stringify({ evidence: replay, report: signed }, null, 2)], { type: "application/json" }));
+  el("a", { href, download: `mbongo-evidence-${replay.task_id.slice(0, 12)}.json` }).click();
+  setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }
 
 function render() {
@@ -190,7 +260,8 @@ async function ask() {
     if (key) { // not after signing out
       save();
       render();
-      refresh();
+      await refresh();
+      if (entry.evidence?.replay && !entry.error && status?.verifier?.automatic) verify(entry);
     }
   }
 }
@@ -213,12 +284,13 @@ $("prompt").addEventListener("input", (event) => { const t = event.target; t.sty
 $("cancel").addEventListener("click", () => active?.controller.abort());
 $("new").addEventListener("click", start);
 $("menu").addEventListener("click", () => menu(!$("app").classList.contains("open")));
-setInterval(() => { const p = $("progress"); if (p && active?.conversation === current) p.textContent = progress(active.entry); }, 1000);
+setInterval(() => { const p = $("progress"); if (p && active?.conversation === current) p.textContent = progress(active.entry); const w = $("verifying"); if (w && verifying) w.textContent = verifyingText(verifying); }, 1000);
 
 // ---- the state of the network, and the access key
 const STATES = {
   READY: "Available", BUSY: "Available, busy now", MODEL_UNAVAILABLE: "Its model is not ready", CHAIN_UNAVAILABLE: "Its node does not answer",
   REFUSED: "Refuses this gateway", NOT_ISOLATED: "Not isolated: for its operator only", UNREACHABLE: "Cannot be reached",
+  SUSPENDED: "Set aside: an answer did not match when it was computed again",
 };
 const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(0)} GiB`;
 /** What a provider says, and what the gateway saw for itself: never mixed. */
@@ -252,6 +324,8 @@ async function refresh() {
     $("user").textContent = status.user;
     $("quota").textContent = `${status.requests_today} of ${status.requests_per_day} requests today`;
     $("providers").replaceChildren(...status.providers.map(providerCard));
+    $("verifier").textContent = !status.verifier ? "" : status.verifier.automatic ? ` ${status.verifier.name}, which computes each answer again and which the same operator runs, reads them too.`
+      : " A verifier reads one only if you ask it to.";
     const options = [["auto", "Automatic"], ...status.providers.map((p) => [p.name, p.available ? p.name : `${p.name} (unavailable)`])];
     const select = $("provider"), chosen = select.value || "auto";
     if ([...select.options].map((o) => o.text).join() !== options.map((o) => o[1]).join()) {
@@ -300,7 +374,8 @@ async function enter() {
   $("sign-in").hidden = true;
   $("app").hidden = false;
   if (conversations.length) open(conversations[0]); else start();
-  refresh();
+  await refresh();
+  if (current && !active) render(); // what can be verified is known only now
 }
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();

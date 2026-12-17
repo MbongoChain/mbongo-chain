@@ -47,15 +47,19 @@ pub fn check_output(output: &[u8], contract: &DataContract) -> Result<(), JobErr
     }
 }
 
-/// The technical verification level a job result reached. Levels above T1
-/// are not available here; none of them says the output is right for the
-/// client's purpose.
+/// The technical verification level a job result reached. [`verify_result`]
+/// gives T0 and T1. T2 needs the job to be computed again, in
+/// [`crate::replay`]. None of them says the output is right for the client's
+/// purpose, or who computed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TechnicalLevel {
     /// The bytes match the output commitment.
     T0,
     /// They also conform to the job's output contract.
     T1,
+    /// Someone else computed the job again in the same environment, and got the
+    /// same bytes.
+    T2,
 }
 
 /// Verifies result bytes against a receipt's output commitment and the job's

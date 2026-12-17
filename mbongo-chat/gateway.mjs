@@ -7,6 +7,7 @@ import { ComputeError } from "./compute.mjs";
 import { chatInput, LIMITS } from "./job.mjs";
 
 const BODY_BYTES = 32_768;
+const EVIDENCE_BYTES = 131_072;
 const MESSAGES = 64;
 const ROLES = ["system", "user", "assistant"];
 const FIELDS = [
@@ -14,7 +15,7 @@ const FIELDS = [
 ];
 const HTTP_STATUS = {
   invalid_request: 400, unauthorized: 401, forbidden: 403, not_found: 404, method_not_allowed: 405, request_too_large: 413,
-  busy: 429, quota_exceeded: 429, inference_failed: 502, provider_refused: 502, receipt_verification_failed: 502, node_unavailable: 503, provider_unavailable: 503, timeout: 504,
+  busy: 429, quota_exceeded: 429, evidence_refused: 422, inference_failed: 502, provider_refused: 502, receipt_verification_failed: 502, node_unavailable: 503, provider_unavailable: 503, timeout: 504,
 };
 const PAGE = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -86,7 +87,7 @@ export function parseRequest(body, models) {
   };
 }
 
-export function createGateway({ pool, node, users, models, port }) {
+export function createGateway({ verification, pool, node, users, models, port }) {
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   const files = Object.fromEntries(Object.entries(PAGE).map(([route, [name, type]]) => [route, { type, body: readFileSync(new URL(`public/${name}`, import.meta.url)) }]));
   const active = new Map(); // user → requests waiting or running
@@ -126,15 +127,15 @@ export function createGateway({ pool, node, users, models, port }) {
     };
   };
 
-  function body(req) {
+  function body(req, limit = BODY_BYTES) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
       req.on("data", (chunk) => {
         size += chunk.length;
-        if (size > BODY_BYTES) {
+        if (size > limit) {
           req.removeAllListeners("data").resume();
-          reject(new ComputeError("request_too_large", `At most ${BODY_BYTES} bytes.`));
+          reject(new ComputeError("request_too_large", `At most ${limit} bytes.`));
         } else chunks.push(chunk);
       });
       req.on("end", () => {
@@ -144,8 +145,10 @@ export function createGateway({ pool, node, users, models, port }) {
     });
   }
 
+  const json = (req) => { if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) throw bad("The content type must be application/json."); };
+
   async function complete(req, res, user) {
-    if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) throw bad("The content type must be application/json.");
+    json(req);
     const request = parseRequest(await body(req), models);
     const left = new AbortController();
     res.on("close", () => { if (!res.writableEnded) left.abort(); });
@@ -209,12 +212,16 @@ export function createGateway({ pool, node, users, models, port }) {
       case "/v1/chat/completions":
         only("POST");
         return complete(req, res, user);
+      case "/v1/mbongo/verify":
+        only("POST");
+        json(req);
+        return send(res, 200, await verification.verify(user, await body(req, EVIDENCE_BYTES)));
       case "/v1/mbongo/status": {
         only("GET");
         const [{ ready, height }, providers] = await Promise.all([node.status(), pool.providers(user)]);
         return send(res, 200, {
           user: user.name, requests_today: users.used(user), requests_per_day: user.requests_per_day,
-          waiting: active.get(user.name) ?? 0, max_waiting: user.max_waiting, node: ready, height, providers,
+          waiting: active.get(user.name) ?? 0, max_waiting: user.max_waiting, node: ready, height, providers, verifier: verification.describe(),
         });
       }
       default:

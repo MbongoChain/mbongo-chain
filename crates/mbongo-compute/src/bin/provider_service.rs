@@ -37,6 +37,7 @@ use mbongo_compute::provider::runner::{RunnerConfig, SubprocessRuntime, RUNNER_C
 use mbongo_compute::provider::service::{
     MeteringLog, ProviderConfig, ProviderParts, ProviderService, ProviderStore, ServedModel,
 };
+use mbongo_compute::replay::environment::ReplayEnvironment;
 use mbongo_core::ChainId;
 use serde::Deserialize;
 
@@ -74,6 +75,9 @@ struct RuntimeEntry {
     /// The models it serves, for the declaration.
     #[serde(default)]
     models: Vec<ServedModel>,
+    /// The environment its answers are made in (`mbongo-replay-environment:v1`),
+    /// if they can be computed again. Its digest goes in the declaration.
+    environment_file: Option<PathBuf>,
 }
 
 /// The runner's network. It has no default either.
@@ -276,6 +280,12 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
     }
     let durable = DurableStore::open(&config.state_dir, &state_key, provider_config.retention)
         .map_err(|e| e.to_string())?;
+    for file in config.runtimes.iter().filter_map(|r| r.environment_file.as_ref()) {
+        let text =
+            std::fs::read_to_string(file).map_err(|e| format!("environment file: {}", e.kind()))?;
+        let environment = ReplayEnvironment::parse(&text).map_err(|e| e.to_string())?;
+        provider_config.replay_environments.insert(environment.digest());
+    }
     // It must exist to be proven unreadable for a runner.
     if let Some(file) = &config.status_file {
         std::fs::write(file, "{}").map_err(|e| format!("status file: {}", e.kind()))?;

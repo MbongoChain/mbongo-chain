@@ -24,7 +24,7 @@ Open `/block/<height>`, then the transaction. A task shows `Task id`, and its re
 ## What a receipt does not prove
 
 - That the result is right.
-- That the declared model or program really ran.
+- That the declared model or program really ran. [Computing the answer again](VERIFY_ANSWERS.md) shows that the order gives this answer, when the provider allows it.
 - That the executor's key belongs to a given person or company. You learn that from them, outside the chain.
 
 There is no search by task id. Keep the height when you submit.

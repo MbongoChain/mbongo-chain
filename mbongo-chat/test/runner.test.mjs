@@ -10,6 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { canonical } from "../canonical.mjs";
 import { chatInput, chatJob } from "../job.mjs";
+import { ENVIRONMENT } from "../setup.mjs";
 
 const MODEL = { id: "m", sha256: "ab".repeat(32) };
 const dir = mkdtempSync(path.join(os.tmpdir(), "runner-"));
@@ -32,10 +33,11 @@ before(async () => {
 });
 after(() => { server.close(); rmSync(dir, { recursive: true }); });
 
-function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.join(dir, "key"), responseSchema, inherited } = {}) {
-  writeFileSync(path.join(dir, "job.json"), chatJob(asked, { maxTokens: 9, seed: 1, temperatureMilli: 700, topPMilli: 800, responseSchema }));
+function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.join(dir, "key"), responseSchema, inherited, environment = null, served, edit = (job) => job } = {}) {
+  writeFileSync(path.join(dir, "job.json"), edit(chatJob(asked, { maxTokens: 9, seed: 1, temperatureMilli: 700, topPMilli: 800, responseSchema }, environment)));
+  if (served) writeFileSync(path.join(dir, "environment.json"), JSON.stringify(served, null, 2));
   seen = undefined;
-  const args = [fileURLToPath(new URL("../runner.mjs", import.meta.url)), address, sha, ...(keyFile ? [keyFile] : [])];
+  const args = [fileURLToPath(new URL("../runner.mjs", import.meta.url)), address, sha, ...(keyFile ? [keyFile] : []), ...(served ? ["--environment", path.join(dir, "environment.json")] : [])];
   return new Promise((resolve) => {
     const child = spawn(process.execPath, args, {
       env: { MBONGO_JOB_DIR: dir, SystemRoot: process.env.SystemRoot ?? "", ...(inherited && { MBONGO_MODEL_FD: "3" }) },
@@ -65,6 +67,23 @@ test("an answer comes back framed, in canonical JSON, with the salt", async () =
   assert.equal(answer.salt, "5a17");
   assert.deepEqual(answer.usage, { completion_tokens: 4, prompt_tokens: 3 });
   assert.deepEqual([seen.temperature, seen.top_p, seen.max_tokens, seen.seed, seen.response_format], [0.7, 0.8, 9, 1, undefined]);
+});
+test("in a pinned environment, every sampling setting is sent, and two runs give the same bytes", async () => {
+  const pinned = { environment: ENVIRONMENT, served: ENVIRONMENT };
+  const [one, two] = [await run(pinned), await run(pinned)];
+  assert.equal(one.code, 0, one.err);
+  assert.equal(one.out, two.out);
+  assert.doesNotMatch(one.out, /inference_ms/);
+  const { samplers, top_k, min_p, typical_p, repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty, dry_multiplier, xtc_probability, mirostat } = seen;
+  assert.deepEqual([samplers.length, top_k, min_p, typical_p, repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty, dry_multiplier, xtc_probability, mirostat], [8, 40, 0.05, 1, 1, 64, 0, 0, 0, 0, 0]);
+});
+test("another environment, or none on one side, is refused before any request", async () => {
+  const other = { ...ENVIRONMENT, engine: { ...ENVIRONMENT.engine, instruction_profile: "engine-chosen" } };
+  refused(await run({ environment: ENVIRONMENT, served: other }), "the job asks for another environment");
+  refused(await run({ environment: ENVIRONMENT }), "the job and this runner do not agree on an environment");
+  refused(await run({ served: ENVIRONMENT }), "the job and this runner do not agree on an environment");
+  refused(await run({ environment: ENVIRONMENT, served: ENVIRONMENT, edit: (job) => job.replace('"mirostat":0,', "") }), "other sampling settings");
+  assert.equal(seen, undefined);
 });
 test("a schema reaches the server", async () => {
   await run({ responseSchema: '{"type":"object","additionalProperties":false}' });
