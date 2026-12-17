@@ -28,7 +28,7 @@ export async function measure(compute, model, now = Date.now) {
   const items = Array.from({ length: 60 }, (_, i) => `Item ${i + 1} is in box ${(i * 7) % 50}.`).join(" ");
   const cases = [
     { name: "short", content: "What is 12 times 12? Only the number.", maxTokens: 8, expected: /144/ },
-    { name: "long question", content: `${items} Which box holds item 3? Only the number.`, maxTokens: 8, expected: /14/ },
+    { name: "long question", content: `${items} Which box holds item 3? Only the number.`, maxTokens: 16, expected: /14/ },
     { name: "long answer", content: "Count from one to sixty in words.", maxTokens: 160, expected: /twenty/i },
   ];
   const jobs = [];
@@ -108,6 +108,8 @@ export function createPool({ entries, compute, models, now = Date.now }) {
   const serves = (told, model) => (told?.declaration?.claims["x.mbongo.models"] ?? []).includes(`${model.id}@${model.sha256}`);
   const measured = (p) => (p.entry.measured?.expires_at * 1000 > now() ? p.entry.measured : null);
   const allowed = (user, p) => !user.providers || user.providers.includes(p.entry.name);
+  // A provider that does not even claim isolation is for its own operator, unless a user was given it by name.
+  const trusted = (user, p, told) => told?.declaration?.claims["x.mbongo.isolation"] === "ENFORCED" || user.operator === true || user.providers?.includes(p.entry.name) === true;
 
   /** What this user may use, with the state of each. */
   async function providers(user) {
@@ -117,8 +119,8 @@ export function createPool({ entries, compute, models, now = Date.now }) {
       return {
         name: p.entry.name,
         executor: p.entry.executor,
-        state: told === null ? "UNREACHABLE" : told.refused ? "REFUSED" : claims["availability.state"],
-        available: told?.eligible === true,
+        state: told === null ? "UNREACHABLE" : told.refused ? "REFUSED" : !trusted(user, p, told) ? "NOT_ISOLATED" : claims["availability.state"],
+        available: told?.eligible === true && trusted(user, p, told),
         queue: depth(p),
         queue_limit: QUEUE,
         models: models.filter((m) => serves(told, m)).map((m) => m.id),
@@ -134,7 +136,7 @@ export function createPool({ entries, compute, models, now = Date.now }) {
     const ready = [];
     for (const p of list) {
       const told = await state(p);
-      if (told?.eligible && serves(told, request.model)) ready.push(p);
+      if (told?.eligible && serves(told, request.model) && trusted(user, p, told)) ready.push(p);
     }
     return ready;
   }

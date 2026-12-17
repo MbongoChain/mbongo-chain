@@ -218,7 +218,7 @@ setInterval(() => { const p = $("progress"); if (p && active?.conversation === c
 // ---- the state of the network, and the access key
 const STATES = {
   READY: "Available", BUSY: "Available, busy now", MODEL_UNAVAILABLE: "Its model is not ready", CHAIN_UNAVAILABLE: "Its node does not answer",
-  REFUSED: "Refuses this gateway", UNREACHABLE: "Cannot be reached",
+  REFUSED: "Refuses this gateway", NOT_ISOLATED: "Not isolated: for its operator only", UNREACHABLE: "Cannot be reached",
 };
 const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(0)} GiB`;
 /** What a provider says, and what the gateway saw for itself: never mixed. */

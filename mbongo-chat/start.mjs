@@ -39,7 +39,7 @@ if (!(await node.status()).ready) stop(`the node at ${config.rpc_url} is not rea
 // The first user is the operator. Others come from admin.mjs, each with a key of their own.
 const users = createUsers(dir);
 secret(at("api.key"), randomBytes(32).toString("hex"));
-if (users.list().length === 0) users.add("Operator", { requests_per_day: 1000 }, readFileSync(at("api.key"), "utf8").trim());
+if (users.list().length === 0) users.add("Operator", { requests_per_day: 1000, operator: true }, readFileSync(at("api.key"), "utf8").trim());
 
 let stopping = false;
 const children = new Set();

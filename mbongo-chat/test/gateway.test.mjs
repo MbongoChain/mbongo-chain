@@ -15,7 +15,7 @@ const model = { id: "m", name: "M", sha256: "ab".repeat(32) };
 const done = { content: "hello", finishReason: "stop", usage: { prompt_tokens: 2, completion_tokens: 1 }, mbongo: { status: "verified", task_id: "0x01" } };
 let gateway, port, calls, behave, users, dir;
 const entry = { name: "One", executor: "0x01", url: "http://127.0.0.1:1", client_key_file: "k" };
-const told = { eligible: true, declaration: { claims: { "availability.state": "READY", "x.mbongo.models": [`m@${model.sha256}`] } } };
+const told = { eligible: true, declaration: { claims: { "availability.state": "READY", "x.mbongo.isolation": "ENFORCED", "x.mbongo.models": [`m@${model.sha256}`] } } };
 
 before(async () => {
   const compute = () => ({

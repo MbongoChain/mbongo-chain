@@ -22,7 +22,7 @@ function pool(providers, now = { at: 0 }) {
       const p = providers[name];
       if (p.state === null) return null;
       const state = p.state ?? "READY";
-      return { eligible: ["READY", "BUSY"].includes(state), declaration: { claims: { "availability.state": state, "x.mbongo.models": p.serves ?? [`m@${model.sha256}`] } } };
+      return { eligible: ["READY", "BUSY"].includes(state), declaration: { claims: { "availability.state": state, "x.mbongo.isolation": p.isolation ?? "ENFORCED", "x.mbongo.models": p.serves ?? [`m@${model.sha256}`] } } };
     },
     infer: async (request, onStatus, options) => { calls.push({ name, ...options }); return providers[name].infer ? providers[name].infer(onStatus) : answer(name); },
   });
@@ -77,6 +77,14 @@ test("a user's list holds for the fallback too", async () => {
   const r = await ask(p, null, { name: "Grace", providers: ["a", "c"] });
   assert.equal(r.content, "c");
   assert.deepEqual((await p.providers({ name: "Grace", providers: ["c"] })).map((x) => x.name), ["c"]);
+});
+test("a provider without isolation serves its operator, and who was given it by name", async () => {
+  const p = pool({ open: { latency: 1, isolation: "NONE" }, isolated: { latency: 2 } });
+  assert.equal((await ask(p)).content, "isolated");
+  await assert.rejects(ask(p, "open"), { code: "provider_unavailable" });
+  assert.deepEqual((await p.providers(user)).map((x) => [x.state, x.available]), [["NOT_ISOLATED", false], ["READY", true]]);
+  assert.equal((await ask(p, null, { name: "Operator", operator: true })).content, "open");
+  assert.equal((await ask(p, null, { name: "Grace", providers: ["open"] })).content, "open");
 });
 test("when all fail, the error names each attempt", async () => {
   const p = pool({ a: { latency: 1, infer: fails("timeout", "0x0a") }, b: { latency: 2, infer: fails("inference_failed", "0x0b") } });
