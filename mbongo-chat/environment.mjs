@@ -15,7 +15,7 @@ import { canonical } from "./canonical.mjs";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /** The files of runner.mjs: itself, and what it imports. */
-export const RUNNER_FILES = ["canonical.mjs", "runner.mjs"];
+export const RUNNER_FILES = ["canonical.mjs", "probabilities.mjs", "runner.mjs"];
 
 const listDigest = (dir, names) => sha256(canonical(names.map((name) => ({ name, sha256: sha256(readFileSync(path.join(dir, name))) }))));
 

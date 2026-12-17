@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { createCompute, environmentDigest, readEvidence, recompute } from "../../mbongo-chat/compute.mjs";
 import { RUNNER_FILES, filesDigest, runnerDigest } from "../../mbongo-chat/environment.mjs";
 import { createPool, registry } from "../../mbongo-chat/providers.mjs";
+import { SAMPLING } from "../../mbongo-chat/job.mjs";
+import { LIKELIEST } from "../../mbongo-chat/probabilities.mjs";
 import { ENVIRONMENT, MODEL } from "../../mbongo-chat/setup.mjs";
 import { conforming } from "../../mbongo-chat/test/schema.mjs";
 import { createVerification } from "../../mbongo-chat/verification.mjs";
@@ -137,37 +139,52 @@ for (const { schema, request } of structured) {
 
 step("V4: providers that lie about their answers, and sign them");
 const reference = await engine("engine-reference", modelFile, "haswell");
-async function lies(name, command, questions, expected) {
+async function lies(name, command, questions, expected, each = () => {}, maxTokens = undefined) {
   const p = await provider(name, command);
-  const outcomes = [];
+  const outcomes = [], reasons = [];
   for (const i of questions) {
-    const r = await p.compute.infer(ask(i));
+    const r = await p.compute.infer(ask(i, maxTokens));
     const v = await verify(r.mbongo.replay);
     assert.equal(r.mbongo.status, "verified", "the receipt of a lie is genuine: only computing again shows it");
     outcomes.push(v.outcome);
+    reasons.push(...v.reasons);
+    each(v);
     if (v.outcome === "MISMATCH") assert.deepEqual([v.report.executions, v.report.technical_level], [2, "T1"]);
   }
   await p.stop();
   results[name] = tally(outcomes);
-  console.log(`  ${name}:`, results[name]);
+  console.log(`  ${name}:`, results[name], tally(reasons));
   expected(results[name], questions.length);
 }
 const all = (found, n) => assert.deepEqual(found, { MISMATCH: n });
-// Another engine often gives the same bytes, and then nothing shows: one answer is not enough to see it. How many were the
-// same is printed, for INDEPENDENT_VERIFICATION.md.
-const seen = (found, n) => assert.ok(found.MISMATCH >= 1 && found.MISMATCH + (found.REPRODUCED ?? 0) === n, JSON.stringify(found));
 await lies("invented", liar("invented", reference.url), [0, 1, 2], all);
 await lies("other-settings", liar("other-settings", reference.url), [1, 3, 5], all);
 await lies("stale", (dir, env) => liar("stale", reference.url)(dir, env), [1, 2, 4].map((i) => i + 1), (found) => assert.deepEqual(found, { MISMATCH: 2, REPRODUCED: 1 }, "the first answer was really computed, and the next two repeat it"));
 await lies("false-tokens", liar("false-tokens", reference.url), [0], all);
+step("V6: the right text with probabilities that are changed, missing, or made up");
+for (const [how, reason] of [["tampered", "PROBABILITIES_DIFFER"], ["missing", "PROBABILITIES_MISSING"], ["fabricated", "PROBABILITIES_DIFFER"]]) {
+  await lies(`probabilities-${how}`, liar(`probabilities-${how}`, reference.url), [0, 1, 2], all, (v) => assert.deepEqual(v.reasons, [reason]));
+}
 step("the same bytes without computing: reproduced, and never called an original execution");
 {
-  const p = await provider("copied", liar("copied", "http://127.0.0.1:1"));
   const before = honest[0];
+  // Copied from another answer to the same question: the digest belongs to that one, and shows.
+  const thief = await provider("copied", liar("copied", "http://127.0.0.1:1"));
+  writeFileSync(path.join(thief.lies, "copied.json"), Buffer.from(before.mbongo.replay.output, "hex"));
+  const stolen = await verify((await thief.compute.infer(ask(0))).mbongo.replay);
+  assert.deepEqual([stolen.outcome, stolen.reasons], ["MISMATCH", ["PROBABILITIES_DIFFER"]]);
+  await thief.stop();
+  // Copied with the numbers, which any run of the same request gives: nothing shows, and nothing can.
+  const p = await provider("copied-with-numbers", liar("copied-with-numbers", "http://127.0.0.1:1"));
   writeFileSync(path.join(p.lies, "copied.json"), Buffer.from(before.mbongo.replay.output, "hex"));
-  const r = await p.compute.infer(ask(0));
+  const q = ask(0), sampling = Object.fromEntries(Object.entries(SAMPLING).map(([k, v]) => (k.endsWith("_milli") ? [k.slice(0, -6), v / 1000] : [k, v])));
+  const elsewhere = await (await fetch(`${reference.url}/v1/chat/completions`, { method: "POST", body: JSON.stringify({
+    model: MODEL.id, messages: q.messages, temperature: q.temperatureMilli / 1000, top_p: q.topPMilli / 1000, seed: q.seed, max_tokens: q.maxTokens, ...sampling, logprobs: true, top_logprobs: LIKELIEST,
+  }) })).json();
+  writeFileSync(path.join(p.lies, "numbers.json"), JSON.stringify(elsewhere.choices[0].logprobs.content));
+  const r = await p.compute.infer(q);
   const v = await verify(r.mbongo.replay);
-  assert.equal(v.outcome, "REPRODUCED");
+  assert.equal(v.outcome, "REPRODUCED", v.reasons.join());
   assert.deepEqual(v.report.semantics, before.v.report.semantics, "the report must not tell a copy from a computation");
   assert.equal(v.report.semantics.original_execution, "NOT_ESTABLISHED");
   assert.equal(v.report.semantics.hardware_attestation, "NOT_ASSESSED");
@@ -196,7 +213,10 @@ await reference.stop(); // at most three engines at once: the memory of a small 
 step("V5, V6: another instruction set, precision or model behind an honest face");
 const many = Array.from({ length: others.length ? 20 : 5 }, (_, i) => i + 1);
 const hidden = await engine("engine-hidden", modelFile, "ivybridge");
-await lies("hidden-instructions", liar("engine", hidden.url), many, seen);
+// Another engine often gives the same text. Its probabilities are others, so every answer must show. Short ones too: a word.
+await lies("hidden-instructions", liar("engine", hidden.url), many, all);
+const words = { "hidden-instructions, one token": 1, "hidden-instructions, four tokens": 4 };
+for (const [name, maxTokens] of Object.entries(words)) await lies(name, liar("engine", hidden.url), [0, 1, 2, 3, 4], all, undefined, maxTokens);
 
 step("V6, V8: another environment is named, and accuses nobody");
 {
@@ -204,6 +224,7 @@ step("V6, V8: another environment is named, and accuses nobody");
   const cases = [
     ["engine chose its instructions", edit((e) => { e.engine.instruction_profile = "engine-chosen"; }), hidden.url, "ENGINE_CHOSE_ITS_INSTRUCTIONS"],
     ["another instruction set, said", edit((e) => { e.engine.instruction_profile = "x86-64-avx"; e.engine.files_sha256 = filesDigest(hidden.dir); }), hidden.url, "INSTRUCTION_PROFILE_NOT_DEMONSTRATED"],
+    ["probabilities not declared", edit((e) => { delete e.probabilities; }), hidden.url, "DIFFERENT:probabilities"],
     ["another engine build", edit((e) => { e.engine.revision = "b11670"; e.engine.files_sha256 = "00".repeat(32); }), hidden.url, "DIFFERENT:engine.revision,DIFFERENT:engine.files_sha256"],
   ];
   for (const [name, environment, url, reason] of cases) {
@@ -259,7 +280,7 @@ step("another runner, or another request to the same engine: named, and an hones
 }
 for (const file of others) {
   const served = await engine(`engine-${path.basename(file)}`, file, "haswell");
-  await lies(`model ${path.basename(file)}`, liar("engine", served.url), many, seen);
+  await lies(`model ${path.basename(file)}`, liar("engine", served.url), many, all);
   await served.stop();
 }
 

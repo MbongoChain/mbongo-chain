@@ -4,8 +4,8 @@
     {
       "name": "llama.cpp on AVX2, the reference",
       "standing": "demonstrated",
-      "canonical": "{\"arguments\":[\"--ctx-size\",\"8192\",\"--parallel\",\"1\",\"--n-gpu-layers\",\"0\",\"--no-cache-prompt\"],\"chat_template\":{\"source\":\"model-file\"},\"engine\":{\"family\":\"llama.cpp\",\"files_sha256\":\"1e40642e3e7196899b24aa4868782807f926a15a71acf15530cbdbb4aba7d927\",\"instruction_profile\":\"x86-64-avx2\",\"revision\":\"b11669\"},\"model\":{\"format\":\"gguf\",\"sha256\":\"3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597\"},\"request\":{\"with_schema\":{\"reasoning_format\":\"none\"}},\"runner\":{\"contract\":\"mbongo-runner:v1\",\"files_sha256\":\"af158c87615d4d444e7c82992fb20f8020939b61d7cd5e04d4b600a1d9783bad\"},\"schema\":\"mbongo-replay-environment:v1\",\"tokenizer\":{\"source\":\"model-file\"},\"variables\":{}}",
-      "digest": "51703d512ad6242b60f6311eed5487fda08b677d203e81af87b2ba6ac209d2b6"
+      "canonical": "{\"arguments\":[\"--ctx-size\",\"8192\",\"--parallel\",\"1\",\"--n-gpu-layers\",\"0\",\"--no-cache-prompt\"],\"chat_template\":{\"source\":\"model-file\"},\"engine\":{\"family\":\"llama.cpp\",\"files_sha256\":\"1e40642e3e7196899b24aa4868782807f926a15a71acf15530cbdbb4aba7d927\",\"instruction_profile\":\"x86-64-avx2\",\"revision\":\"b11669\"},\"model\":{\"format\":\"gguf\",\"sha256\":\"3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597\"},\"probabilities\":\"mbongo-token-probabilities:v1\",\"request\":{\"with_schema\":{\"reasoning_format\":\"none\"}},\"runner\":{\"contract\":\"mbongo-runner:v1\",\"files_sha256\":\"632e0eb3b8faf4dd88f19caf537bdaefd47f911b2d3746e7540b7d7febcf2c2c\"},\"schema\":\"mbongo-replay-environment:v1\",\"tokenizer\":{\"source\":\"model-file\"},\"variables\":{}}",
+      "digest": "898793e3371e8a6c14928c5fe593b438d68aaf9fc66e8684eb6ed117b2334efb"
     },
     {
       "name": "DeepInfer, an intended backend",

@@ -6,6 +6,7 @@ test-vectors/mvp/** -text
 # An environment names the runner by the hash of these files: the same bytes on every checkout.
 mbongo-chat/runner.mjs text eol=lf
 mbongo-chat/canonical.mjs text eol=lf
+mbongo-chat/probabilities.mjs text eol=lf
 
 # Run inside Linux containers: keep LF even on a Windows checkout with core.autocrlf.
 scripts/dev-binaries/*.sh text eol=lf

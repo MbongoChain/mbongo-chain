@@ -19,6 +19,7 @@ import net from "node:net";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { canonical } from "./canonical.mjs";
+import { LIKELIEST, PROBABILITIES, probabilityDigest } from "./probabilities.mjs";
 
 const CONTRACT = "mbongo-runner:v1";
 const ROLES = ["system", "user", "assistant"];
@@ -65,7 +66,7 @@ function readInput() {
   const [contract, digest, length] = all.subarray(0, end).toString("ascii").split(" ");
   const input = all.subarray(end + 1);
   check(contract === CONTRACT && /^[0-9a-f]{64}$/.test(digest) && Number(length) === input.length, "bad request frame");
-  return JSON.parse(input.toString("utf8"));
+  return { digest, input };
 }
 
 async function main() {
@@ -78,7 +79,10 @@ async function main() {
   const pinned = values.environment !== undefined;
   check(pinned === (p.environment !== undefined), "the job and this runner do not agree on an environment");
   if (pinned) check(canonical(p.environment) === canonical(JSON.parse(fs.readFileSync(values.environment, "utf8"))), "the job asks for another environment");
-  const { messages, salt } = readInput();
+  const declared = pinned ? p.environment.probabilities : undefined;
+  check(declared === undefined || declared === PROBABILITIES, "the environment declares another format of probabilities");
+  const { digest, input } = readInput();
+  const { messages, salt } = JSON.parse(input.toString("utf8"));
   check(Array.isArray(messages) && messages.length > 0, "no messages");
   for (const m of messages) check(ROLES.includes(m.role) && typeof m.content === "string", "bad message");
   check(typeof salt === "string", "no salt");
@@ -123,13 +127,15 @@ async function main() {
     max_tokens: p.max_tokens,
     stream: false,
     ...(pinned && settings(p.sampling)),
+    ...(declared && { logprobs: true, top_logprobs: LIKELIEST }),
     ...(p.response_schema && {
       ...withSchema,
       response_format: { type: "json_schema", json_schema: { name: "output", strict: true, schema: JSON.parse(p.response_schema) } },
     }),
   });
   close();
-  const { message, finish_reason: reason } = answer.choices?.[0] ?? {};
+  const choice = answer.choices?.[0] ?? {};
+  const { message, finish_reason: reason } = choice;
   check(typeof message?.content === "string", "the server returned no text");
   const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
 
@@ -137,6 +143,7 @@ async function main() {
   const output = Buffer.from(canonical({
     choices: [{ finish_reason: String(reason), index: 0, message: { content: message.content, role: "assistant" } }],
     ...(!pinned && { inference_ms: Math.round(performance.now() - started) }),
+    ...(declared && { probabilities: { format: declared, sha256: probabilityDigest({ job: digest, input, text: message.content, tokens: choice.logprobs?.content }) } }),
     salt, // so that a likely answer cannot be guessed from its hash on the chain
     usage: { completion_tokens: count(answer.usage?.completion_tokens), prompt_tokens: count(answer.usage?.prompt_tokens) },
   }), "utf8");

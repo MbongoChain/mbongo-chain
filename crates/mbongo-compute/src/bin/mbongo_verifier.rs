@@ -5,7 +5,7 @@
 //! mbongo_verifier identity --key-file <file>
 //! mbongo_verifier environment --engine-dir <dir> --model <file> --family <f>
 //!                 --revision <r> --format <f> --instruction-profile <p>
-//!                 --runner-file <file>... [--with-schema <name>=<value>]... [-- <argument>...]
+//!                 --runner-file <file>... [--with-schema <name>=<value>]... [--probabilities <format>] [-- <argument>...]
 //! mbongo_verifier serve --config <file> <--dev | --genesis <file>>
 //! mbongo_verifier request --verifier-url <url> --verifier <address> --key-file <file>
 //!                 [--rpc-url …] [--rest-url …] <--dev | --genesis <file>>
@@ -89,6 +89,10 @@ enum Action {
         /// What the runner adds to a request with a schema, for this engine.
         #[arg(long, value_parser = name_and_value)]
         with_schema: Vec<(String, String)>,
+        /// The format of its token probabilities, if the engine was shown to
+        /// give the same ones each time.
+        #[arg(long)]
+        probabilities: Option<String>,
         /// The engine's arguments that can change an answer.
         #[arg(last = true)]
         arguments: Vec<String>,
@@ -412,6 +416,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             instruction_profile,
             runner_files,
             with_schema,
+            probabilities,
             arguments,
         } => {
             let inside = || Component {
@@ -439,6 +444,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 chat_template: inside(),
                 arguments,
                 variables: std::collections::BTreeMap::new(),
+                probabilities,
                 runner: Runner {
                     contract: "mbongo-runner:v1".to_owned(),
                     files_sha256: named_files_digest(&runner_files).map_err(|e| e.to_string())?,

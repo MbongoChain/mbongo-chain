@@ -104,6 +104,11 @@ pub struct ReplayEnvironment {
     pub arguments: Vec<String>,
     /// The environment variables that change how it computes.
     pub variables: BTreeMap<String, String>,
+    /// The format in which the engine's token probabilities are bound to the
+    /// answer, if it gives the same numbers each time. Absent: it does not say
+    /// so, and an answer holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probabilities: Option<String>,
     /// What puts a job to the engine.
     pub runner: Runner,
     /// What it adds to a request, for this engine.
@@ -198,6 +203,7 @@ impl ReplayEnvironment {
             ("chat_template", a.chat_template == b.chat_template),
             ("arguments", a.arguments == b.arguments),
             ("variables", a.variables == b.variables),
+            ("probabilities", a.probabilities == b.probabilities),
             ("runner.contract", a.runner.contract == b.runner.contract),
             (
                 "runner.files_sha256",
@@ -380,6 +386,7 @@ pub(crate) mod testing {
                 .map(str::to_owned)
                 .to_vec(),
             variables: BTreeMap::new(),
+            probabilities: Some(super::super::probabilities::FORMAT.to_owned()),
             runner: Runner {
                 contract: "mbongo-runner:v1".to_owned(),
                 files_sha256: "ef".repeat(32),
@@ -430,6 +437,7 @@ mod tests {
                 "variables",
                 edit(&|e| drop(e.variables.insert("A".into(), "1".into()))),
             ),
+            ("probabilities", edit(&|e| e.probabilities = None)),
             (
                 "runner.contract",
                 edit(&|e| e.runner.contract = "mbongo-runner:v2".into()),
@@ -440,7 +448,7 @@ mod tests {
             ),
             ("request", edit(&|e| e.request.with_schema.clear())),
         ];
-        assert_eq!(changed.len(), 12);
+        assert_eq!(changed.len(), 13);
         for (name, other) in changed {
             assert_eq!(base.differences(&other), [name]);
             assert_ne!(base.digest(), other.digest(), "{name}");

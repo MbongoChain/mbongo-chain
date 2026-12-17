@@ -45,7 +45,7 @@ install_verifier() {
   install -d -o mbongo-verifier -g mbongo-verifier -m 0700 "$BASE/work" "$BASE/keys"
   install -m 0755 "$programs/mbongo_verifier" "$BASE/bin/"
   install -m 0755 "$(realpath "$node")" "$BASE/bin/node"
-  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$REPO/mbongo-chat/environment.mjs" \
+  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$REPO/mbongo-chat/probabilities.mjs" "$REPO/mbongo-chat/environment.mjs" \
     "$REPO/scripts/provider/consumers.mjs" "$BASE/bin/"
   install -m 0644 "$REFERENCE" "$BASE/bin/environment.json"
   rm -rf "$BASE/engine"
@@ -99,7 +99,7 @@ configure() {
           "--api-key-file", "{key}", "--threads", e.THREADS, "--threads-batch", e.THREADS, "--no-webui", "--no-slots", "--offline"],
         ready_path: "/health",
         runner_command: [`${b}/bin/node`, `${b}/bin/runner.mjs`, "http://127.0.0.1:{port}", model.sha256, "{key}", "--environment", "{environment}"],
-        runner_files: ["canonical.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`),
+        runner_files: ["canonical.mjs", "probabilities.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`),
         family: "openai-chat-completions", revision: "replayable-1", accelerator_class: "cpu",
       }],
     }, null, 2));' >"$BASE/verifier.json"

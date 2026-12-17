@@ -1,7 +1,7 @@
 // The runner, alone, against a stand-in model server.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { conforming } from "./schema.mjs";
 import { canonical } from "../canonical.mjs";
 import { chatInput, chatJob } from "../job.mjs";
+import { LIKELIEST, PROBABILITIES, probabilityDigest } from "../probabilities.mjs";
 import { ENVIRONMENT } from "../setup.mjs";
 
 const MODEL = { id: "m", sha256: "ab".repeat(32) };
@@ -54,6 +55,12 @@ function run({ asked = MODEL, address = url, sha = MODEL.sha256, keyFile = path.
     child.stdin.end(Buffer.concat([Buffer.from(`mbongo-runner:v1 ${"0".repeat(64)} ${body.length}\n`), body]));
   });
 }
+/** The tokens of an answer, as an engine returns them. */
+const tokens = (text, logprob = -0.25) => [...text].map((c) => {
+  const token = { bytes: [...Buffer.from(c)], logprob };
+  return { ...token, top_logprobs: Array.from({ length: LIKELIEST }, (_, i) => ({ ...token, logprob: logprob - i })) };
+});
+const says = (text, logprob) => ({ choices: [{ finish_reason: "stop", message: { content: text }, logprobs: { content: tokens(text, logprob) } }] });
 const refused = (result, reason) => assert.deepEqual(result, { code: 1, out: "", err: reason });
 
 test("an answer comes back framed, in canonical JSON, with the salt", async () => {
@@ -71,12 +78,68 @@ test("an answer comes back framed, in canonical JSON, with the salt", async () =
 });
 test("in a pinned environment, every sampling setting is sent, and two runs give the same bytes", async () => {
   const pinned = { environment: ENVIRONMENT, served: ENVIRONMENT };
+  reply = says("ok");
   const [one, two] = [await run(pinned), await run(pinned)];
   assert.equal(one.code, 0, one.err);
   assert.equal(one.out, two.out);
   assert.doesNotMatch(one.out, /inference_ms/);
   const { samplers, top_k, min_p, typical_p, repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty, dry_multiplier, xtc_probability, mirostat } = seen;
   assert.deepEqual([samplers.length, top_k, min_p, typical_p, repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty, dry_multiplier, xtc_probability, mirostat], [8, 40, 0.05, 1, 1, 64, 0, 0, 0, 0, 0]);
+});
+test("probabilities are asked for, and signed, only in an environment that declares them", async () => {
+  const { probabilities, ...plain } = ENVIRONMENT;
+  assert.equal(probabilities, PROBABILITIES);
+  const claim = async (environment) => {
+    const { code, out, err } = await run({ environment, served: environment });
+    assert.equal(code, 0, err);
+    return JSON.parse(out.slice(out.indexOf("\n") + 1)).probabilities;
+  };
+  reply = says("ok");
+  const expected = { format: PROBABILITIES, sha256: probabilityDigest({ job: "0".repeat(64), input: Buffer.from(chatInput([{ role: "user", content: "hi" }], "5a17")), text: "ok", tokens: tokens("ok") }) };
+  assert.deepEqual(await claim(ENVIRONMENT), expected);
+  assert.deepEqual([seen.logprobs, seen.top_logprobs], [true, LIKELIEST]);
+  // The same text, with numbers that differ in their last bit.
+  reply = says("ok", -0.25 - 2 ** -54);
+  const other = await claim(ENVIRONMENT);
+  assert.equal(other.format, PROBABILITIES);
+  assert.notEqual(other.sha256, expected.sha256);
+  // An engine that promises nothing is asked for nothing, even if it gives some.
+  assert.equal(await claim(plain), undefined);
+  assert.deepEqual([seen.logprobs, seen.top_logprobs], [undefined, undefined]);
+  // Without an environment, nothing changes.
+  const { out } = await run();
+  assert.doesNotMatch(out, /probabilities/);
+  assert.equal(seen.logprobs, undefined);
+  const v2 = { ...ENVIRONMENT, probabilities: "mbongo-token-probabilities:v2" };
+  refused(await run({ environment: v2, served: v2 }), "the environment declares another format of probabilities");
+  assert.equal(seen, undefined);
+});
+test("an engine that declares probabilities and gives none, or others than it should, gives no answer", async () => {
+  const [good] = tokens("k");
+  const pinned = { environment: ENVIRONMENT, served: ENVIRONMENT };
+  for (const logprobs of [
+    undefined, null, {}, { content: [] }, { content: [{ ...good, bytes: undefined }] }, { content: [{ ...good, bytes: [256] }] }, { content: [{ ...good, logprob: null }] },
+    { content: [{ ...good, logprob: 0.1 }] }, { content: [{ ...good, logprob: "-1" }] }, { content: [{ ...good, top_logprobs: undefined }] }, { content: [{ ...good, top_logprobs: good.top_logprobs.slice(1) }] },
+  ]) {
+    reply = { choices: [{ finish_reason: "stop", message: { content: "k" }, logprobs }] };
+    refused(await run(pinned), "the engine gave no usable probabilities");
+  }
+  reply = { choices: [{ finish_reason: "stop", message: { content: "k" }, logprobs: { content: [good] } }] };
+  assert.equal((await run(pinned)).code, 0);
+});
+test("the digest of probabilities has the bytes of its vector, and covers the order, the input, the text and each number", () => {
+  const vector = JSON.parse(readFileSync(new URL("../../test-vectors/job/token-probabilities-v1.json", import.meta.url), "utf8"));
+  assert.equal(vector.format, PROBABILITIES);
+  assert.equal(vector.cases.length, 2);
+  for (const { sha256, ...c } of vector.cases) {
+    const digest = (change) => { const all = structuredClone({ ...c, input: Buffer.from(c.input) }); change?.(all); return probabilityDigest({ ...all, input: Buffer.from(all.input) }); };
+    assert.equal(digest(), sha256);
+    const changes = [
+      (a) => { a.job = "ab".repeat(32); }, (a) => { a.input = Buffer.from("other"); }, (a) => { a.text += "."; }, (a) => { a.tokens.pop(); }, (a) => { a.tokens[0].logprob -= 2 ** -40; },
+      (a) => { a.tokens.at(-1).top_logprobs[4].logprob *= 2; }, (a) => { a.tokens[0].bytes.push(0); }, (a) => { a.tokens[0].top_logprobs.reverse(); }, (a) => { a.tokens.reverse(); },
+    ];
+    assert.equal(new Set([sha256, ...changes.map(digest)]).size, 10);
+  }
 });
 test("another environment, or none on one side, is refused before any request", async () => {
   const other = { ...ENVIRONMENT, engine: { ...ENVIRONMENT.engine, instruction_profile: "engine-chosen" } };
@@ -92,8 +155,9 @@ test("in a pinned environment, a request gets what the environment says, and not
   const other = { ...ENVIRONMENT, request: { with_schema: { some_engine_setting: "x" } } };
   const FIELDS = [
     "model", "messages", "temperature", "top_p", "seed", "max_tokens", "stream", "samplers", "top_k", "min_p", "typical_p", "repeat_penalty", "repeat_last_n",
-    "presence_penalty", "frequency_penalty", "dry_multiplier", "xtc_probability", "mirostat",
+    "presence_penalty", "frequency_penalty", "dry_multiplier", "xtc_probability", "mirostat", "logprobs", "top_logprobs",
   ];
+  reply = says("{}");
   for (owner of ["llamacpp", "deepinfer", undefined]) {
     for (const [environment, added] of [[ENVIRONMENT, { reasoning_format: "none" }], [other, { some_engine_setting: "x" }], [bare, {}]]) {
       assert.equal((await run({ environment, served: environment, responseSchema })).code, 0);

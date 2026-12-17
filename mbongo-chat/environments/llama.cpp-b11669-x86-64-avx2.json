@@ -26,9 +26,10 @@
     "--no-cache-prompt"
   ],
   "variables": {},
+  "probabilities": "mbongo-token-probabilities:v1",
   "runner": {
     "contract": "mbongo-runner:v1",
-    "files_sha256": "af158c87615d4d444e7c82992fb20f8020939b61d7cd5e04d4b600a1d9783bad"
+    "files_sha256": "632e0eb3b8faf4dd88f19caf537bdaefd47f911b2d3746e7540b7d7febcf2c2c"
   },
   "request": {
     "with_schema": {

@@ -106,6 +106,7 @@ function receipt(m) {
 // ---- computing an answer again: apart from its receipt, because it says something else
 const REASONS = {
   VERIFIER_UNREACHABLE: "the verifier does not answer", VERIFIER_BUSY: "the verifier has too many requests", CALLER_NOT_AUTHORIZED: "the verifier does not accept this gateway",
+  PROBABILITIES_DIFFER: "they differ", PROBABILITIES_MISSING: "the signed answer has none", PROBABILITIES_MALFORMED: "the signed answer has none that can be read",
   ENGINE_FAILED: "its engine failed", VERIFIER_NOT_REPRODUCIBLE: "its own two answers differ, so it can say nothing",
 };
 const VERDICTS = {
@@ -130,7 +131,7 @@ function verification(m) {
   const by = v.verifier.operator ? `${v.verifier.name}, run by ${v.verifier.operator}` : `${v.verifier.name}, run by this gateway’s operator: another engine and another identity, not another person`;
   const text = {
     REPRODUCED: `The same model, engine and settings gave exactly these bytes again. By ${by}. ${NOT_SHOWN}`,
-    MISMATCH: `Computed again twice, the same request gave another answer. Do not rely on this one. The provider gets no new request from this gateway until its operator has looked. By ${by}. A difference does not show why it happened.`,
+    MISMATCH: `${v.reasons.includes("OUTPUT_DIFFERS") ? "Computed again twice, the same request gave another answer." : `Computed again twice, the same request gave this text, but not the same token probabilities (${reasons}). So the signed answer is not what the order asked for.`} Do not rely on this one. The provider gets no new request from this gateway until its operator has looked. By ${by}. A difference does not show why it happened.`,
     INCOMPATIBLE_ENVIRONMENT: `Nothing was computed: the verifier does not have this answer’s environment (${reasons}). This says nothing against the answer or its provider.`,
     UNAVAILABLE: `No result: ${reasons}. This says nothing against the answer or its provider.`,
   }[v.outcome];

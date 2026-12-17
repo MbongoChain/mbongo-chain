@@ -46,6 +46,7 @@ fn environment() -> Value {
         "chat_template": {"source": "model-file"},
         "arguments": ["--ctx-size", "8192", "--parallel", "1", "--n-gpu-layers", "0", "--no-cache-prompt"],
         "variables": {},
+        "probabilities": "mbongo-token-probabilities:v1",
         "runner": {"contract": "mbongo-runner:v1", "files_sha256": "ef".repeat(32)},
         "request": {"with_schema": {"reasoning_format": "none"}},
     })
@@ -66,12 +67,22 @@ fn job(environment: &Value, determinism: &str, seed: u64) -> Vec<u8> {
     canonicalize(&spec.to_string(), 1 << 16).unwrap()
 }
 
+/// An answer with the digest of its probabilities, in canonical JSON.
+fn answer(text: &str, sha256: &str) -> Vec<u8> {
+    format!(
+        r#"{{"answer":"{text}","probabilities":{{"format":"mbongo-token-probabilities:v1","sha256":"{sha256}"}}}}"#
+    )
+    .into_bytes()
+}
+
 /// The honest answer: everything in it follows from the job and the input.
 fn honest(digest: &[u8; 32], input: &[u8]) -> Vec<u8> {
-    let text = hex::encode(reference_input_commitment(
-        &[digest.as_slice(), input].concat(),
-    ));
-    format!(r#"{{"answer":"{text}"}}"#).into_bytes()
+    let hash = |part: &[u8]| {
+        hex::encode(reference_input_commitment(
+            &[digest.as_slice(), input, part].concat(),
+        ))
+    };
+    answer(&hash(b"text"), &hash(b"probabilities"))
 }
 
 /// How the verifier's own engine behaves.
@@ -81,6 +92,14 @@ enum EngineIs {
     Broken,
     /// Another answer each time.
     Unstable,
+    /// The right text, without the probabilities that it declares.
+    Silent,
+}
+
+fn without_probabilities(answer: &[u8]) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(answer).unwrap();
+    v.as_object_mut().unwrap().remove("probabilities").unwrap();
+    v.to_string().into_bytes()
 }
 
 struct Own {
@@ -102,7 +121,8 @@ impl RuntimeAdapter for Own {
         let raw = match self.is {
             EngineIs::Sound => honest(&job.digest, input),
             EngineIs::Broken => return Err(RuntimeFailed),
-            EngineIs::Unstable => format!(r#"{{"answer":"{n}"}}"#).into_bytes(),
+            EngineIs::Unstable => answer(&n.to_string(), &"00".repeat(32)),
+            EngineIs::Silent => without_probabilities(&honest(&job.digest, input)),
         };
         Ok(RunOutput {
             raw,
@@ -118,12 +138,16 @@ struct Bench {
 }
 
 fn bench(is: EngineIs) -> Bench {
+    bench_in(is, &environment())
+}
+
+fn bench_in(is: EngineIs, environment: &Value) -> Bench {
     let own = Arc::new(Own {
         is,
         runs: AtomicUsize::new(0),
     });
     let local = Local {
-        environment: ReplayEnvironment::parse(&environment().to_string()).unwrap(),
+        environment: ReplayEnvironment::parse(&environment.to_string()).unwrap(),
         adapter: Arc::clone(&own) as Arc<dyn RuntimeAdapter>,
         shelf: Arc::new(JobShelf::default()),
     };
@@ -245,7 +269,122 @@ async fn another_answer_is_a_mismatch_seen_twice() {
         );
         assert_eq!((r.executions, b.runs()), (2, 2 * (i + 1)), "{what}");
         assert_eq!(r.semantics.independently_reproduced_output, "NO");
+        // The first has no probabilities either.
+        let missing = (i == 0).then_some("PROBABILITIES_MISSING");
+        let expected: Vec<_> = std::iter::once("OUTPUT_DIFFERS").chain(missing).collect();
+        assert_eq!(r.reasons, expected, "{what}");
     }
+}
+
+/// The right text, with other numbers behind it: what an answer computed with
+/// another instruction set, and signed as if it was not, looks like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_right_text_with_other_probabilities_is_a_mismatch_that_says_so() {
+    let b = bench(EngineIs::Sound);
+    let spec = job(&environment(), PINNED, 1);
+    let digest = job_spec_digest(&spec);
+    let right = honest(&digest, INPUT);
+    let v: Value = serde_json::from_slice(&right).unwrap();
+    let (text, sha256) = (
+        v["answer"].as_str().unwrap(),
+        v["probabilities"]["sha256"].as_str().unwrap(),
+    );
+    let of_another: Value = serde_json::from_slice(&honest(&digest, b"another question")).unwrap();
+    let elsewhere = of_another["probabilities"]["sha256"].as_str().unwrap();
+    let flipped = format!(
+        "{}{}",
+        if sha256.starts_with('0') { '1' } else { '0' },
+        &sha256[1..]
+    );
+    let replaced = |from: &str, to: &str| {
+        let out = String::from_utf8(right.clone()).unwrap().replacen(from, to, 1);
+        assert_ne!(out.as_bytes(), right);
+        out.into_bytes()
+    };
+    let cases = [
+        (
+            "one digit changed",
+            answer(text, &flipped),
+            "PROBABILITIES_DIFFER",
+        ),
+        (
+            "invented",
+            answer(text, &"5a".repeat(32)),
+            "PROBABILITIES_DIFFER",
+        ),
+        (
+            "made for another request",
+            answer(text, elsewhere),
+            "PROBABILITIES_DIFFER",
+        ),
+        (
+            "none",
+            without_probabilities(&right),
+            "PROBABILITIES_MISSING",
+        ),
+        ("an empty one", answer(text, ""), "PROBABILITIES_MALFORMED"),
+        (
+            "not a hash",
+            replaced(sha256, &"zz".repeat(32)),
+            "PROBABILITIES_MALFORMED",
+        ),
+        (
+            "another format",
+            replaced("probabilities:v1", "probabilities:v9"),
+            "PROBABILITIES_MALFORMED",
+        ),
+        (
+            "a remark beside it",
+            replaced(r#""sha256""#, r#""note":"exact","sha256""#),
+            "PROBABILITIES_MALFORMED",
+        ),
+        (
+            "not an object",
+            replaced(&v["probabilities"].to_string(), r#""verified""#),
+            "PROBABILITIES_MALFORMED",
+        ),
+    ];
+    assert_eq!(cases.len(), 9);
+    for (what, output, reason) in cases {
+        let r = b.report(&b.answered(&spec, &output).await).await;
+        assert_eq!(
+            (r.outcome, r.technical_level.as_str(), r.executions),
+            (Outcome::Mismatch, "T1", 2),
+            "{what}"
+        );
+        assert_eq!(r.reasons, [reason], "{what}");
+        // It is a difference between two answers, and no statement on hardware.
+        assert_eq!(r.semantics.hardware_attestation, "NOT_ASSESSED");
+        assert_eq!(r.semantics.original_execution, "NOT_ESTABLISHED");
+    }
+    // The control, and the limit: whoever has the right numbers can sign them.
+    let r = b.report(&b.answered(&spec, &answer(text, sha256)).await).await;
+    assert_eq!(r.outcome, Outcome::Reproduced);
+    assert_eq!(r.semantics.original_execution, "NOT_ESTABLISHED");
+}
+
+/// An engine that declares no probabilities is compared on its answer alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_without_probabilities_asks_for_none() {
+    let mut plain = environment();
+    plain.as_object_mut().unwrap().remove("probabilities").unwrap();
+    let b = bench_in(EngineIs::Silent, &plain);
+    let spec = job(&plain, PINNED, 1);
+    let with = honest(&job_spec_digest(&spec), INPUT);
+    let right = b.report(&b.answered(&spec, &without_probabilities(&with)).await).await;
+    assert_eq!((right.outcome, right.executions), (Outcome::Reproduced, 1));
+    for other in [br#"{"answer":"Toronto"}"#.to_vec(), with] {
+        let r = b.report(&b.answered(&spec, &other).await).await;
+        assert_eq!(r.outcome, Outcome::Mismatch);
+        assert_eq!(r.reasons, ["OUTPUT_DIFFERS"]);
+    }
+    // One that declares them is another environment, and no mismatch.
+    let spec = job(&environment(), PINNED, 1);
+    let r = b
+        .report(&b.answered(&spec, &honest(&job_spec_digest(&spec), INPUT)).await)
+        .await;
+    assert_eq!(r.outcome, Outcome::IncompatibleEnvironment);
+    assert_eq!(r.reasons, ["DIFFERENT:probabilities"]);
 }
 
 /// The provider computed nothing: it had the same bytes from elsewhere. T2
@@ -355,13 +494,26 @@ async fn another_environment_is_named_and_accuses_nobody() {
             job(&edit("/arguments", json!(["--parallel", "4"])), PINNED, 1),
             "DETERMINISTIC_SETTING_MISSING",
         ),
+        // Not shown to repeat, or not asked for.
+        (
+            job(
+                &edit("/probabilities", json!("mbongo-token-probabilities:v2")),
+                PINNED,
+                1,
+            ),
+            "PROBABILITIES_NOT_DEMONSTRATED",
+        ),
+        (
+            job(&without("probabilities"), PINNED, 1),
+            "DIFFERENT:probabilities",
+        ),
         (
             job(&environment(), "NON_DETERMINISTIC", 1),
             "JOB_NOT_REPLAYABLE",
         ),
         (job(&json!("none"), PINNED, 1), "JOB_NAMES_NO_ENVIRONMENT"),
     ];
-    assert_eq!(cases.len(), 15);
+    assert_eq!(cases.len(), 17);
     for (spec, reason) in cases {
         // Even a false answer: without the environment, nothing is known.
         let r = b.report(&b.answered(&spec, br#"{"answer":"x"}"#).await).await;
@@ -380,6 +532,7 @@ async fn an_engine_that_fails_or_varies_is_unavailable_and_never_a_verdict() {
     for (is, reason) in [
         (EngineIs::Broken, "ENGINE_FAILED"),
         (EngineIs::Unstable, "VERIFIER_NOT_REPRODUCIBLE"),
+        (EngineIs::Silent, "ENGINE_FAILED"),
     ] {
         let b = bench(is);
         let r = b.report(&b.answered(&spec, &right).await).await;
@@ -569,5 +722,52 @@ fn the_shared_vector_holds() {
         let env = ReplayEnvironment::parse(canonical).unwrap();
         assert_eq!(env.canonical(), canonical.as_bytes());
         assert_eq!(env.digest(), case["digest"].as_str().unwrap());
+    }
+}
+
+/// The encoding of probabilities, written again from its description. The
+/// runner's is `mbongo-chat/probabilities.mjs`.
+#[test]
+fn the_encoding_of_probabilities_is_what_its_vector_says() {
+    use sha2::{Digest, Sha256};
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/job/token-probabilities-v1.json"
+    );
+    // serde_json may read a decimal one bit off, and here every bit counts: the
+    // numbers are kept as text, for the standard library.
+    let file = std::fs::read_to_string(path).unwrap();
+    let mut parts = file.split("\"logprob\": ");
+    let mut quoted = parts.next().unwrap().to_owned();
+    for part in parts {
+        let end = part.find([',', ' ', '\r', '\n']).unwrap();
+        quoted += &format!("\"logprob\": \"{}\"{}", &part[..end], &part[end..]);
+    }
+    let v: Value = serde_json::from_str(&quoted).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let text = |name: &str| case[name].as_str().unwrap();
+        let tokens = case["tokens"].as_array().unwrap();
+        let line = json!({
+            "format": v["format"], "job": text("job"), "tokens": tokens.len(),
+            "input": sha(text("input").as_bytes()), "text": sha(text("text").as_bytes()),
+        });
+        let mut all = canonicalize(&line.to_string(), 1 << 10).unwrap();
+        all.push(b'\n');
+        for token in tokens {
+            let likeliest = token["top_logprobs"].as_array().unwrap();
+            assert_eq!(likeliest.len(), 5);
+            for one in std::iter::once(token).chain(likeliest) {
+                let bytes: Vec<u8> = serde_json::from_value(one["bytes"].clone()).unwrap();
+                // -0 is 0.
+                let logprob = one["logprob"].as_str().unwrap().parse::<f64>().unwrap() + 0.0;
+                all.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
+                all.extend(bytes);
+                all.extend(logprob.to_be_bytes());
+            }
+        }
+        assert_eq!(sha(&all), text("sha256"), "{}", text("name"));
     }
 }

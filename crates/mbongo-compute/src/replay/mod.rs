@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`environment`] | Names everything outside the request that can change a byte of the answer |
 //! | [`backend`] | What an inference engine must offer, and which ones were really run |
+//! | [`probabilities`] | How probable the model found its own words: part of the answer, if the engine declares it |
 //! | [`assess`] | Checks the evidence, runs the job again, compares bytes |
 //! | [`report`] | The verdict, signed, and bound to the task and the receipt |
 //! | [`service`] | The verifier on loopback, and its client |
@@ -20,5 +21,6 @@
 pub mod assess;
 pub mod backend;
 pub mod environment;
+pub mod probabilities;
 pub mod report;
 pub mod service;

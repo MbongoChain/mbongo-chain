@@ -59,7 +59,7 @@ install_provider() {
   install -m 0755 "$programs/provider_service" "$BASE/bin/"
   install -m 0755 "$(realpath "$node")" "$BASE/bin/node"
   install -m 0755 "$REPO/scripts/provider-containment-linux.sh" "$BASE/bin/"
-  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$REPO/mbongo-chat/environment.mjs" \
+  install -m 0644 "$REPO/mbongo-chat/runner.mjs" "$REPO/mbongo-chat/canonical.mjs" "$REPO/mbongo-chat/probabilities.mjs" "$REPO/mbongo-chat/environment.mjs" \
     "$HERE/calibrate.mjs" "$HERE/host.mjs" "$HERE/consumers.mjs" "$BASE/bin/"
   rm -rf "$BASE/bin/console"
   cp -r "$HERE/console" "$BASE/bin/console"
@@ -193,7 +193,7 @@ configure() {
       const environment = `${b}/bin/environment.json`;
       const replayable = require("fs").existsSync(environment)
         ? [{ ...runtime, revision: "replayable-1", command: [...runtime.command, "--environment", environment], environment_file: environment,
-            runner_files: ["canonical.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`) }] : [];
+            runner_files: ["canonical.mjs", "probabilities.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`) }] : [];
       console.log(JSON.stringify({
         bind: "127.0.0.1:8760", rpc_url: e.RPC, rest_url: e.REST,
         executor_key_file: `${b}/keys/executor.key`, state_key_file: `${b}/keys/state.key`,

@@ -8,6 +8,7 @@
 //! **An engine that is only intended never gives T2**, whatever it returns.
 
 use super::environment::ReplayEnvironment;
+use super::probabilities;
 
 /// Whether an engine was really run and compared here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub struct Backend {
     pub variables: &'static [(&'static str, &'static str)],
     /// Sampling settings it has no equivalent for. A job must leave them off.
     pub unsupported_sampling: &'static [&'static str],
+    /// Formats of token probabilities that were shown to repeat exactly. An
+    /// environment may declare one of these, or none.
+    pub probabilities: &'static [&'static str],
 }
 
 /// llama.cpp on a processor: the reference.
@@ -47,6 +51,7 @@ pub const LLAMA_CPP: Backend = Backend {
     ],
     variables: &[],
     unsupported_sampling: &[],
+    probabilities: &[probabilities::FORMAT],
 };
 
 /// `DeepInfer`, read at commit `cdd32f0c` and **never run here**: it needs
@@ -64,6 +69,9 @@ pub const DEEPINFER: Backend = Backend {
         ("DEEPINFER_ENABLE_MTP_VARLEN", "0"),
     ],
     unsupported_sampling: &["min_p_milli"],
+    // It returns probabilities. Nobody has shown how they repeat, nor whether
+    // equality or closeness is the right comparison for them.
+    probabilities: &[],
 };
 
 /// Every engine with an adapter contract.
@@ -84,6 +92,9 @@ pub enum Unsuitable {
     /// A setting without which its answers vary is absent or different.
     #[error("DETERMINISTIC_SETTING_MISSING")]
     Setting,
+    /// The environment declares probabilities that nobody showed to repeat.
+    #[error("PROBABILITIES_NOT_DEMONSTRATED")]
+    Probabilities,
 }
 
 impl Backend {
@@ -125,7 +136,13 @@ pub fn suitable(env: &ReplayEnvironment) -> Result<(), Unsuitable> {
     if backend.standing != Standing::Demonstrated {
         return Err(Unsuitable::NotDemonstrated);
     }
-    backend.settings_hold(env)
+    backend.settings_hold(env)?;
+    match &env.probabilities {
+        Some(format) if !backend.probabilities.contains(&format.as_str()) => {
+            Err(Unsuitable::Probabilities)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -165,8 +182,9 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            // What llama.cpp is asked is not asked of it.
+            // What llama.cpp is asked, or shown to do, is not asked of it.
             request: Request::default(),
+            probabilities: None,
             ..reference()
         }
     }
@@ -206,6 +224,24 @@ mod tests {
         // ...and it still reaches nothing.
         assert_eq!(suitable(&env), Err(Unsuitable::NotDemonstrated));
         assert!(env.differences(&reference()).contains(&"engine.family"));
+    }
+
+    #[test]
+    fn probabilities_are_a_capability_that_an_engine_declares() {
+        let with = |format: Option<&str>| ReplayEnvironment {
+            probabilities: format.map(str::to_owned),
+            ..reference()
+        };
+        // None is another environment, and a usable one.
+        assert_eq!(suitable(&with(None)), Ok(()));
+        assert_eq!(with(None).differences(&reference()), ["probabilities"]);
+        assert_eq!(
+            suitable(&with(Some("mbongo-token-probabilities:v2"))),
+            Err(Unsuitable::Probabilities)
+        );
+        // What llama.cpp was shown to do says nothing about another engine.
+        assert!(DEEPINFER.probabilities.is_empty());
+        assert_eq!(deepinfer().probabilities, None);
     }
 
     #[test]

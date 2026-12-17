@@ -22,6 +22,7 @@ use crate::job::{
 
 use super::backend::suitable;
 use super::environment::{of_job, NotReplayable, ReplayEnvironment};
+use super::probabilities;
 use super::report::{Execution, Outcome, Report, ReportError, SignedReport, Subject};
 
 /// What a verifier is given. The task and the receipt are only pointed at: it
@@ -121,6 +122,7 @@ pub struct Checked {
     spec_bytes: Vec<u8>,
     digest: [u8; 32],
     input: Vec<u8>,
+    output: Vec<u8>,
     output_commitment: [u8; 32],
 }
 
@@ -200,6 +202,7 @@ pub async fn check_evidence<C: ChainClient>(
         spec_bytes,
         digest,
         input,
+        output,
     })
 }
 
@@ -274,10 +277,11 @@ impl Verifier {
             Ok(local) => {
                 let local = local.clone();
                 let (spec, bytes, digest) = (checked.spec, checked.spec_bytes, checked.digest);
-                let (input, expected) = (checked.input, checked.output_commitment);
+                let (input, output) = (checked.input, checked.output);
+                let expected = checked.output_commitment;
                 let ran = tokio::task::spawn_blocking(move || {
                     local.shelf.put(Some((digest, bytes)));
-                    let result = compute(&local, spec, digest, &input, &expected);
+                    let result = compute(&local, spec, digest, &input, &output, &expected);
                     local.shelf.put(None);
                     result
                 });
@@ -316,6 +320,7 @@ fn compute(
     spec: JobSpec,
     digest: [u8; 32],
     input: &[u8],
+    output: &[u8],
     expected: &[u8; 32],
 ) -> (Outcome, Vec<String>, Execution) {
     let started = Instant::now();
@@ -325,10 +330,12 @@ fn compute(
         spec,
         artifacts: BTreeMap::new(),
     };
+    let declared = local.environment.probabilities.is_some();
     let once = || {
         let output = local.adapter.run(&job, input).ok()?.raw;
         crate::job::check_output(&output, &job.spec.output).ok()?;
-        Some(reference_output_commitment(&output))
+        // An engine here that does not do what it declares accuses nobody.
+        (!declared || probabilities::present(&output)).then_some(output)
     };
     let done = |executions, commitment| Execution {
         executions,
@@ -339,16 +346,24 @@ fn compute(
     let Some(first) = once() else {
         return unavailable("ENGINE_FAILED", 0, elapsed());
     };
-    if first == *expected {
-        return (Outcome::Reproduced, vec![], done(1, first));
+    let commitment = reference_output_commitment(&first);
+    if commitment == *expected {
+        return (Outcome::Reproduced, vec![], done(1, commitment));
     }
     match once() {
         None => unavailable("ENGINE_FAILED", 1, elapsed()),
         Some(second) if second != first => unavailable("VERIFIER_NOT_REPRODUCIBLE", 2, elapsed()),
-        Some(second) => (
-            Outcome::Mismatch,
-            vec!["OUTPUT_DIFFERS".to_owned()],
-            done(2, second),
-        ),
+        Some(_) => {
+            let reasons = if declared {
+                probabilities::what_differs(output, &first)
+            } else {
+                vec!["OUTPUT_DIFFERS"]
+            };
+            (
+                Outcome::Mismatch,
+                reasons.into_iter().map(str::to_owned).collect(),
+                done(2, commitment),
+            )
+        }
     }
 }
