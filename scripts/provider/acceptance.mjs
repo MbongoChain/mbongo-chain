@@ -4,8 +4,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canonical } from "../../mbongo-chat/canonical.mjs";
-import { createCompute } from "../../mbongo-chat/compute.mjs";
 import { conforming } from "../../mbongo-chat/test/schema.mjs";
+import { createCompute } from "../../mbongo-chat/compute.mjs";
 
 const [programs, work, executor, sha256, only] = process.argv.slice(2);
 // The dev network, unless these two name another one.
