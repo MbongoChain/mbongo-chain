@@ -4,7 +4,28 @@ export const metadata = {
   title: "Documentation",
 };
 
+const guide = (label: string, file: string, desc: string) => ({
+  label,
+  href: `${GITHUB.integration}/${file}`,
+  path: `docs/integration/${file}`,
+  desc,
+});
+
 const docCategories = [
+  {
+    title: "Build on MbongoChain",
+    intro:
+      "Everything below works on your own computer, with a local test network. Mbongo Labs' own network is private: joining it needs its operator's agreement. There is no public testnet.",
+    items: [
+      guide("Getting started locally", "QUICKSTART.md", "From a clone of the repository to a verified compute receipt, on your own machine."),
+      guide("SDK and APIs", "API_AND_SDK.md", "Read blocks, balances and receipts. The TypeScript SDK is installed from the repository, not from npm."),
+      guide("Compute consumers", "COMPUTE_CONSUMER.md", "Send a job to a provider you know, and check the result."),
+      guide("Compute providers", "COMPUTE_PROVIDER.md", "Run jobs with your own program, and sign receipts. No payment exists yet."),
+      guide("AI inference", "AI_INFERENCE.md", "The one supported workflow: structured data from a document, on CPU. Not a chat application."),
+      guide("Receipt verification", "VERIFY_RECEIPTS.md", "Check who signed a result, and for which task, with your own node."),
+      guide("Running a node", "NODE_OPERATOR.md", "Run a local node freely, or join a private network with its operator's authorization."),
+    ],
+  },
   {
     title: "Getting Started",
     items: [
@@ -13,12 +34,6 @@ const docCategories = [
         href: GITHUB.readme,
         path: "README.md",
         desc: "Project overview, prerequisites, and build instructions.",
-      },
-      {
-        label: "Getting Started Guide",
-        href: GITHUB.docs.gettingStarted,
-        path: "docs/getting_started.md",
-        desc: "Quick-start guide for setting up the development environment.",
       },
       {
         label: "Onboarding",
@@ -89,6 +104,9 @@ export default function DocsPage() {
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-4">
               {category.title}
             </h2>
+            {category.intro && (
+              <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl mb-4">{category.intro}</p>
+            )}
             <div className="grid gap-3">
               {category.items.map((doc) => (
                 <a
