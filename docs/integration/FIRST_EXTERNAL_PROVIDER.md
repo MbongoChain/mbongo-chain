@@ -5,7 +5,7 @@ What it takes for someone else's Linux computer to answer requests of the privat
 | | |
 |---|---|
 | **Status** | **INFORMATIVE** (2026-12-17). **Nobody is admitted.** Admission is a decision of the network's operator, made for one named person at a time |
-| **Tested so far** | The provider on Linux, by CI and under WSL2. The TLS link, by CI, between two networks of one machine. **Never between two people's computers: the first admission is that test** |
+| **Tested so far** | The provider on Linux, by CI and under WSL2. The TLS link, by CI, between two networks of one machine, and step 7 over TLS on one computer, where a certificate of another authority was refused. **Never between two people's computers: the first admission is that test** |
 | **Not here** | Addresses, keys and the network's files. The two sides exchange them directly |
 
 ## What both sides agree on first
