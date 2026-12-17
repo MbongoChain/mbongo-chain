@@ -45,6 +45,10 @@ PID=$(systemctl show -p MainPID --value mbongo-model)
 node "$HERE/acceptance.mjs" "$PROGRAMS" "$WORK" "$EXECUTOR" "$SHA256" || fail "acceptance"
 [ "$PID" != "$(systemctl show -p MainPID --value mbongo-model)" ] || fail "the engine was not restarted"
 
+step "resources: the model server since it restarted, and the provider since it started"
+systemctl show mbongo-model -p MemoryPeak -p MemoryMax -p CPUUsageNSec -p NRestarts
+echo "provider and its jobs: memory.peak $(cat /sys/fs/cgroup/mbongo-provider/memory.peak 2>/dev/null || echo unknown), $(head -1 /sys/fs/cgroup/mbongo-provider/cpu.stat)"
+
 step "other accounts and the model server"
 # 7 is curl's "could not connect": any other failure would prove nothing. The
 # provider's account is the control: the same command must work for it.
@@ -90,7 +94,4 @@ rmdir /sys/fs/cgroup/mbongo-provider/service /sys/fs/cgroup/mbongo-provider
 bash "$PROVIDER" start
 node "$HERE/acceptance.mjs" "$PROGRAMS" "$WORK" "$EXECUTOR" "$SHA256" one || fail "after a reboot"
 
-step "resources"
-systemctl show mbongo-model -p MemoryPeak -p MemoryCurrent -p MemoryMax -p CPUUsageNSec -p NRestarts
-echo "provider and jobs: memory.peak $(cat /sys/fs/cgroup/mbongo-provider/memory.peak 2>/dev/null || echo unknown), $(head -1 /sys/fs/cgroup/mbongo-provider/cpu.stat)"
 echo; echo "SECURE PROVIDER ACCEPTANCE: PASS"

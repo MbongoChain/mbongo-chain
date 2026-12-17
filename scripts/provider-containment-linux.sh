@@ -27,7 +27,8 @@
 # traffic, such as container ports, does not pass through this chain.
 #
 # Environment: MBONGO_PROVIDER_USER, MBONGO_RUNNER_USER, MBONGO_MODEL_USER, MBONGO_CGROUP,
-# MBONGO_RUNNER_NETWORK, MBONGO_INBOUND_ALLOW, MBONGO_MODEL_DIR, and
+# MBONGO_RUNNER_NETWORK, MBONGO_INBOUND_ALLOW, MBONGO_MODEL_DIR, MBONGO_VIEW
+# (where the private view is put together, before it becomes the root), and
 # MBONGO_PROGRAMS: further paths a runner needs to read, colon-separated, such
 # as an interpreter outside /usr.
 set -euo pipefail
@@ -40,7 +41,7 @@ RUNNER_NETWORK=${MBONGO_RUNNER_NETWORK:-denied}
 INBOUND_ALLOW=${MBONGO_INBOUND_ALLOW:-}
 MODEL_DIR=${MBONGO_MODEL_DIR:-/run/mbongo-model}
 PROGRAMS=${MBONGO_PROGRAMS:-}
-VIEW=/run/mbongo-view
+VIEW=${MBONGO_VIEW:-/run/mbongo-view}
 NFT_TABLE=mbongo_runner
 
 die() {
