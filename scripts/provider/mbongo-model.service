@@ -33,11 +33,10 @@ MemorySwapMax=0
 TasksMax=512
 LimitCORE=0
 
-TemporaryFileSystem=/:ro
+# A root of its own. ProtectSystem= must stay out: it would put the host's back.
+TemporaryFileSystem=/:ro /run:ro
 BindReadOnlyPaths=/usr /bin /lib -/lib64 /etc/ld.so.cache @BASE@/engine @BASE@/models
 BindPaths=/run/mbongo-model
-ProtectSystem=strict
-ReadWritePaths=/run/mbongo-model
 MountAPIVFS=yes
 PrivateDevices=yes
 PrivateNetwork=yes
