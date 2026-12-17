@@ -21,6 +21,14 @@ import { canonical } from "./canonical.mjs";
 
 const CONTRACT = "mbongo-runner:v1";
 const ROLES = ["system", "user", "assistant"];
+/**
+ * What one engine needs beside the common request, once it says who it is: `owned_by`, in its list of models. Another engine
+ * may refuse these fields, or read them otherwise, so it gets the common request alone.
+ *
+ * llama.cpp: given a schema, it also lets the model write a <think> block before the JSON, if the chat template knows one.
+ * That block is returned apart from the text, which could then be empty. Only "none" forbids it: switching thinking off does not.
+ */
+const WITH_SCHEMA = { llamacpp: { reasoning_format: "none" } };
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const SAMPLING = [
   "top_k", "min_p_milli", "typical_p_milli", "repeat_penalty_milli", "repeat_last_n", "presence_penalty_milli", "frequency_penalty_milli",
@@ -100,7 +108,8 @@ async function main() {
   };
 
   const models = await call("/v1/models");
-  check(models.data?.some((m) => m.id === p.model), "the server does not list this model");
+  const served = models.data?.find((m) => m.id === p.model);
+  check(served, "the server does not list this model");
   const started = performance.now();
   const answer = await call("/v1/chat/completions", {
     model: p.model,
@@ -112,6 +121,7 @@ async function main() {
     stream: false,
     ...(pinned && settings(p.sampling)),
     ...(p.response_schema && {
+      ...(Object.hasOwn(WITH_SCHEMA, served.owned_by) && WITH_SCHEMA[served.owned_by]),
       response_format: { type: "json_schema", json_schema: { name: "output", strict: true, schema: JSON.parse(p.response_schema) } },
     }),
   });

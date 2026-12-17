@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { conforming } from "./schema.mjs";
 import { canonical } from "../canonical.mjs";
 import { chatInput, chatJob } from "../job.mjs";
 import { ENVIRONMENT } from "../setup.mjs";
@@ -15,7 +16,7 @@ import { ENVIRONMENT } from "../setup.mjs";
 const MODEL = { id: "m", sha256: "ab".repeat(32) };
 const dir = mkdtempSync(path.join(os.tmpdir(), "runner-"));
 writeFileSync(path.join(dir, "key"), "server-key\n");
-let server, url, reply, seen, loading = 0;
+let server, url, reply, seen, owner, loading = 0;
 
 before(async () => {
   server = http.createServer(async (req, res) => {
@@ -23,7 +24,7 @@ before(async () => {
     for await (const c of req) chunks.push(c);
     res.setHeader("content-type", "application/json");
     if (loading-- > 0) return res.writeHead(503).end('{"error":"loading"}');
-    if (req.url === "/v1/models") return res.end(JSON.stringify({ data: [{ id: "m" }] }));
+    if (req.url === "/v1/models") return res.end(JSON.stringify({ data: [{ id: "m", owned_by: owner }] }));
     if (req.headers.authorization !== "Bearer server-key") return res.writeHead(401).end("{}");
     seen = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     res.end(JSON.stringify(reply));
@@ -88,6 +89,35 @@ test("another environment, or none on one side, is refused before any request", 
 test("a schema reaches the server", async () => {
   await run({ responseSchema: '{"type":"object","additionalProperties":false}' });
   assert.deepEqual(seen.response_format.json_schema.schema, { type: "object", additionalProperties: false });
+});
+test("llama.cpp is told to leave no room for reasoning, with a schema only", async () => {
+  // Told otherwise, llama.cpp b11669 can spend the whole answer on reasoning, and return an empty text.
+  reply = { choices: [{ finish_reason: "stop", message: { content: "{}" } }] };
+  const common = { model: "m", messages: [{ role: "user", content: "hi" }], temperature: 0.7, top_p: 0.8, seed: 1, max_tokens: 9, stream: false };
+  const response_format = { type: "json_schema", json_schema: { name: "output", strict: true, schema: { type: "object" } } };
+  const responseSchema = '{"type":"object"}';
+  owner = "llamacpp";
+  assert.equal((await run({ responseSchema })).code, 0);
+  assert.deepEqual(seen, { ...common, response_format, reasoning_format: "none" });
+  assert.equal((await run()).code, 0);
+  assert.deepEqual(seen, common);
+  // Any other engine, named or not, gets the common request: it may not know that field.
+  for (owner of ["deepinfer", "vllm", "constructor", undefined]) {
+    assert.equal((await run({ responseSchema })).code, 0);
+    assert.deepEqual(seen, { ...common, response_format }, String(owner));
+  }
+});
+test("what the acceptance takes for an answer of the right schema", () => {
+  const schema = {
+    type: "object", required: ["a", "b"], additionalProperties: false,
+    properties: { a: { type: "integer" }, b: { type: "array", maxItems: 1, items: { type: "string", enum: ["x"] } } },
+  };
+  assert.deepEqual(conforming(schema, '{"a":1,"b":["x"]}'), { a: 1, b: ["x"] });
+  for (const text of ["", "{", '```json\n{"a":1,"b":[]}\n```']) assert.throws(() => conforming(schema, text), /not JSON/, text);
+  for (const text of ["[]", "null", '{"a":1}', '{"a":1.5,"b":[]}', '{"a":1,"b":["x","x"]}', '{"a":1,"b":["y"]}', '{"a":1,"b":[],"c":1}']) {
+    assert.throws(() => conforming(schema, text), /not this schema/, text);
+  }
+  assert.throws(() => conforming({ type: "string", pattern: "x" }, '"x"'), /not checked here/);
 });
 test("another model file is refused before any request", async () => {
   refused(await run({ sha: "cd".repeat(32) }), "the job asks for another model file");
