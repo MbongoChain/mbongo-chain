@@ -37,8 +37,9 @@ const MEMORY_CEILING_MIB: u64 = 512;
 const MAX_PIDS: u64 = 256;
 /// Every way a contained start must be refused.
 const REFUSALS: usize = 32;
-/// Two key files, two directories, the journal, the lock, two `/proc` entries.
-const PROBED_PATHS: u64 = 8;
+/// Two key files, two directories, the journal, the lock, the accounts file, two
+/// `/proc` entries.
+const PROBED_PATHS: u64 = 9;
 const NO_CAPABILITIES: &str = "0000000000000000";
 /// The launcher's table.
 const NFT_TABLE: &str = "inet mbongo_runner";
