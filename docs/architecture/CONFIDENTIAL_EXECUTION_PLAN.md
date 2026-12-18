@@ -5,6 +5,7 @@
 | **Status** | **PROPOSED** (2026-12-17). Nothing here is implemented beyond what it cites. Authorizes no purchase, no provisioning and no protocol change |
 | **Question** | How could a consumer send data that the **operator of the provider's computer** cannot read, and the verifier's operator neither? |
 | **Short answer** | A confidential virtual machine whose attestation is bound to the channel of [`GATEWAY_CONFIDENTIAL_COMPUTE.md`](GATEWAY_CONFIDENTIAL_COMPUTE.md). Most of the parts exist. **It cannot be demonstrated here: no computer we have can do it** |
+| **Feasibility** | [`CONFIDENTIAL_EXECUTION_FEASIBILITY.md`](CONFIDENTIAL_EXECUTION_FEASIBILITY.md): which platforms allow it, and what remains |
 | **Rests on** | [K](compute-confidential-attestation-key-release.md), attested key release, and [K-HW](compute-hardware-attestation-adapter.md), the AMD SEV-SNP verifier |
 
 > **Today, the administrator of a provider's or a verifier's computer can read every question and answer.** Isolation protects the provider from a job, not a question from the provider. No document may say otherwise until section 5 has passed on real hardware.
