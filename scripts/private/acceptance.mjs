@@ -203,7 +203,7 @@ export async function privateRequests({ programs, work, executor, identity, liar
     assert.equal((await run(["ask", "--max-tokens", "5"], "What is the capital of Canada? One word.")).status, 0);
     change = null;
     // The job's connection is the one that carried the most: the job, its input, its tracking and its result.
-    const recorded = Buffer.concat(tunnels.map((t) => Buffer.concat(t)).sort((a, b) => b.length - a.length)[0]);
+    const recorded = tunnels.map((t) => Buffer.concat(t)).sort((a, b) => b.length - a.length)[0];
     await new Promise((r) => setTimeout(r, 3000));
     const before = status().tasks.length;
     assert.ok(recorded.length > 8000, `${recorded.length} bytes`);
