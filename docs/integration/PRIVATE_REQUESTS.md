@@ -76,6 +76,10 @@ node mbongo-chat/admin.mjs <directory> provider private <name> http://127.0.0.1:
 node mbongo-chat/admin.mjs <directory> verifier private http://127.0.0.1:8782
 ```
 
+## Upgrading
+
+**Both ends must have the same version of the channel.** A consumer of the first version and a service of this one, or the reverse, refuse each other before connecting, with `PRIVATE_IDENTITY_WRONG_PURPOSE`: nothing is sent, and nothing falls back to a weaker key exchange. Upgrade the provider, the verifier and the consumers' programs together. To go back, put the previous `provider_service` and `mbongo_verifier` in place, and restart them: their keys, state and configuration do not change.
+
 ## If it does not work
 
 | You see | Do |
@@ -84,6 +88,7 @@ node mbongo-chat/admin.mjs <directory> verifier private http://127.0.0.1:8782
 | `PRIVATE_GATEWAY_UNREACHABLE` | The gateway or your tunnel is down |
 | `PRIVATE_IDENTITY_BAD_SIGNATURE`, `PRIVATE_IDENTITY_WRONG_PURPOSE` | **Stop.** Either your `private.json` has a wrong address, or something in between answered in place of the service |
 | `PRIVATE_IDENTITY_EXPIRED` | Compare the clocks of the two computers |
+| `PRIVATE_IDENTITY_WRONG_PURPOSE`, after an upgrade | The service and your program are not the same version of the channel. Update the one that is behind |
 | `The provider cannot be reached`, after that | The channel did not end at the certificate that the provider signed, or the provider is down |
 | `does not accept this account` | The provider's operator has not run `allow` for your account |
 | `UNAVAILABLE (CALLER_NOT_AUTHORIZED)` | The same, for the verifier |

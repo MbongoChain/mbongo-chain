@@ -49,7 +49,10 @@ env_logger = { workspace = true }
 # HTTP client (live chain client for the harness)
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots"] }
 # The provider client's TLS configuration. Already in the lock, through libp2p.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# `aws_lc_rs` is for the private channel only (C7, approved 2026-12-17): its
+# X25519MLKEM768 key exchange. Every other configuration names `ring`, and none
+# relies on a process-wide default, which would be ambiguous with two providers.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std"] }
 # The private channel through a gateway: the service ends TLS in its own
 # process, with a certificate made at start. All four were in the lock, through
 # mbongo-node and libp2p.

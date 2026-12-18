@@ -6,8 +6,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import tls from "node:tls";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { serverName } from "../../mbongo-chat/relay.mjs";
 import { conforming } from "../../mbongo-chat/test/schema.mjs";
 import { NOWHERE, search } from "../provider/traces.mjs";
 
@@ -161,6 +163,31 @@ export async function privateRequests({ programs, work, executor, identity, liar
     assert.match(lie.err, /MISMATCH/);
     json(path.join(mine, "private.json"), trust);
     console.log("  conforming, then MISMATCH: the consumer is told, and the gateway is not");
+  }
+
+  step("the key exchange: hybrid only, through the real gateway, with another TLS implementation (Node.js, OpenSSL)");
+  {
+    // A tunnel through the gateway, then TLS with one group offered. The certificate is not checked here: the question is the group.
+    const handshake = (group) => new Promise((resolve) => {
+      const s = net.connect(PORT, "127.0.0.1", () => s.write(`CONNECT ${serverName("provider", executor)}:443 HTTP/1.1\r\nProxy-Authorization: Bearer ${access}\r\n\r\n`));
+      s.once("data", (d) => {
+        if (!/^HTTP\/1\.1 200/.test(d.toString())) return resolve({ ok: false, why: d.toString().split("\r\n")[0] });
+        const t = tls.connect({ socket: s, servername: serverName("provider", executor), rejectUnauthorized: false, minVersion: "TLSv1.3", ecdhCurve: group }, () => { resolve({ ok: true }); t.destroy(); });
+        t.on("error", (e) => resolve({ ok: false, why: e.code ?? e.message }));
+      });
+      s.on("error", (e) => resolve({ ok: false, why: e.code }));
+    });
+    const hybrid = await handshake("X25519MLKEM768");
+    assert.equal(hybrid.ok, true, `a hybrid client was refused: ${hybrid.why}`);
+    for (const group of ["X25519", "P-256", "X25519:P-256:P-384"]) {
+      const classical = await handshake(group);
+      assert.equal(classical.ok, false, `a classical client got through with ${group}`);
+      console.log(`  ${group}: refused (${classical.why})`);
+    }
+    // The service checks the group of every connection before it reads a byte, and says so only when it is not the hybrid one.
+    const said = execFileSync("journalctl", ["--no-pager", "-o", "cat", "-t", "mbongo-provider", "--since", "-30min"], { encoding: "utf8" });
+    assert.doesNotMatch(said, /without the hybrid group/);
+    console.log("  X25519MLKEM768: accepted");
   }
 
   step("a gateway that lies: the consumer sends nothing");

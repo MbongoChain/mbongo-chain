@@ -20,6 +20,12 @@
 //! The TLS key is made when the service starts and is never written: a
 //! recording is of no use to someone who later takes the service's files.
 //!
+//! **The key exchange is X25519MLKEM768 and nothing else** (RFC 10024): a
+//! recording is of no use either to someone who later has a quantum computer,
+//! as long as ML-KEM or X25519 holds. Both ends offer only that group, so a
+//! peer without it is refused at the handshake, and there is nothing to fall
+//! back to. The certificate and the statement are still signed classically.
+//!
 //! **What stays visible to the gateway:** who asks (its own access key), which
 //! service, when, for how long, and how many bytes. **What this does not
 //! protect:** the service at the other end reads everything, and so does who
@@ -38,8 +44,10 @@ use hyper_util::service::TowerToHyperService;
 use mbongo_core::{Address, ChainId};
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyUsagePurpose};
 use reqwest::Url;
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::NamedGroup;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -53,9 +61,37 @@ use crate::identity::verify_signature;
 pub const IDENTITY_SCHEMA: &str = "encryption-identity-v1";
 /// Domain of the signed bytes.
 pub const IDENTITY_DOMAIN: &str = "mbongo-encryption-identity:v1";
-/// The only channel there is. Another one, post-quantum for instance, gets
-/// another name here, and an old client refuses it.
-pub const CHANNEL: &str = "TLS1.3";
+/// The only channel there is: TLS 1.3, with the hybrid key exchange of RFC
+/// 10024 and no other. Another one gets another name here, and a client that
+/// does not know it refuses it: there is no silent downgrade.
+pub const CHANNEL: &str = "TLS1.3+X25519MLKEM768";
+/// The one key exchange group of the channel.
+pub const GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
+
+/// The cryptography of the channel: `aws-lc-rs`, for its ML-KEM, with
+/// X25519MLKEM768 as the only key exchange. Nothing else in this program uses
+/// it, and nothing installs it as a default.
+pub fn hybrid_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// A client's TLS configuration for a channel whose certificate `anchor`
+/// vouches for: TLS 1.3, the hybrid group only, nothing resumed.
+pub fn client_tls(anchor: CertificateDer<'static>) -> Result<ClientConfig, PrivateError> {
+    let mut roots = RootCertStore::empty();
+    roots.add(anchor).map_err(|_| PrivateError::Malformed)?;
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(hybrid_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| PrivateError::Channel)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.resumption = rustls::client::Resumption::disabled();
+    tls.enable_early_data = false;
+    Ok(tls)
+}
 /// The scheme of the signature. Named, so that another can follow.
 pub const SIGNATURE_SCHEME: &str = "ed25519";
 /// Where a service says who it is, on its own loopback port. Public.
@@ -214,6 +250,11 @@ impl SignedIdentity {
 
 /// The private channel of one service.
 pub struct PrivateChannel {
+    /// Connections that completed the hybrid handshake, and those that did
+    /// not. Counts only: nothing of what they carried.
+    pub hybrid: std::sync::atomic::AtomicU64,
+    /// See `hybrid`.
+    pub refused: std::sync::atomic::AtomicU64,
     key: LocalKey,
     role: Role,
     chain_id: ChainId,
@@ -236,7 +277,7 @@ impl PrivateChannel {
         let certificate = leaf.serialize_der_with_signer(&authority).map_err(failed)?;
         let secret =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der()));
-        let mut tls = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let mut tls = ServerConfig::builder_with_provider(Arc::new(hybrid_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| PrivateError::Channel)?
             .with_no_client_auth()
@@ -248,6 +289,8 @@ impl PrivateChannel {
         tls.send_tls13_tickets = 0;
         tls.max_early_data_size = 0;
         Ok(Self {
+            hybrid: std::sync::atomic::AtomicU64::new(0),
+            refused: std::sync::atomic::AtomicU64::new(0),
             key,
             role,
             chain_id,
@@ -298,13 +341,33 @@ impl PrivateChannel {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let (acceptor, router) = (acceptor.clone(), router.clone());
+            let (acceptor, router, channel) = (acceptor.clone(), router.clone(), Arc::clone(&self));
             tokio::spawn(async move {
                 let _place = place;
+                let count = |n: &std::sync::atomic::AtomicU64| {
+                    n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                };
+                // Small writes go at once: a request and its answer are a few
+                // records, and waiting to group them costs tens of milliseconds.
+                let _ = stream.set_nodelay(true);
                 let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await
                 else {
+                    count(&channel.refused);
                     return;
                 };
+                // Only one group was offered, so no other can be here. Checked
+                // all the same, before a byte of the request is read.
+                let group = stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(rustls::crypto::SupportedKxGroup::name);
+                if group != Some(GROUP) {
+                    log::error!("private channel: a handshake without the hybrid group: closed");
+                    count(&channel.refused);
+                    return;
+                }
+                count(&channel.hybrid);
                 // Not logged: an error here is the relay's doing, or the
                 // consumer leaving.
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -409,14 +472,7 @@ impl Gateway {
         let name = server_name(role, address);
         let signed = self.ask(&name).await?;
         let anchor = signed.verify(role, address, chain_id, SystemClock.now())?;
-        let mut roots = RootCertStore::empty();
-        roots.add(anchor).map_err(|_| PrivateError::Malformed)?;
-        let mut tls = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| PrivateError::Channel)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.resumption = rustls::client::Resumption::disabled();
+        let tls = client_tls(anchor)?;
         let authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.key))
             .map_err(|_| PrivateError::Gateway)?;
         let way = reqwest::Proxy::https(self.base.clone())
@@ -546,7 +602,10 @@ mod tests {
             };
             refused(&s, Role::Provider, 9, NETWORK, NOW)
         };
-        assert_eq!(resigned("TLS1.3", "TLS1.2"), PrivateError::WrongPurpose);
+        assert_eq!(resigned(CHANNEL, "TLS1.2"), PrivateError::WrongPurpose);
+        // The classical channel of the first version: an old service, or a
+        // gateway that pretends to be one, is refused before any connection.
+        assert_eq!(resigned(CHANNEL, "TLS1.3"), PrivateError::WrongPurpose);
         assert_eq!(
             resigned("\"ed25519\"", "\"none\""),
             PrivateError::WrongPurpose
@@ -558,6 +617,18 @@ mod tests {
         let end = format!("{}", NOW + IDENTITY_TTL_SECS);
         assert_eq!(resigned(&end, "99999999999"), PrivateError::Expired);
         assert_eq!(resigned(&a, "zz"), PrivateError::Malformed);
+    }
+
+    #[test]
+    fn the_channel_offers_the_hybrid_group_and_nothing_else() {
+        let provider = hybrid_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [GROUP]);
+        let anchor = CertificateDer::from(channel().anchor.clone());
+        let tls = client_tls(anchor).unwrap();
+        assert!(!tls.enable_early_data);
+        assert_eq!(channel().tls.max_early_data_size, 0);
+        assert_eq!(channel().tls.send_tls13_tickets, 0);
     }
 
     #[test]

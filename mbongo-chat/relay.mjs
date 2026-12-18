@@ -93,6 +93,7 @@ export function createRelay({ pool, verifier, users }) {
     const life = setTimeout(end, LIFETIME_MS);
     life.unref();
     for (const s of [socket, service]) {
+      s.setNoDelay(true); // bytes are passed on as they come: TLS records are already whole
       s.setTimeout(IDLE_MS, end);
       s.on("error", end).on("close", end);
     }

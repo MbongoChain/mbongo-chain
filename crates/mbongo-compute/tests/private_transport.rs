@@ -23,7 +23,7 @@ use mbongo_compute::data_plane::LocalKey;
 use mbongo_compute::inference::canonical;
 use mbongo_compute::job::{JobSource, MeteringSink, RuntimeAdapter, RuntimeIdentity};
 use mbongo_compute::private_transport::{
-    server_name, Gateway, PrivateChannel, PrivateError, Role, IDENTITY_TTL_SECS,
+    client_tls, server_name, Gateway, PrivateChannel, PrivateError, Role, GROUP, IDENTITY_TTL_SECS,
 };
 use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::client::{
@@ -751,4 +751,129 @@ async fn another_verifier_is_refused_and_so_is_a_caller_it_does_not_know() {
     let refused = request_report_at(&way, &stranger, &s.chain, network(), &evidence).await;
     let expected = RequestError::Refused("CALLER_NOT_AUTHORIZED".to_owned());
     assert_eq!(refused.err(), Some(expected));
+}
+
+// ── the hybrid key exchange ──────────────────────────────────────────
+
+/// A certificate authority and a leaf for `name`, as a classical server of
+/// its own would have.
+fn authority_and_leaf(name: &str) -> (CertificateDer<'static>, rustls::ServerConfig) {
+    let mut params = CertificateParams::new(Vec::new());
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let authority = Certificate::from_params(params).unwrap();
+    let leaf = Certificate::from_params(CertificateParams::new(vec![name.to_owned()])).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der()));
+    let der = CertificateDer::from(leaf.serialize_der_with_signer(&authority).unwrap());
+    // `ring`, X25519 and the other classical groups: what the first version offered.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    (
+        CertificateDer::from(authority.serialize_der().unwrap()),
+        config,
+    )
+}
+
+/// The anchor that a service's own statement names.
+fn anchor_of(channel: &PrivateChannel) -> CertificateDer<'static> {
+    let signed = channel.identity(SystemClock.now());
+    let d: Value = serde_json::from_str(&signed.identity).unwrap();
+    CertificateDer::from(hex::decode(d["trust_anchor"].as_str().unwrap()).unwrap())
+}
+
+async fn served_channel() -> (Arc<PrivateChannel>, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let channel = PrivateChannel::new(LocalKey::from_seed(&PROVIDER), Role::Provider, network());
+    let channel = Arc::new(channel.unwrap());
+    let router = Router::new().route("/", axum::routing::get(|| async { "inside" }));
+    tokio::spawn(Arc::clone(&channel).serve(listener, router));
+    (channel, at)
+}
+
+fn connector(config: rustls::ClientConfig) -> tokio_rustls::TlsConnector {
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+fn name() -> rustls::pki_types::ServerName<'static> {
+    rustls::pki_types::ServerName::try_from(server_name(Role::Provider, address(PROVIDER))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_handshake_is_hybrid_at_both_ends() {
+    let (channel, at) = served_channel().await;
+    let tls = client_tls(anchor_of(&channel)).unwrap();
+    let mut stream = connector(tls)
+        .connect(name(), TcpStream::connect(at).await.unwrap())
+        .await
+        .unwrap();
+    let group = stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    assert_eq!(group, Some(GROUP), "at the client");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert!(String::from_utf8_lossy(&answer).ends_with("inside"));
+    // At the service: counted as hybrid, which it checks before reading.
+    assert_eq!(channel.hybrid.load(Ordering::SeqCst), 1);
+    assert_eq!(channel.refused.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_classical_client_is_refused_by_the_service() {
+    let (channel, at) = served_channel().await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(anchor_of(&channel)).unwrap();
+    // The same certificate trusted, and only classical groups offered.
+    let classical = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let refused = connector(classical)
+        .connect(name(), TcpStream::connect(at).await.unwrap())
+        .await;
+    assert!(refused.is_err(), "a classical client got through");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(channel.hybrid.load(Ordering::SeqCst), 0);
+    assert_eq!(channel.refused.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_classical_service_is_refused_by_the_client() {
+    let (anchor, config) = authority_and_leaf(&server_name(Role::Provider, address(PROVIDER)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let read = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&read);
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        if let Ok(mut tls) = TlsAcceptor::from(Arc::new(config)).accept(stream).await {
+            let mut first = [0u8; 1];
+            if tls.read(&mut first).await.unwrap_or(0) > 0 {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    // A certificate that the client trusts, and no group in common.
+    let refused = connector(client_tls(anchor).unwrap())
+        .connect(name(), TcpStream::connect(at).await.unwrap())
+        .await;
+    let Err(error) = refused else {
+        panic!("the client accepted a classical service");
+    };
+    let error = error.to_string();
+    // No group in common: the service ends the handshake.
+    assert!(error.contains("HandshakeFailure"), "{error}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        read.load(Ordering::SeqCst),
+        0,
+        "a byte of a request was sent"
+    );
 }

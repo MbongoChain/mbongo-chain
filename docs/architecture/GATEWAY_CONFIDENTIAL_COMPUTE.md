@@ -34,13 +34,100 @@ consumer's own program ══════ TLS 1.3 ══════════
 **Why a channel and not a sealed message** (HPKE, RFC 9180, was the other candidate). TLS 1.3 was already here and tested. It gives forward secrecy with no key to rotate, it carries the existing requests without a change to any of them, and
 attestation is being standardized for it. The price: the consumer stays connected while the answer is computed.
 
+## The key exchange: X25519MLKEM768, and nothing else
+
+**Since this version, the channel's key exchange resists a quantum computer:** a recording of today is of no use later, as long as either ML-KEM-768 or X25519 holds (RFC 10024). **Its authentication does not:** the certificate is ECDSA P-256 and the statement Ed25519. Someone with a quantum computer *at the time of the connection* could pass for the service. Recorded traffic stays closed.
+
+| | Rule | Shown by |
+|---|---|---|
+| Version | TLS 1.3 only, both ends | Unit test; TLS 1.2 interception refused |
+| Group | **X25519MLKEM768 is the only group offered, by the client and by the service** | `the_channel_offers_the_hybrid_group_and_nothing_else` |
+| Checked at both ends | The client: rustls refuses a group it did not offer. The service: after the handshake and **before reading a byte,** it checks the negotiated group, and closes otherwise | `an_honest_handshake_is_hybrid_at_both_ends` reads the group at the client and the service's count |
+| Classical client | Refused at the handshake | Rust: `a_classical_client_is_refused_by_the_service`. Real gateway, Node.js with OpenSSL: X25519, P-256 and a list of classical groups, each refused |
+| Classical service | Refused, no byte of a request sent | `a_classical_service_is_refused_by_the_client` |
+| No silent downgrade | The statement names `TLS1.3+X25519MLKEM768`. A client of the first version refuses a hybrid service, and a hybrid client refuses a classical one, **each before connecting** (`PRIVATE_IDENTITY_WRONG_PURPOSE`) | Unit test; the deployment rehearsal, both ways |
+| Resumption, early data | Off at both ends: no ticket, no session cache, no 0-RTT. Every connection is a full hybrid handshake, and no request can be replayed early | Unit test |
+
+### The dependency, exactly
+
+| Change | Why |
+|---|---|
+| `rustls` gains the feature `aws_lc_rs` in `mbongo-compute` | X25519MLKEM768 exists in `rustls` only with this provider |
+| New in `Cargo.lock`: `aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0, `cmake` 0.1.58, `dunce` 1.0.5 | What that feature brings. Minimum Rust 1.71, below the workspace's 1.85. Licences ISC, Apache-2.0, MIT, BSD-3-Clause |
+| Nothing else | `ring` stays everywhere else |
+
+**Where it is used:** `private_transport::hybrid_provider()`, for the private channel's client and service. Nothing installs it as rustls's process-wide default.
+
+**What else gets it compiled in:** Cargo merges the features of one crate across a build. So every program that links `mbongo-compute` also contains `aws-lc-rs`, `mbongo-node` included. **It is not used there.** Each TLS configuration of this workspace names its provider (`ring` for forwarding, P3-C and the tests), and so do `reqwest`, `libp2p-tls` and `quinn` in what they build. The only calls that rely on a process-wide default are in `hyper-rustls`, behind features that are not enabled, or in its tests. With two providers and no default, such a call would panic, which would be seen. Audited with `cargo tree -i rustls` and a reading of each caller.
+
+**Builds:** Windows (MSVC), checked here; Linux, in CI. `aws-lc-sys` compiles C. On Windows it needed no NASM or CMake to be installed.
+
+### Measured: the same program against each channel
+
+[`examples/private_channel_bench.rs`](../../crates/mbongo-compute/examples/private_channel_bench.rs) does what a consumer does, through a relay that counts bytes: the signed identity, `CONNECT`, a **new** TLS connection and one request with a 4 KiB answer. It uses only the API that both versions have, so one file measures both. The classical baseline is #356 with the same `TCP_NODELAY` line, so that the two differ by their key exchange only. Intel Xeon 6975P-C, 4 processors, three rounds of 300 operations each, alternating (lab run 50187329618). CPU and memory measured from outside with `/usr/bin/time`.
+
+| | Classical (X25519) | Hybrid (X25519MLKEM768) |
+|---|---|---|
+| Time per operation, median of each round | 27.11 to 27.21 ms | 27.18 to 27.25 ms |
+| 95th percentile | 27.46 to 27.76 ms | 27.53 to 27.72 ms |
+| Bytes to the service, each connection | 844 | **2,032 (+1,188)** |
+| Bytes from the service | about 6,430 | **about 7,533 (+1,101)** |
+| CPU for a run, 16 at once | 10.97 to 11.16 s | 11.00 to 11.11 s |
+| CPU for a run, 64 at once | 18.82 to 19.28 s | 18.21 to 19.48 s |
+| Peak memory, 16 / 64 at once | 27.0–27.6 / 61.4–62.1 MiB | 28.3–29.8 / 63.3–64.6 MiB |
+| 16 and 64 operations at once | All answered, 0 errors | All answered, 0 errors |
+
+**The hybrid key exchange costs no time or CPU that can be told apart from the noise, about 2 MiB of memory, and 2.3 KB a connection.** Bytes are exact: they are the shares of RFC 10024, plus framing.
+
+**The benchmark found something else:** every operation took about 76 ms on both channels, because neither the service nor the relay set `TCP_NODELAY`, and small writes waited for acknowledgements. Both now set it: **27 ms instead of 76.** On a laptop on battery the same program gave timings too noisy to use; its byte counts matched exactly.
+
+### Rehearsed: deployment and rollback, isolated
+
+On a disposable machine with a dev chain and the real engine (same lab run): the classical version installed by its own scripts and answering; the hybrid programs put in place of the provider's and the verifier's, keys, state and configuration untouched; then back, then forward again.
+
+| State | Consumer of the first version | Consumer of this one |
+|---|---|---|
+| Classical in service | Answered, reproduced | — |
+| **Hybrid in place** | **Refused before connecting** (`PRIVATE_IDENTITY_WRONG_PURPOSE`), no task | Answered, reproduced |
+| **Rolled back:** every file as before (same digest) | Answered, reproduced | **Refused before connecting,** no task |
+| Hybrid again | — | Answered, reproduced |
+
+**No mixed state falls back to a weaker key exchange:** it refuses, at the identity, before a byte of the question. Upgrade and rollback are: stop the two services, put the other `provider_service` and `mbongo_verifier` in place, start them.
+
+### Acceptance with the real engine
+
+Lab run 50187329618 at this code: independent verification V3 to V11 as before; the private question answered, verified and reproduced; **37,559 bytes relayed and 594 MiB of the gateway's memory with no trace of it, and the control found in both**; Node.js with OpenSSL refused through the real gateway with X25519, P-256, and a list of classical groups, and accepted with X25519MLKEM768; a lying gateway made the consumer send nothing; the job's connection, replayed, created no task.
+
+### Threat model
+
+| Adversary | Before | Now |
+|---|---|---|
+| A gateway, or anyone on the path, recording today and decrypting with a quantum computer later | Could read | **Cannot,** if either ML-KEM-768 or X25519 holds |
+| The same, active, with a quantum computer at the time | Could pass for the service | **Still can:** authentication is classical. Needs the RFC for post-quantum signatures, and post-quantum certificates |
+| A classical attacker, as before | Refused (identity, TLS, signed requests) | Unchanged |
+| A peer that offers only classical groups | Accepted | **Refused at the handshake** |
+| An attacker who steers the negotiation | — | Nothing to steer: one group offered at each end |
+
+**What stays exactly as before:** the provider and the verifier read everything; the gateway sees who, when, which service and how many bytes; certificates and the statement are classical; nothing is protected during execution.
+
+### Demonstrated, and not
+
+| Demonstrated | Not demonstrated |
+|---|---|
+| The hybrid group negotiated, read at both ends | Post-quantum authentication of the service |
+| Classical clients and services refused, with real connections, by two TLS implementations | Security against an adversary with a quantum computer **during** a connection |
+| No silent downgrade between versions, both ways | That ML-KEM-768 is secure: that is NIST's analysis, not ours |
+| A recording replayed: refused | The correctness of `aws-lc-rs`: an external, widely used library, not reviewed here |
+| Neither question nor answer in the gateway's bytes, files, logs or memory, with controls | Confidentiality during execution |
+| G3 answers reproduced through the hybrid channel | Anything on the private network: **not deployed there** |
+
 ## Who is at the other end
 
 The gateway carries the certificate, so a certificate alone proves nothing. The service signs this text with its chain key, under the domain `mbongo-encryption-identity:v1`:
 
 | Field | Refused if |
 |---|---|
-| `schema`, `channel` (`TLS1.3`), `signature_scheme` (`ed25519`) | It is not exactly what this client knows |
+| `schema`, `channel` (`TLS1.3+X25519MLKEM768`), `signature_scheme` (`ed25519`) | It is not exactly what this client knows |
 | `role` (`provider` or `verifier`), `address`, `chain_id` | It is for another role, service or network |
 | `trust_anchor`, the certificate that vouches for the channel | TLS does not end at it, under a name made from the address |
 | `issued_at`, `expires_at` | It is older than 10 minutes |
@@ -64,9 +151,9 @@ The gateway carries the certificate, so a certificate alone proves nothing. The 
 | names another verifier | Refused. The answer stays, marked as not verified |
 | is asked to connect elsewhere | `404`. A tunnel leads only to the private address that **the gateway's operator registered** for a service (`admin.mjs provider private`), never one that the service or the consumer names |
 
-## Run on the private network
+## Run on the private network, with the classical channel
 
-On 2026-12-17, on Computer A: the gateway, with the isolated provider and the verifier in WSL, Qwen3-4B and llama.cpp b11669. A consumer with an account of its own, accepted by both operators. Synthetic questions.
+**The hybrid channel is not deployed there:** it waits for the owner. On 2026-12-17, with the version before it, on Computer A: the gateway, with the isolated provider and the verifier in WSL, Qwen3-4B and llama.cpp b11669. A consumer with an account of its own, accepted by both operators. Synthetic questions.
 
 | | Result |
 |---|---|
@@ -115,7 +202,7 @@ The verifier must read the question, as before. In a private request **the consu
 
 - **The provider and the verifier read everything,** and so does who controls their computers. Jobs stay marked `PUBLIC`, which says exactly that. [The plan](CONFIDENTIAL_EXECUTION_PLAN.md) says what would change it.
 - **On the private network of today, one person runs the gateway, the provider and the verifier.** There, this shows that the mechanism works. It protects nobody from that person.
-- **A recording could be opened by a future quantum computer:** the key exchange is X25519. See below.
+- **The service's identity is classical** (ECDSA certificate, Ed25519 statement): someone with a quantum computer during a connection could pass for it. Recordings stay closed.
 - **The gateway can refuse, delay or cut.** It cannot do so for a chosen content, which it does not see.
 - **Inclusion in the chain is read from the consumer's own node.** A consumer without one believes the node it asks, for that part only: the signatures are checked anyway.
 - **Each consumer needs an account** that exists on the chain, accepted by the provider and by the verifier.
@@ -127,11 +214,11 @@ The verifier must read the question, as before. In a private request **the consu
 
 ## Cryptographic agility statement ([RFC process](../RFC_PROCESS.md#cryptographic-agility-statement))
 
-1. **Depends on:** TLS 1.3 with X25519, AES-GCM or ChaCha20-Poly1305 and ECDSA P-256 certificates, through `rustls` with `ring`, and `rcgen`. Ed25519 and BLAKE3, as elsewhere. **No crate is new in the lock file.**
+1. **Depends on:** TLS 1.3 with **X25519MLKEM768 only**, AES-GCM or ChaCha20-Poly1305 and ECDSA P-256 certificates, through `rustls` with **`aws-lc-rs`** for this channel (new: `aws-lc-rs`, `aws-lc-sys`, `cmake`, `dunce`), and `rcgen`. Ed25519 and BLAKE3, as elsewhere.
 2. **Protects** connections and a short-lived statement. No chain record.
 3. **Keys:** the TLS key belongs to one process and one run. The chain key only signs the statement, under a domain of its own. The gateway's access key opens no conversation.
-4. **To replace an algorithm:** the key exchange is negotiated by TLS. X25519MLKEM768 needs `rustls` with `aws-lc-rs`, a dependency decision that [C7](POST_QUANTUM_ARCHITECTURE_FOUNDATIONS.md) reserves. No format changes for it. The statement names its channel and its signature
+4. **To replace an algorithm:** the key exchange is one group, named in the statement's `channel`: another group is another channel name, which older clients refuse. [C7](POST_QUANTUM_ARCHITECTURE_FOUNDATIONS.md) was decided for this channel only, on 2026-12-17. The statement names its channel and its signature
    scheme, so a post-quantum signature is another value there, once the RFC for tagged keys gives addresses to such keys. Until then, the statement has the limits of Ed25519.
 5. **Writes no primitive,** and ties no format to one scheme.
 
-**The order matters:** an encrypted recording can be kept for years, a forged signature must be ready today. So the key exchange is the first thing to move, and it does not wait for the RFC on signatures. It needs its own approval.
+**The order matters:** an encrypted recording can be kept for years, a forged signature must be ready today. So the key exchange moved first, before the RFC on signatures.
