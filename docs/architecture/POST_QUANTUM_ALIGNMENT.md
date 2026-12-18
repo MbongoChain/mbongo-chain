@@ -76,7 +76,7 @@ A transfer is 154 bytes today, 64 of them the signature. A receipt, without meta
 
 | Surface | Today | Decision |
 |---|---|---|
-| **Private channel** (consumer to provider or verifier, through a gateway) | **X25519MLKEM768 only, both ends** (section 11) | Implemented in its own pull request, not merged, on the owner's approval of C7 for this channel alone. Its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
+| **Private channel** (consumer to provider or verifier, through a gateway) | **X25519MLKEM768 only, both ends** (section 12) | Implemented in its own pull request, not merged, on the owner's approval of C7 for this channel alone. Its signed statement says `channel: TLS1.3+X25519MLKEM768`, which an older client refuses: no silent downgrade |
 | Provider TLS endpoints (P3-C) | The same | The same change, in the same decision |
 | Forwarding between nodes | TLS 1.3, mutual, `ring` | Public transactions: less urgent. With the same provider, at no extra cost |
 | P2P (libp2p Noise) | X25519 | Public chain data. Last |
@@ -193,17 +193,132 @@ Sizes from section 2. Exposure: how long a quantum attacker would have.
 
 **Proposal for the RFC, to weigh rather than to adopt here:** hashed addresses with a stable account id; ML-DSA-44 or 65 with a new key per transaction; `all_of` with Ed25519 during a transition; a recovery root under SLH-DSA and another lattice parameter, registered at creation; native ML-DSA with recorded rotation for executors and verifiers; SLH-DSA for the authority and checkpoints. **All of it in the first public format,** since no account has value yet.
 
-## 11. The post-quantum channel, implemented and not merged
+## 11. Keys over their life, failures, recovery and limits
+
+Design rules for the RFC, at research stage. Each part weighs alternatives before it proposes one. Figures are those of section 2.
+
+### 11.1 The life of an account's keys
+
+An account holds: a **stable id** (the hash of its first commitment), a **policy** (`one(scheme)` or `all_of(a, b)`), the **commitment of its current key** (the hash of domain, scheme and key), the **commitment of its next key**, a **recovery root**, a **recovery delay**, an **epoch** counting rotations, and a **state**.
+
+| From | Event, signed by | Checked | To | Effect |
+|---|---|---|---|---|
+| — | Creation, by the funder | Commitments are 32 bytes; the policy's schemes are active | **Active** | Id fixed for ever |
+| Active | A transaction, by the current key | The key matches the commitment; the scheme is active at this height; the nonce is the next one | Active | The next commitment becomes current; the transaction names a new next one; nonce + 1 |
+| Active | **Rotation**, by the current key | As above | Active | Both commitments replaced (a new seed, a new policy); epoch + 1 |
+| Active | **Recovery start**, by a recovery key, with its Merkle proof | The leaf is under the root; its scheme is active; no recovery pending | **Recovering** until height *h* + delay | Nothing moves yet. The account still spends |
+| Recovering | **Cancel**, by the current key | Before the delay ends | Active | The recovery leaf is spent: it cannot start again |
+| Recovering | The delay passes | — | Active | Commitments replaced by those named at the start; epoch + 1; the leaf is spent |
+| any | Its scheme becomes **refused for new signatures** | By the chain's own schedule (section 8) | **Must migrate** | Only rotation or recovery to an active scheme is accepted |
+
+- **No transition depends on time read from a clock:** only on heights, so every node decides the same.
+- **A recovery leaf serves once.** Starting and cancelling uses it up, so a thief holding the current key cannot keep cancelling with no cost: each attempt by the owner needs another leaf, and the root holds several.
+- **What recovery does not do:** a thief who has the current key can spend at once. Recovery is for a broken scheme or a lost key, not for a key already stolen. That limit is stated, not solved.
+
+### 11.2 Keys numbered by the nonce: where reuse can happen
+
+Proposal: `seedₙ = KDF(account seed, "mbongo-key:v1" ‖ scheme ‖ account id ‖ n)`, then the scheme's key generation from that seed (FIPS 204 allows it; measured reproducible).
+
+| Case | What happens to key *n* | Risk with ML-DSA | Risk with a one-time scheme |
+|---|---|---|---|
+| A transaction is never included, and is sent again changed | Key *n* signs two messages | **None for forgery:** ML-DSA is stateless and signs many messages | Forgery possible: **why one-time schemes are refused for this** |
+| Two devices send with the same nonce | Same key, same next commitment (deterministic), one included | None | Forgery possible |
+| A block with the transaction is undone, then the user signs again | Same key, perhaps another message | None | Forgery possible |
+| A wallet restored from the seed | It reads the account's nonce from the chain, and derives key *n* | A transaction waiting in a mempool, unknown to it, may be signed again differently: harmless | Forgery possible |
+| Key *n*'s public key, once revealed | Visible from broadcast until nonce *n* is used, then in history for ever | **A window of seconds,** while it waits. After that, key *n* authorizes nothing | — |
+
+- **The KDF binds the scheme and the account,** so one seed gives unrelated keys across schemes and accounts.
+- **A wallet that cannot read the chain must not sign:** it would not know *n*.
+- **Mistakes that this rule removes:** a counter kept by the wallet, out of step with the chain. The chain's nonce is the only counter.
+
+### 11.3 Recovery keys must not share the fate of the main seed
+
+| Option | If the main seed leaks | If the main scheme breaks | Cost to the user | Verdict |
+|---|---|---|---|---|
+| No recovery | Lost | Lost, or a rescue (11.5) | None | Refused |
+| Recovery keys from the same seed | **Lost:** the thief has both | Saved | None | Refused: one failure loses all |
+| The same seed with a second secret | Saved if the second secret is strong | Saved | A second secret to keep | Weak: people choose weak secrets |
+| **An independent recovery seed, kept apart** | Saved from algorithm failure, not from theft (11.1) | Saved | A second backup, offline | **Proposed** |
+| Several holders, *k* of *n* | Saved | Saved | Holders to choose and keep | Later option, for valuable accounts |
+| Zero-knowledge proof of the seed | — | Saved, if the seed was never exposed | Minutes of proving, megabytes (section 9) | Last resort only |
+
+### 11.4 Recovery under other families of mathematics
+
+The recovery root is a Merkle tree over `hash(scheme ‖ key)` leaves from **different families**, so that one mathematical break does not take everything:
+
+| Leaf | Family | Why | Size when used |
+|---|---|---|---|
+| SLH-DSA-SHA2-128s | Hash functions only | The most conservative assumption that NIST standardized | Signature 7,856 B; signing 0.87 s here, acceptable once |
+| ML-DSA-65 | Module lattices | Faster, standardized, another family than the hash | 3,309 B |
+| Later: FN-DSA (Falcon) | NTRU lattices | When FIPS 206 is final | — |
+
+- **Hiding:** a leaf is a hash; the keys stay unknown until used. The root is 32 bytes.
+- **A leaf can be used only if its scheme is still active** at that height: a broken family cannot serve as recovery.
+- **Measured:** a proof for 65,536 leaves is 512 bytes and verifies in 71 µs. Two to eight leaves are enough for a person.
+
+### 11.5 Emergency migration, without trusting what broke
+
+| Account | Path if its scheme breaks | Relies on the broken scheme? |
+|---|---|---|
+| With a recovery root | Recovery under another family (11.4) | **No** |
+| Hashed key never revealed, no root | **Commit, then reveal:** first a commitment to the migration, from an account that is safe, then the key and signature. A forger who sees the key arrives too late | Only at reveal, when the commitment already binds the outcome |
+| Key already revealed, no root | A zero-knowledge proof of the seed, or the account is frozen | Not with a proof. A freeze is a governance decision, not a technical one |
+| **Today's test accounts** (address = Ed25519 key) | Abandoned: they hold nothing of value | — |
+
+- **The switch itself must not rely on what broke.** A scheme is refused from a height set by a protocol release. That release, and the producer's blocks after it, need a signature that still holds: **the authority's key must be hybrid or post-quantum before any emergency,** not during one.
+- **No remote kill switch:** a key able to stop all accounts would be a target worse than the break.
+
+### 11.6 Post-quantum checkpoints: what they guarantee, and what not
+
+A checkpoint is the authority's SLH-DSA signature over `(chain id, height, block hash, state root)`, published with releases.
+
+**Guaranteed,** if BLAKE3 resists collisions and SLH-DSA holds: every block, transaction and receipt up to that height is the one the authority checkpointed. A forged history would need a hash collision. A new node checks the hash chain back from the checkpoint, and does not rely on old Ed25519 signatures.
+
+**Not guaranteed:**
+
+- **That the history was honest.** It is the history the authority signed. A stolen authority key certifies a thief's chain.
+- **That nothing was forged before the checkpoint.** If Ed25519 broke before it was made, forged transactions could be inside. Checkpoints must be made regularly **before** any break, and their schedule is part of the design.
+- **Blocks after the last checkpoint** rest on classical signatures until the next one.
+- **Where a new node gets the checkpoint.** It must come with the release, or from a source it already trusts: weak subjectivity, stated.
+- **The correctness of state transitions.** Nodes still re-execute; a checkpoint fixes bytes, not their meaning.
+
+**Receipts:** after a break, a receipt's own Ed25519 signature proves nothing. What still proves it is its **inclusion under a checkpointed block** (RFC 0007 locates transactions).
+
+### 11.7 Costs that are bounded and the same on every node
+
+| Rule | Why |
+|---|---|
+| A **weight per scheme**, from measured verification on reference hardware, with margin. In units of one Ed25519 verification: ML-DSA-44 ≈ 1.3, ML-DSA-65 ≈ 2, SLH-DSA-128s ≈ 8, SLH-DSA-128f ≈ 24 (this laptop's ratios; to be measured on the producer's class) | Deterministic: the weight depends on the scheme only, never on the data |
+| A **block budget** in units | At one block a second, a 200 ms budget is about 1,450 ML-DSA-44 transactions, or 235 SLH-DSA-128s signatures |
+| **Sizes checked before any work:** scheme known and active, exact signature and key sizes, proof depth ≤ 16 | An invalid transaction costs a length check |
+| **At most two signatures** per transaction (`all_of`), and SLH-DSA only for recovery and the authority | Bounds the worst case per transaction |
+| The same checks at the **mempool and forwarding** as at block validation, with a per-sender cap | Denial of service stops at the edge |
+| Nothing found later is **retried with another scheme** | No hidden extra work, and no downgrade |
+
+### 11.8 The choices, provisionally
+
+| Question | Alternatives weighed | Provisional choice | Main reason |
+|---|---|---|---|
+| Account keys | Static hashed key; **a key per nonce**; stateful hash-based keys (XMSS); script trees as in BIP-360 | **A key per nonce, ML-DSA**, hashed | Exposure of seconds, no wallet state, no one-time scheme |
+| Recovery | None; same seed; **independent seed**; *k* of *n*; zero-knowledge | **Independent seed**, *k* of *n* later | One failure does not take everything |
+| Recovery families | One; **two or more** | SLH-DSA and ML-DSA | One mathematical break does not take everything |
+| Emergency | Freeze; commit-reveal; zero-knowledge; **precommitted recovery** | **Recovery first,** commit-reveal second | Neither relies on the broken scheme |
+| History | Signatures alone; **authority checkpoints**; post-quantum finality votes (SIMD-0772) | **SLH-DSA checkpoints** | One authority today; votes need many validators |
+| Costs | Fees only; **weights and a block budget** | **Weights** | Deterministic, and refuses before work |
+
+Every one of these is for the RFC to accept or change, after the v0.5 freeze. None is implemented.
+
+## 12. The post-quantum channel, implemented and not merged
 
 On 2026-12-17 the owner approved C7 for the private channel only. In its pull request, not merged, the channel offers X25519MLKEM768 and nothing else, at both ends, and refuses classical peers at the handshake. Its authentication stays classical: the certificate and the statement are ECDSA and Ed25519. **This protects recordings, not identities.** Results are in the transport's pull request.
 
-## 12. The order of work
+## 13. The order of work
 
 The foundations fix it, and this document changes only its first step's urgency:
 
-1. **Implemented for the private channel, not merged** (section 11). Provider endpoints and forwarding would follow by the same decision, each approved on its own.
+1. **Implemented for the private channel, not merged** (section 12). Provider endpoints and forwarding would follow by the same decision, each approved on its own.
 2. Finish what is open: #303 and amendment #304 (RFC 0007), the storage schema they bring, and the RFC 0006 implementation. **Then lock protocol v0.5** and the RPC that goes with it, as the baseline.
-3. The RFC for tagged keys and signatures (C1 to C5, C8, C9), with vectors before code, against v0.5. **Sections 8 to 10 are its starting material:** the scheme registry, activation by height, stable account ids, hashed addresses, per-transaction keys, recovery roots and checkpoints.
+3. The RFC for tagged keys and signatures (C1 to C5, C8, C9), with vectors before code, against v0.5. **Sections 8 to 11 are its starting material:** the scheme registry, activation by height, stable account ids, hashed addresses, per-transaction keys, recovery roots and checkpoints.
 4. Measurements on the producer's class of hardware (C6), with the sizes of section 3.
 5. Implementation behind the accepted RFC, then a lock, then the wallet (S2).
 
