@@ -78,6 +78,7 @@ Every route needs `Authorization: Bearer <access key>`.
 | `GET /v1/models` | The model, and the hash the provider declares for its file |
 | `POST /v1/chat/completions` | A conversation, as in the OpenAI API. `stream` is supported |
 | `POST /v1/mbongo/verify` | Takes the `mbongo.replay` of an answer, as it came, and has the answer computed again. Says `REPRODUCED`, `MISMATCH`, `INCOMPATIBLE_ENVIRONMENT` or `UNAVAILABLE`, with the verifier's signed report if there is one |
+| `GET /v1/mbongo/private/<name>`, and `CONNECT <name>:443` | For [private requests](../docs/integration/PRIVATE_REQUESTS.md): what a service signed about its channel, then bytes that the gateway cannot read. For `CONNECT`, the key goes in `Proxy-Authorization` |
 | `GET /v1/mbongo/status` | Your requests of today, the node, and each provider you may use: its state, what it declares, what was measured |
 
 ```bash
@@ -137,6 +138,7 @@ verification apart, because they say different things. A provider whose answer d
 - **Synthetic, non-sensitive text only.** No personal information, confidential document or recruitment data.
 - **The gateway writes no question and no answer to a file, an argument or a log.** They are in its memory while it answers, and memory can reach the disk through the
   system's swap. Its operator can still read them.
+- **To keep a question from the gateway,** do not use its page: [ask with a program of your own](../docs/integration/PRIVATE_REQUESTS.md). The provider and the verifier still read it.
 - **The operator of the gateway and the provider read conversations in clear.** The page says so before and during use. The provider's encrypted state keeps inputs for an hour and results for a day. The chain
   holds only hashes, and a random salt keeps short messages from being guessed from them.
 - **The page keeps the key and the conversations in the browser tab's storage,** until the tab closes.

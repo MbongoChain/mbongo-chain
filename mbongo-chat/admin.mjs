@@ -5,6 +5,8 @@
 //   node admin.mjs <directory> provider list | provider remove <name>
 //   node admin.mjs <directory> provider add <name> <executor> <url on this computer, or endpoint file> <client key file>
 //   node admin.mjs <directory> provider measure <name> | provider resume <name>
+//   node admin.mjs <directory> provider private <name> <url on this computer> | provider private <name> none
+//   node admin.mjs <directory> verifier private <url on this computer> | verifier private none
 //   node admin.mjs <directory> verifier set <name> <address> <url on this computer> <client key file> [--automatic] [--operator <who>]
 //   node admin.mjs <directory> verifier show | verifier remove
 //
@@ -27,6 +29,12 @@ const whole = (option) => {
   const n = Number(values[option]);
   if (!Number.isInteger(n) || n < 1) stop(`--${option} must be a whole number above 0`);
   return n;
+};
+/** An address on this computer, with a port: where a tunnel may lead. */
+const local = (url) => {
+  const u = (() => { try { return new URL(url); } catch { return null; } })();
+  if (!u || u.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(u.hostname) || !u.port || u.pathname !== "/") stop("the URL must be http://127.0.0.1:<port>, on this computer");
+  return `http://${u.host}`;
 };
 const printed = (m) => `answers in ${(m["commercial.latency_ms"] / 1000).toFixed(1)} s (measured here), ${m.receipts_verified} receipts verified, ${m.expected_answers} of ${m.jobs.length} expected answers`;
 
@@ -96,8 +104,22 @@ try {
     if (!keyFile || !existsSync(keyFile)) stop("name the file that holds the key this gateway asks with");
     if (providers.list().some((e) => e.executor === address)) stop("this is a provider's identity: a provider cannot verify itself");
     if (values.automatic && values.operator) stop("a verifier that someone else operates is asked only by a person");
-    replace(path.join(dir, "verifier.json"), { name, address, url, client_key_file: path.resolve(keyFile), operator: values.operator ?? null, automatic: values.automatic === true });
+    const kept = readVerifier(dir)?.address === address ? readVerifier(dir).private_url : undefined;
+    replace(path.join(dir, "verifier.json"), { name, address, url, client_key_file: path.resolve(keyFile), operator: values.operator ?? null, automatic: values.automatic === true, ...(kept && { private_url: kept }) });
     console.log(`${name} verifies answers, ${values.automatic ? "each one" : "when asked"}`);
+  } else if (what === "provider" && action === "private") {
+    // Where a private connection to it goes: its `private_bind`, or the end of a tunnel to it. Only this, never what it says.
+    const [url] = rest;
+    const p = providers.list().find((e) => e.name === name);
+    if (!p) stop(`no provider is named ${name}`);
+    providers.save(providers.list().map(({ private_url, ...e }) => (e.name !== name || url === "none" ? { ...e, ...(e.name !== name && private_url && { private_url }) } : { ...e, private_url: local(url) })));
+    console.log(url === "none" ? `${name} takes no private request` : `private requests for ${name} go to ${url}`);
+  } else if (what === "verifier" && action === "private") {
+    const v = readVerifier(dir);
+    if (!v) stop("no verifier: set one first");
+    const { private_url, ...rest_ } = v;
+    replace(path.join(dir, "verifier.json"), name === "none" ? rest_ : { ...rest_, private_url: local(name) });
+    console.log(name === "none" ? "the verifier takes no private request" : `private requests for the verifier go to ${name}`);
   } else if (what === "verifier" && action === "show") {
     console.log(JSON.stringify(readVerifier(dir), null, 2));
   } else if (what === "verifier" && action === "remove") {

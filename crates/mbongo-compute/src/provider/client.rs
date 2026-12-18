@@ -23,6 +23,7 @@ use crate::data_plane::LocalKey;
 use crate::execution::reference_input_commitment;
 use crate::job::{verify_result, JobSpec, TechnicalLevel};
 use crate::mvp::client::{find_task, random_bytes, submit_task};
+use crate::private_transport::PrivateEndpoint;
 
 use super::auth::{sign_request, SignedRequest};
 use super::declaration::{Declaration, SignedDeclaration};
@@ -192,6 +193,18 @@ impl ProviderClient {
             .https_only(true)
             .http1_only();
         Self::build(builder, &endpoint.base(), key, endpoint.executor())
+    }
+
+    /// A client for a provider behind a gateway that only relays. The channel
+    /// is the one its executor signed for: the gateway cannot read it.
+    pub fn through(endpoint: PrivateEndpoint, key: LocalKey) -> Self {
+        Self {
+            http: endpoint.http,
+            base: endpoint.base,
+            key,
+            recipient: endpoint.address,
+            clock: Arc::new(SystemClock),
+        }
     }
 
     async fn send(

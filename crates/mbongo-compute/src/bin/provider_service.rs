@@ -30,6 +30,7 @@ use mbongo_compute::clock::SystemClock;
 use mbongo_compute::job::{JobSource, MeteringSink, RuntimeAdapter, RuntimeIdentity};
 use mbongo_compute::mvp::client::{load_key_file, parse_hex32, random_bytes};
 use mbongo_compute::network::NetworkArgs;
+use mbongo_compute::private_transport::{self, Role};
 use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::containment::{Containment, ContainmentConfig};
 use mbongo_compute::provider::durable::DurableStore;
@@ -122,6 +123,10 @@ enum Isolation {
 #[serde(deny_unknown_fields)]
 struct Config {
     bind: SocketAddr,
+    /// Where to serve the same requests over TLS, for consumers behind a
+    /// gateway that only relays. Absent: not offered.
+    #[serde(default)]
+    private_bind: Option<SocketAddr>,
     rpc_url: String,
     rest_url: String,
     executor_key_file: PathBuf,
@@ -335,7 +340,7 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
         RpcChainClient::new(config.rpc_url, config.rest_url),
         Arc::new(SystemClock),
         random_bytes::<32>(),
-        executor,
+        executor.clone(),
         chain_id,
         ProviderParts {
             store,
@@ -352,6 +357,17 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
         "PROVIDER_BIND={}",
         listener.local_addr().map_err(|e| e.to_string())?
     );
+    let (public, private) = private_transport::open(
+        config.private_bind,
+        executor,
+        Role::Provider,
+        chain_id,
+        service.router(),
+    )?;
+    if let Some(address) = config.private_bind {
+        println!("PRIVATE_BIND={address}");
+    }
+    tokio::spawn(private);
     println!("EXECUTOR={}", hex::encode(service.executor().0));
     println!("RUNNER_CONTRACT={RUNNER_CONTRACT}");
     let enforced = if containment.is_some() { "YES" } else { "NO" };
@@ -381,7 +397,7 @@ async fn serve(config: Config, config_file: &Path, chain_id: ChainId) -> Result<
     if let Some(file) = status_file {
         tokio::spawn(report(service.clone(), file));
     }
-    let result = axum::serve(listener, service.router())
+    let result = axum::serve(listener, service.router().merge(public))
         .with_graceful_shutdown(async move {
             stop_signal().await;
             stop_ticking.abort();

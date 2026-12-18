@@ -195,7 +195,7 @@ configure() {
         ? [{ ...runtime, revision: "replayable-1", command: [...runtime.command, "--environment", environment], environment_file: environment,
             runner_files: ["canonical.mjs", "probabilities.mjs", "runner.mjs"].map((f) => `${b}/bin/${f}`) }] : [];
       console.log(JSON.stringify({
-        bind: "127.0.0.1:8760", rpc_url: e.RPC, rest_url: e.REST,
+        bind: "127.0.0.1:8760", private_bind: "127.0.0.1:8762", rpc_url: e.RPC, rest_url: e.REST,
         executor_key_file: `${b}/keys/executor.key`, state_key_file: `${b}/keys/state.key`,
         state_dir: `${b}/state`, artifact_dir: `${b}/artifacts`, work_dir: `${b}/work`,
         isolation: {

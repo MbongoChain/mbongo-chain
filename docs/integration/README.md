@@ -21,6 +21,7 @@ Guides for people who integrate with MbongoChain without working on the blockcha
 | Run the supported AI workflow | [AI inference](AI_INFERENCE.md) |
 | Check a receipt yourself | [Verify a receipt](VERIFY_RECEIPTS.md) |
 | Compute an answer again, to check more than its signature | [Verify answers](VERIFY_ANSWERS.md) |
+| Ask a question that the gateway cannot read. **The provider still can** | [Private requests](PRIVATE_REQUESTS.md) |
 | Call the AI workflow from your own application | [External application](EXTERNAL_APPLICATION.md) |
 | Run a node of a private network, with its operator's agreement | [Node operator](NODE_OPERATOR.md) |
 

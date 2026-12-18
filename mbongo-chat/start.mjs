@@ -10,6 +10,7 @@ import { createNode, recompute } from "./compute.mjs";
 import { createGateway } from "./gateway.mjs";
 import { RUNTIME } from "./job.mjs";
 import { createPool, registry } from "./providers.mjs";
+import { createRelay } from "./relay.mjs";
 import { connection, MODEL, prepare, readVerifier, secret } from "./setup.mjs";
 import { createUsers } from "./users.mjs";
 import { createVerification } from "./verification.mjs";
@@ -170,7 +171,9 @@ if (local) await startProvider();
 const entries = () => registry(dir).list().filter((e) => local || e.name !== LOCAL);
 if (entries().length === 0) stop("no provider: add one with admin.mjs, see README.md");
 const verification = createVerification({ dir, providers: registry(dir), verifier: () => readVerifier(dir), recompute: (verifier, evidence) => recompute(config, verifier, evidence) });
-const gateway = createGateway({ verification, pool: createPool({ entries, compute: connect, models }), node, users, models, port: config.port });
+const pool = createPool({ entries, compute: connect, models });
+const relay = createRelay({ pool, verifier: () => readVerifier(dir), users });
+const gateway = createGateway({ verification, relay, pool, node, users, models, port: config.port });
 gateway.on("error", (e) => { console.error(`gateway: ${e.code}`); shutdown(1); });
 gateway.listen(config.port, "127.0.0.1", () => {
   console.log(`\nMbongo Chat: http://127.0.0.1:${config.port}\naccess key:  ${at("api.key")}\nproviders:   ${entries().map((e) => e.name).join(", ")}\nCtrl-C to stop.`);

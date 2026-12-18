@@ -7,7 +7,8 @@
 //!                 --revision <r> --format <f> --instruction-profile <p>
 //!                 --runner-file <file>... [--with-schema <name>=<value>]... [--probabilities <format>] [-- <argument>...]
 //! mbongo_verifier serve --config <file> <--dev | --genesis <file>>
-//! mbongo_verifier request --verifier-url <url> --verifier <address> --key-file <file>
+//! mbongo_verifier request <--verifier-url <url> | --gateway <url> --gateway-key-file <file>>
+//!                 --verifier <address> --key-file <file>
 //!                 [--rpc-url …] [--rest-url …] <--dev | --genesis <file>>
 //! ```
 //!
@@ -18,6 +19,9 @@
 //! `request` reads the evidence from standard input, so that no question is
 //! written to a file, and prints the report once checked. It exits 0 for a
 //! report, **whatever its outcome**, and 3 when there is none.
+//!
+//! `--gateway` goes through a gateway that only relays: it sees neither the
+//! question, nor the answer, nor the report.
 //!
 //! Loopback only. Guide: `docs/integration/VERIFY_ANSWERS.md`.
 
@@ -35,6 +39,7 @@ use mbongo_compute::job::{
 };
 use mbongo_compute::mvp::client::{load_key_file, parse_hex32, random_bytes};
 use mbongo_compute::network::NetworkArgs;
+use mbongo_compute::private_transport::{self, Gateway, Role};
 use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::runner::{RunnerConfig, SubprocessRuntime};
 use mbongo_compute::replay::assess::{Evidence, JobShelf, Local, Verifier};
@@ -43,7 +48,9 @@ use mbongo_compute::replay::environment::{
     file_sha256, files_digest, named_files_digest, Component, Engine, Model, ReplayEnvironment,
     Request, Runner, ENVIRONMENT_SCHEMA,
 };
-use mbongo_compute::replay::service::{request_report, VerifierService};
+use mbongo_compute::replay::service::{
+    request_report, request_report_at, VerifierService, REPORT_TIMEOUT,
+};
 use mbongo_core::{Address, ChainId};
 use serde::Deserialize;
 
@@ -106,8 +113,14 @@ enum Action {
     },
     /// Ask a verifier about the evidence on standard input.
     Request {
-        #[arg(long)]
-        verifier_url: String,
+        #[arg(long, required_unless_present = "gateway", conflicts_with = "gateway")]
+        verifier_url: Option<String>,
+        /// A gateway to go through, on this host, which cannot read anything.
+        #[arg(long, requires = "gateway_key_file")]
+        gateway: Option<String>,
+        /// File holding the access key that gateway gave.
+        #[arg(long, requires = "gateway")]
+        gateway_key_file: Option<PathBuf>,
         /// The verifier's address, known out of band.
         #[arg(long)]
         verifier: String,
@@ -126,6 +139,10 @@ enum Action {
 #[serde(deny_unknown_fields)]
 struct Config {
     bind: SocketAddr,
+    /// Where to serve the same requests over TLS, for consumers behind a
+    /// gateway that only relays. Absent: not offered.
+    #[serde(default)]
+    private_bind: Option<SocketAddr>,
     rpc_url: String,
     rest_url: String,
     /// This verifier's key. Not a provider's: a report is worth its signer.
@@ -378,7 +395,7 @@ async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
         locals.push(local);
         engines.push(engine);
     }
-    let verifier = Verifier::new(key, chain_id, locals);
+    let verifier = Verifier::new(key.clone(), chain_id, locals);
     println!("VERIFIER=0x{}", hex::encode(verifier.address().0));
     println!("CALLERS={accepted}");
     let chain = RpcChainClient::new(config.rpc_url, config.rest_url);
@@ -390,7 +407,18 @@ async fn serve(config: Config, chain_id: ChainId) -> Result<(), String> {
         listener.local_addr().map_err(|e| e.to_string())?
     );
     let service = VerifierService::new(verifier, chain, callers);
-    axum::serve(listener, service.router())
+    let (public, private) = private_transport::open(
+        config.private_bind,
+        key,
+        Role::Verifier,
+        chain_id,
+        service.router(),
+    )?;
+    if let Some(address) = config.private_bind {
+        println!("PRIVATE_BIND={address}");
+    }
+    tokio::spawn(private);
+    axum::serve(listener, service.router().merge(public))
         .with_graceful_shutdown(async move {
             stop_signal().await;
             for engine in engines {
@@ -464,6 +492,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Action::Request {
             verifier_url,
+            gateway,
+            gateway_key_file,
             verifier,
             key_file,
             rpc_url,
@@ -482,10 +512,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             let evidence: Evidence =
                 serde_json::from_str(&evidence).map_err(|_| "EVIDENCE_REFUSED: FORMAT")?;
             let chain = RpcChainClient::new(rpc_url, rest_url);
-            let (signed, report) =
-                request_report(&verifier_url, verifier, &key, &chain, chain_id, &evidence)
+            let answer = if let (Some(url), Some(file)) = (gateway, gateway_key_file) {
+                let way = Gateway::new(&url, &file)
+                    .map_err(|e| e.to_string())?
+                    .reach(Role::Verifier, verifier, chain_id, REPORT_TIMEOUT)
                     .await
                     .map_err(|e| e.to_string())?;
+                request_report_at(&way, &key, &chain, chain_id, &evidence).await
+            } else {
+                let url = verifier_url.ok_or("no verifier")?;
+                request_report(&url, verifier, &key, &chain, chain_id, &evidence).await
+            };
+            let (signed, report) = answer.map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::json!({ "report": report, "signed": signed })

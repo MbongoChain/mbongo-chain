@@ -22,6 +22,7 @@ const PAGE = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
 };
+const PRIVATE = "/v1/mbongo/private/"; // and a service's name: relay.mjs
 const SECURITY = {
   "cache-control": "no-store",
   "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -87,7 +88,7 @@ export function parseRequest(body, models) {
   };
 }
 
-export function createGateway({ verification, pool, node, users, models, port }) {
+export function createGateway({ verification, relay, pool, node, users, models, port }) {
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   const files = Object.fromEntries(Object.entries(PAGE).map(([route, [name, type]]) => [route, { type, body: readFileSync(new URL(`public/${name}`, import.meta.url)) }]));
   const active = new Map(); // user → requests waiting or running
@@ -188,7 +189,10 @@ export function createGateway({ verification, pool, node, users, models, port })
 
   async function handle(req, res) {
     // Against a web page that resolves its own name to this machine, and against any page of another origin.
-    if (!hosts.includes(req.headers.host)) throw new ComputeError("forbidden", "Unexpected host.");
+    // Not for what a service signed about its channel: it is public, needs a key, and a program reaches it through a tunnel or a
+    // relay whose port can differ. A web page still meets the check on Origin.
+    const signed = relay && req.url.startsWith(PRIVATE) && req.method === "GET";
+    if (!signed && !hosts.includes(req.headers.host)) throw new ComputeError("forbidden", "Unexpected host.");
     const { origin } = req.headers;
     if (origin !== undefined && !hosts.some((h) => origin === `http://${h}`)) throw new ComputeError("forbidden", "Unexpected origin.");
 
@@ -202,6 +206,12 @@ export function createGateway({ verification, pool, node, users, models, port })
     const given = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
     const user = given && users.find(given);
     if (!user) throw new ComputeError("unauthorized", "A valid access key is required.");
+    if (relay && route.startsWith(PRIVATE)) {
+      only("GET");
+      const said = await relay.identity(user, route.slice(PRIVATE.length));
+      if (!said) throw new ComputeError("not_found", "No such service, or it takes no private request.");
+      return send(res, 200, said);
+    }
     switch (route) {
       case "/v1/models":
         only("GET");
@@ -238,7 +248,9 @@ export function createGateway({ verification, pool, node, users, models, port })
       send(res, HTTP_STATUS[error.code] ?? 500, describe(error));
     });
   });
-  server.maxConnections = 32;
+  // Bytes that this gateway cannot read. Without a relay, Node.js closes such a connection.
+  if (relay) server.on("connect", relay.tunnel);
+  server.maxConnections = 48;
   server.requestTimeout = 15_000; // to receive a request, not to answer it
   server.headersTimeout = 10_000;
   return server;
