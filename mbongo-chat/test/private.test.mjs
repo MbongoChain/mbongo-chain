@@ -179,3 +179,53 @@ test("the consumer's program refuses to guess whom to trust", () => {
     assert.equal(r.stdout, "");
   }
 });
+
+test("an address that is not one this relay may use is refused, and leaves no place taken", async () => {
+  const good = entries[0].private_url;
+  const key = users.add("Cy", { requests_per_day: 100 });
+  for (const bad of ["not a url", "http://localhost:1", "http://127.0.0.1", "http://127.0.0.1:0", "http://10.0.0.1:443", "http://[::ffff:127.0.0.1]:1"]) {
+    entries[0].private_url = bad;
+    for (let i = 0; i < 5; i++) assert.equal((await tunnel(to("provider", A), key)).status, 502, bad);
+  }
+  entries[0].private_url = good;
+  assert.equal((await tunnel(to("provider", A), key)).status, 200, "places were left taken");
+  await closed();
+});
+
+test("verifications cannot take every place", async () => {
+  for (let i = 0; i < 4; i++) assert.equal((await tunnel(to("verifier", V))).status, 200);
+  assert.equal((await tunnel(to("verifier", V), keys.Bob)).status, 429, "a fifth verification tunnel");
+  assert.equal((await tunnel(to("provider", B), keys.Bob)).status, 200, "a provider tunnel was refused");
+  await closed();
+});
+
+test("a change of the registry while a provider is asked wins over the check made before", async () => {
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const list = [{ name: "S", executor: "0x" + "5a".repeat(32), url: "http://127.0.0.1:1", private_url: "http://127.0.0.1:2", client_key_file: "k" }];
+  const pool = createPool({ entries: () => list, compute: () => ({ declaration: async () => { await slow; return { eligible: true, declaration: { claims: { "x.mbongo.isolation": "ENFORCED" } } }; } }), models: [model] });
+  const user = { name: "U" }, name = serverName("provider", list[0].executor);
+  const asked = pool.permitted(user, name);
+  list[0] = { ...list[0], suspended: { reason: "VERIFICATION_MISMATCH" } };
+  release();
+  assert.equal(await asked, null, "a provider suspended during the check got a tunnel");
+  const again = { ...list[0] };
+  delete again.suspended;
+  list[0] = again;
+  assert.deepEqual(await pool.permitted(user, name), { url: "http://127.0.0.1:1", private_url: "http://127.0.0.1:2" });
+});
+
+test("a count that cannot be written ends the tunnel, not the gateway", async () => {
+  const failing = { find: () => ({ name: "Z", requests_per_day: 10 }), used: () => 0, take: () => { throw new Error("disk full"); } };
+  const pool = { permitted: async () => ({ url: services[0].url, private_url: services[0].private_url }) };
+  const relay = createRelay({ pool, verifier: () => null, users: failing });
+  const server = http.createServer();
+  server.on("connect", relay.tunnel);
+  const p = await new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
+  const outcome = await new Promise((resolve) => {
+    const s = net.connect(p, "127.0.0.1", () => s.write(`CONNECT ${to("provider", A)} HTTP/1.1\r\nProxy-Authorization: Bearer x\r\n\r\n`));
+    let got = ""; s.on("data", (d) => { got += d; }); s.on("close", () => resolve(got)); s.on("error", () => resolve(got));
+  });
+  assert.equal(outcome, "", "the tunnel was opened without being counted");
+  server.close();
+});

@@ -120,7 +120,9 @@ The verifier must read the question, as before. In a private request **the consu
 - **Inclusion in the chain is read from the consumer's own node.** A consumer without one believes the node it asks, for that part only: the signatures are checked anyway.
 - **Each consumer needs an account** that exists on the chain, accepted by the provider and by the verifier.
 - `provider-endpoint-v1`, for a provider on another computer, is not relayed yet. Such a provider must be reachable from the gateway on loopback, through a tunnel whose port its operator registers.
-- **Denial of service by an accepted user:** four tunnels at once, held up to 30 minutes, by trickling a request. The gateway can always refuse anybody: it cannot be stopped from doing so.
+- **Denial of service by an accepted user:** four tunnels at once, held up to 30 minutes, by trickling a request. Sixteen at once for the gateway, of which at most four go to the verifier: verifications are not counted in a day, so they cannot fill every place. The gateway can always refuse anybody: it cannot be stopped from doing so.
+- **An open tunnel outlives a change of the registry** (a removed user, a suspended provider, `private none`) until it ends, at most 30 minutes later. A new tunnel follows the registry: a suspension during the check of a provider wins over the check.
+- **The relay goes only to `http://127.0.0.1:port` or `http://[::1]:port`,** checked when the address is registered and again each time it is used: a registry edited by hand with a name, another address or no port is refused (502), never resolved.
 - A service stopping cuts the private requests in flight, rather than finishing them.
 
 ## Cryptographic agility statement ([RFC process](../RFC_PROCESS.md#cryptographic-agility-statement))

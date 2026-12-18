@@ -185,8 +185,13 @@ export function createPool({ entries, compute, models, now = Date.now }) {
    */
   async function permitted(user, name) {
     const p = current().find(({ entry }) => serverName("provider", entry.executor) === name);
-    if (!p?.entry.url || !p.entry.private_url || p.entry.suspended || !allowed(user, p)) return null;
-    return trusted(user, p, await state(p)) ? { url: p.entry.url, private_url: p.entry.private_url } : null;
+    // The entry as checked here: the registry may change while the provider is asked, and what is returned is what was checked.
+    const entry = p?.entry;
+    if (!entry?.url || !entry.private_url || entry.suspended || !allowed(user, p)) return null;
+    if (!trusted(user, p, await state(p))) return null;
+    // And still so after the wait: a suspension or a removal during it wins.
+    const now = current().find((q) => q.entry.executor === entry.executor)?.entry;
+    return now && !now.suspended && now.private_url === entry.private_url && now.url === entry.url ? { url: entry.url, private_url: entry.private_url } : null;
   }
   return { providers, infer, permitted, names: () => entries().map((e) => e.name) };
 }
