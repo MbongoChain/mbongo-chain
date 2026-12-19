@@ -1,0 +1,35 @@
+name: LAB final stack rehearsal (throwaway)
+on:
+  push:
+    branches: [lab/final]
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: scripts/setup-mvp-inference-runtime.sh
+      - run: |
+          sudo apt-get update && sudo apt-get install -y nftables curl
+          N=$PWD; git worktree add ../g3 c40fedf0d43bc32b2c30707441d1b30103954fd4
+          git rev-parse HEAD^ HEAD^^{tree}
+          for side in g3 final; do
+            d=$([ $side = g3 ] && echo ../g3 || echo .); mkdir -p $N/$side-programs
+            (cd $d/sdk/typescript && npm ci --silent && npm run --silent build)
+            (cd $d && CARGO_TARGET_DIR=$N/target cargo build --release --locked -p mbongo-node --bin mbongo-node && CARGO_TARGET_DIR=$N/target cargo build --release --locked -p mbongo-compute --bin provider_service --bin job_client --bin mvp_service --bin mbongo_verifier)
+            for p in mbongo-node provider_service job_client mvp_service mbongo_verifier; do cp target/release/$p $N/$side-programs/; done
+          done
+          sha256sum g3-programs/* final-programs/*
+      - run: |
+          home="$HOME/.cache/mbongo/inference"
+          sudo env "PATH=$PATH" bash lab-final/rehearse-final.sh "$(realpath ../g3)" "$PWD/g3-programs" "$PWD" "$PWD/final-programs" "$home/runtime/b11669-ubuntu-x64/llama-b11669" "$home/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+      - if: failure()
+        run: sudo journalctl --no-pager -n 60 -t mbongo-provider -t mbongo-verifier
