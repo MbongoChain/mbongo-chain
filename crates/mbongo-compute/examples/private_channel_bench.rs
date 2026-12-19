@@ -157,10 +157,10 @@ async fn main() {
             )
             .await
             .map_err(|e| e.to_string())?;
+        let url = format!("{}/answer", way.base);
         let r = way
             .http
-            .get(format!("{}/answer", way.base))
-            .send()
+            .send(reqwest::Method::GET, &url, &[], Vec::new())
             .await
             .map_err(|e| e.to_string())?;
         let n = r.bytes().await.map_err(|e| e.to_string())?.len();

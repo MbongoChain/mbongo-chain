@@ -24,7 +24,12 @@
 //! recording is of no use either to someone who later has a quantum computer,
 //! as long as ML-KEM or X25519 holds. Both ends offer only that group, so a
 //! peer without it is refused at the handshake, and there is nothing to fall
-//! back to. The certificate and the statement are still signed classically.
+//! back to. And each end checks, once the handshake is over and before a byte
+//! of a request or an answer, that it got TLS 1.3 and that group
+//! ([`require_hybrid`]): a configuration that one day offers more fails
+//! closed. The consumer's end makes its own connections for that, rather than
+//! leave them to an HTTP library that would not show it. The certificate and
+//! the statement are still signed classically.
 //!
 //! **What stays visible to the gateway:** who asks (its own access key), which
 //! service, when, for how long, and how many bytes. **What this does not
@@ -47,11 +52,11 @@ use reqwest::Url;
 use rustls::crypto::aws_lc_rs;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::NamedGroup;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::clock::{Clock, SystemClock};
 use crate::data_plane::LocalKey;
@@ -110,6 +115,36 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 /// Largest statement read from a gateway.
 const MAX_IDENTITY_BYTES: usize = 16 * 1024;
+/// Largest answer read through the channel: a provider's largest record, and
+/// room for its encoding.
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+/// Largest answer of a gateway to `CONNECT`, before the tunnel.
+const MAX_CONNECT_ANSWER_BYTES: usize = 8 * 1024;
+
+/// The only session either end goes on with: TLS 1.3, and the hybrid group.
+/// Checked at both ends once the handshake is over, before a byte of
+/// application data is read or written. Each end offers nothing else, so
+/// between two honest ends this never refuses: it is there so that a
+/// configuration changed one day, or a library that negotiates something
+/// else, fails closed instead of carrying requests over a classical exchange.
+pub fn require_hybrid(
+    version: Option<ProtocolVersion>,
+    group: Option<NamedGroup>,
+) -> Result<(), PrivateError> {
+    if version == Some(ProtocolVersion::TLSv1_3) && group == Some(GROUP) {
+        Ok(())
+    } else {
+        Err(PrivateError::NotHybrid)
+    }
+}
+
+/// [`require_hybrid`], for a connection whose handshake is over.
+fn require_hybrid_on(session: &rustls::CommonState) -> Result<(), PrivateError> {
+    let group = session
+        .negotiated_key_exchange_group()
+        .map(rustls::crypto::SupportedKxGroup::name);
+    require_hybrid(session.protocol_version(), group)
+}
 
 /// What the service at the other end does. A provider's identity cannot stand
 /// in for a verifier's.
@@ -198,6 +233,10 @@ pub enum PrivateError {
     /// TLS could not be set up here.
     #[error("PRIVATE_CHANNEL_FAILED")]
     Channel,
+    /// A session that is not TLS 1.3 with X25519MLKEM768. Closed before a byte
+    /// of application data.
+    #[error("PRIVATE_CHANNEL_NOT_HYBRID")]
+    NotHybrid,
 }
 
 fn signed_bytes(text: &str) -> Vec<u8> {
@@ -355,15 +394,11 @@ impl PrivateChannel {
                     count(&channel.refused);
                     return;
                 };
-                // Only one group was offered, so no other can be here. Checked
-                // all the same, before a byte of the request is read.
-                let group = stream
-                    .get_ref()
-                    .1
-                    .negotiated_key_exchange_group()
-                    .map(rustls::crypto::SupportedKxGroup::name);
-                if group != Some(GROUP) {
-                    log::error!("private channel: a handshake without the hybrid group: closed");
+                // Only TLS 1.3 and one group were offered, so nothing else can
+                // be here. Checked all the same, before a byte of the request
+                // is read.
+                if require_hybrid_on(stream.get_ref().1).is_err() {
+                    log::error!("private channel: not TLS 1.3 with the hybrid group: closed");
                     count(&channel.refused);
                     return;
                 }
@@ -396,17 +431,246 @@ impl std::fmt::Debug for Gateway {
     }
 }
 
-/// A verified way to one service: its base URL, and the only HTTP client that
-/// may be used for it.
+/// A verified way to one service: its base URL, and the only way requests to
+/// it may be sent.
 #[derive(Debug, Clone)]
 pub struct PrivateEndpoint {
     /// The pinned address.
     pub address: Address,
     /// `https://` and the [`server_name`].
     pub base: String,
-    /// Trusts the signed certificate and no other, speaks TLS 1.3 and no less,
-    /// follows no redirect, and leaves through the gateway only.
-    pub http: reqwest::Client,
+    /// Trusts the signed certificate and no other, speaks TLS 1.3 with the
+    /// hybrid group and nothing else, follows no redirect, and leaves through
+    /// the gateway only.
+    pub http: PrivateHttp,
+}
+
+/// Why a request got no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    /// Straight to a service on this computer: what its client said.
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    /// The gateway does not answer.
+    #[error("PRIVATE_GATEWAY_UNREACHABLE")]
+    Unreachable,
+    /// The gateway refused the tunnel, with this status.
+    #[error("PRIVATE_GATEWAY_REFUSED ({0})")]
+    Refused(u16),
+    /// No TLS session with the service: another certificate, or no common
+    /// version or group.
+    #[error("PRIVATE_CHANNEL_FAILED")]
+    Handshake,
+    /// A session, but not TLS 1.3 with X25519MLKEM768: closed before the
+    /// request.
+    #[error("PRIVATE_CHANNEL_NOT_HYBRID")]
+    NotHybrid,
+    /// Not within the time given.
+    #[error("timed out")]
+    TimedOut,
+    /// Not a request for this service, or the connection failed during it.
+    #[error("request failed")]
+    Failed,
+}
+
+/// How requests go to a service: through a gateway, over connections this
+/// program makes and checks itself, or straight to a service on this computer.
+#[derive(Clone)]
+pub struct PrivateHttp(Way);
+
+#[derive(Clone)]
+enum Way {
+    Plain(reqwest::Client),
+    Tunnel(Arc<Tunnel>),
+}
+
+impl std::fmt::Debug for PrivateHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Way::Plain(_) => write!(f, "PrivateHttp(plain)"),
+            Way::Tunnel(t) => write!(f, "PrivateHttp({} via {}, key redacted)", t.name, t.gateway),
+        }
+    }
+}
+
+impl PrivateHttp {
+    /// Straight to a service on this computer, with a client of the caller's.
+    pub fn plain(http: reqwest::Client) -> Self {
+        Self(Way::Plain(http))
+    }
+
+    /// Sends one request, with these headers and this body, and reads its
+    /// whole answer. Through a gateway, the request goes over a session that
+    /// is TLS 1.3 with the hybrid group, checked before it is written, and
+    /// to the pinned service only: another host in `url` is refused.
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response, SendError> {
+        match &self.0 {
+            Way::Plain(http) => {
+                let mut request = http.request(method, url);
+                for (name, value) in headers {
+                    request = request.header(*name, value.as_str());
+                }
+                Ok(request.body(body).send().await?)
+            }
+            Way::Tunnel(tunnel) => {
+                let request = tunnel.request(method, url, headers, body)?;
+                tokio::time::timeout(tunnel.timeout, tunnel.exchange(request))
+                    .await
+                    .map_err(|_| SendError::TimedOut)?
+            }
+        }
+    }
+}
+
+/// Connections to one service, through one gateway. Each is checked hybrid
+/// before a request is written on it; one is kept open for the next request.
+struct Tunnel {
+    gateway: std::net::SocketAddr,
+    /// The access key the gateway gave this consumer.
+    key: String,
+    /// The [`server_name`] of the pinned service.
+    name: String,
+    tls: Arc<ClientConfig>,
+    timeout: Duration,
+    idle: std::sync::Mutex<Option<Sender>>,
+}
+
+type Outgoing = hyper::Request<axum::body::Body>;
+type Sender = hyper::client::conn::http1::SendRequest<axum::body::Body>;
+
+impl Tunnel {
+    fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> Result<Outgoing, SendError> {
+        let url = Url::parse(url).map_err(|_| SendError::Failed)?;
+        // To the pinned service, and nowhere else.
+        if url.scheme() != "https"
+            || url.host_str() != Some(self.name.as_str())
+            || url.port().is_some()
+        {
+            return Err(SendError::Failed);
+        }
+        let target = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(target)
+            .header(hyper::header::HOST, self.name.as_str());
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+        request.body(axum::body::Body::from(body)).map_err(|_| SendError::Failed)
+    }
+
+    /// The request, on the open connection if there is one and it has not
+    /// taken it, else on a new one.
+    async fn exchange(&self, request: Outgoing) -> Result<reqwest::Response, SendError> {
+        let idle = self.idle.lock().ok().and_then(|mut idle| idle.take());
+        let (mut sender, answer) = if let Some(mut sender) = idle.filter(Sender::is_ready) {
+            match sender.try_send_request(request).await {
+                Ok(answer) => (sender, answer),
+                // Not written: the connection had closed. Once more, on a new one.
+                Err(mut e) => self.fresh(e.take_message().ok_or(SendError::Failed)?).await?,
+            }
+        } else {
+            self.fresh(request).await?
+        };
+        let (parts, body) = answer.into_parts();
+        let body = axum::body::to_bytes(axum::body::Body::new(body), MAX_ANSWER_BYTES)
+            .await
+            .map_err(|_| SendError::Failed)?;
+        if sender.ready().await.is_ok() {
+            if let Ok(mut idle) = self.idle.lock() {
+                *idle = Some(sender);
+            }
+        }
+        Ok(reqwest::Response::from(hyper::Response::from_parts(
+            parts, body,
+        )))
+    }
+
+    /// The request on a new connection.
+    async fn fresh(
+        &self,
+        request: Outgoing,
+    ) -> Result<(Sender, hyper::Response<hyper::body::Incoming>), SendError> {
+        let mut sender = self.open().await?;
+        let answer = sender.send_request(request).await;
+        Ok((sender, answer.map_err(|_| SendError::Failed)?))
+    }
+
+    /// A tunnel through the gateway, then TLS with the service, checked
+    /// before anything else is written on it.
+    async fn open(&self) -> Result<Sender, SendError> {
+        let mut tcp = TcpStream::connect(self.gateway).await.map_err(|_| SendError::Unreachable)?;
+        let _ = tcp.set_nodelay(true);
+        let name = &self.name;
+        let ask = format!(
+            "CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+            self.key
+        );
+        tcp.write_all(ask.as_bytes()).await.map_err(|_| SendError::Unreachable)?;
+        let status = connect_status(&mut tcp).await?;
+        if status != 200 {
+            return Err(SendError::Refused(status));
+        }
+        let server =
+            rustls::pki_types::ServerName::try_from(name.clone()).map_err(|_| SendError::Failed)?;
+        let tls = tokio::time::timeout(
+            HANDSHAKE,
+            TlsConnector::from(Arc::clone(&self.tls)).connect(server, tcp),
+        )
+        .await
+        .map_err(|_| SendError::Handshake)?
+        .map_err(|_| SendError::Handshake)?;
+        // Nothing but TLS 1.3 and the hybrid group was offered. Checked all
+        // the same, before a byte of the request.
+        if require_hybrid_on(tls.get_ref().1).is_err() {
+            log::error!("private channel: not TLS 1.3 with the hybrid group: closed");
+            return Err(SendError::NotHybrid);
+        }
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| SendError::Failed)?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(sender)
+    }
+}
+
+/// The status of a gateway's answer to `CONNECT`. Read a byte at a time, so
+/// that nothing of the tunnel is taken with it, and no further than a limit.
+async fn connect_status(tcp: &mut TcpStream) -> Result<u16, SendError> {
+    let mut head = Vec::with_capacity(256);
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_CONNECT_ANSWER_BYTES {
+            return Err(SendError::Unreachable);
+        }
+        let byte = tcp.read_u8().await.map_err(|_| SendError::Unreachable)?;
+        head.push(byte);
+    }
+    let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
+    let line = std::str::from_utf8(line).map_err(|_| SendError::Unreachable)?;
+    let mut words = line.split(' ');
+    match (words.next(), words.next()) {
+        (Some("HTTP/1.1" | "HTTP/1.0"), Some(code)) if code.len() == 3 => {
+            code.parse().map_err(|_| SendError::Unreachable)
+        }
+        _ => Err(SendError::Unreachable),
+    }
 }
 
 fn client() -> reqwest::ClientBuilder {
@@ -473,24 +737,27 @@ impl Gateway {
         let signed = self.ask(&name).await?;
         let anchor = signed.verify(role, address, chain_id, SystemClock.now())?;
         let tls = client_tls(anchor)?;
-        let authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.key))
-            .map_err(|_| PrivateError::Gateway)?;
-        let way = reqwest::Proxy::https(self.base.clone())
-            .map_err(|_| PrivateError::Gateway)?
-            .custom_http_auth(authorization);
-        let http = client()
-            .proxy(way)
-            .use_preconfigured_tls(tls)
-            .https_only(true)
-            .http1_only()
-            .timeout(timeout)
-            .build()
-            .map_err(|_| PrivateError::Channel)?;
         Ok(PrivateEndpoint {
             address,
             base: format!("https://{name}"),
-            http,
+            http: PrivateHttp(Way::Tunnel(Arc::new(Tunnel {
+                gateway: self.address()?,
+                key: self.key.clone(),
+                name,
+                tls: Arc::new(tls),
+                timeout,
+                idle: std::sync::Mutex::new(None),
+            }))),
         })
+    }
+
+    /// Where the gateway listens: an address on this computer, checked when
+    /// it was given.
+    fn address(&self) -> Result<std::net::SocketAddr, PrivateError> {
+        let host = self.base.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let ip = host.parse::<IpAddr>().map_err(|_| PrivateError::Gateway)?;
+        let port = self.base.port_or_known_default().ok_or(PrivateError::Gateway)?;
+        Ok(std::net::SocketAddr::new(ip, port))
     }
 }
 
@@ -656,5 +923,287 @@ mod tests {
         let shown = format!("{:?}", Gateway::new("http://127.0.0.1:1", &dir).unwrap());
         assert!(!shown.contains("key\""), "{shown}");
         std::fs::remove_file(dir).unwrap();
+    }
+
+    // ── the hybrid session, checked at each end ──────────────────────
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn only_tls_1_3_with_the_hybrid_group_goes_on() {
+        let versions = [
+            None,
+            Some(ProtocolVersion::TLSv1_2),
+            Some(ProtocolVersion::TLSv1_3),
+            Some(ProtocolVersion::Unknown(0x0305)),
+        ];
+        let groups = [
+            None,
+            Some(NamedGroup::X25519),
+            Some(NamedGroup::secp256r1),
+            Some(NamedGroup::secp384r1),
+            // ML-KEM alone, and the other hybrids: not this channel either.
+            Some(NamedGroup::from(0x0201)),
+            Some(NamedGroup::from(0x11eb)),
+            Some(NamedGroup::from(0x11ed)),
+            Some(GROUP),
+        ];
+        let mut accepted = Vec::new();
+        for version in versions {
+            for group in groups {
+                match require_hybrid(version, group) {
+                    Ok(()) => accepted.push((version, group)),
+                    Err(e) => assert_eq!(e, PrivateError::NotHybrid),
+                }
+            }
+        }
+        assert_eq!(versions.len() * groups.len(), 32);
+        assert_eq!(accepted, [(Some(ProtocolVersion::TLSv1_3), Some(GROUP))]);
+        assert_eq!(GROUP, NamedGroup::from(0x11ec));
+    }
+
+    /// A certificate authority and a TLS 1.3 server for `name` that offers
+    /// only the classical groups: what a misconfigured end would be.
+    fn classical_server(name: &str) -> (CertificateDer<'static>, ServerConfig) {
+        let mut authority = CertificateParams::new(Vec::new());
+        authority.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let authority = Certificate::from_params(authority).unwrap();
+        let leaf = Certificate::from_params(CertificateParams::new(vec![name.to_owned()])).unwrap();
+        let der = leaf.serialize_der_with_signer(&authority).unwrap();
+        let secret =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der()));
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![CertificateDer::from(der)], secret)
+                .unwrap();
+        (
+            CertificateDer::from(authority.serialize_der().unwrap()),
+            config,
+        )
+    }
+
+    /// A TLS 1.3 client that offers only the classical groups.
+    fn classical_client(anchor: CertificateDer<'static>) -> ClientConfig {
+        let mut roots = RootCertStore::empty();
+        roots.add(anchor).unwrap();
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    /// A gateway that answers `CONNECT` with `status`, and on 200 relays to
+    /// `to`. Counts the tunnels it was asked for.
+    async fn relay(
+        to: std::net::SocketAddr,
+        status: u16,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read_u8().await {
+                            Ok(b) => head.push(b),
+                            Err(_) => return,
+                        }
+                    }
+                    assert!(head.starts_with(b"CONNECT "));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let answer = format!("HTTP/1.1 {status} X\r\n\r\n");
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    if status != 200 {
+                        return;
+                    }
+                    let mut service = TcpStream::connect(to).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut service).await;
+                });
+            }
+        });
+        (at, asked)
+    }
+
+    fn tunnel(gateway: std::net::SocketAddr, name: &str, tls: ClientConfig) -> PrivateHttp {
+        PrivateHttp(Way::Tunnel(Arc::new(Tunnel {
+            gateway,
+            key: "access-key".to_owned(),
+            name: name.to_owned(),
+            tls: Arc::new(tls),
+            timeout: Duration::from_secs(20),
+            idle: std::sync::Mutex::new(None),
+        })))
+    }
+
+    fn served(hits: &Arc<AtomicUsize>) -> Router {
+        let hits = Arc::clone(hits);
+        Router::new().route(
+            "/",
+            get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "inside"
+                }
+            }),
+        )
+    }
+
+    /// The honest path, as a consumer takes it: through the gateway, hybrid at
+    /// both ends, and one tunnel for consecutive requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_consumer_goes_through_on_a_checked_hybrid_session() {
+        let channel = Arc::new(channel());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(Arc::clone(&channel).serve(listener, served(&hits)));
+        let (gateway, asked) = relay(at, 200).await;
+        let name = server_name(Role::Provider, key(9).address());
+        let anchor = CertificateDer::from(channel.anchor.clone());
+        let http = tunnel(gateway, &name, client_tls(anchor).unwrap());
+        for _ in 0..3 {
+            let answer = http
+                .send(
+                    reqwest::Method::GET,
+                    &format!("https://{name}/"),
+                    &[],
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(answer.text().await.unwrap(), "inside");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "one tunnel, kept open");
+        assert_eq!(channel.hybrid.load(Ordering::SeqCst), 1);
+        assert_eq!(channel.refused.load(Ordering::SeqCst), 0);
+        // Another host, or not https: not sent anywhere.
+        for url in [
+            "https://other.provider.mbongo.internal/".to_owned(),
+            format!("http://{name}/"),
+            format!("https://{name}:8443/"),
+        ] {
+            let refused = http.send(reqwest::Method::GET, &url, &[], Vec::new()).await;
+            assert!(
+                matches!(refused, Err(SendError::Failed)),
+                "{url}: {refused:?}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// The consumer's own check: a service that completes a TLS 1.3 handshake
+    /// over a classical group, with a client configured to accept one, still
+    /// gets no byte of the request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_consumer_closes_a_session_that_is_not_hybrid_before_the_request() {
+        let name = server_name(Role::Provider, key(9).address());
+        let (anchor, config) = classical_server(&name);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (handshakes, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (h, r) = (Arc::clone(&handshakes), Arc::clone(&read));
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(mut tls) = TlsAcceptor::from(Arc::new(config)).accept(stream).await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = Vec::new();
+                let _ = tls.read_to_end(&mut bytes).await;
+                r.fetch_add(bytes.len(), Ordering::SeqCst);
+            }
+        });
+        let (gateway, asked) = relay(at, 200).await;
+        let http = tunnel(gateway, &name, classical_client(anchor));
+        let refused = http
+            .send(
+                reqwest::Method::GET,
+                &format!("https://{name}/"),
+                &[],
+                b"secret".to_vec(),
+            )
+            .await;
+        assert!(matches!(refused, Err(SendError::NotHybrid)), "{refused:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // The handshake was over: what refused was the check, not TLS.
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            0,
+            "the service read application data"
+        );
+    }
+
+    /// The service's own check: a client that completes a TLS 1.3 handshake
+    /// over a classical group, with a service configured to accept one, gets
+    /// nothing served and nothing read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_service_closes_a_session_that_is_not_hybrid_before_reading() {
+        let name = server_name(Role::Provider, key(9).address());
+        let (anchor, config) = classical_server(&name);
+        let mut channel = channel();
+        channel.tls = Arc::new(config);
+        let channel = Arc::new(channel);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(Arc::clone(&channel).serve(listener, served(&hits)));
+        let server = rustls::pki_types::ServerName::try_from(name.clone()).unwrap();
+        let tcp = TcpStream::connect(at).await.unwrap();
+        let mut tls = TlsConnector::from(Arc::new(classical_client(anchor)))
+            .connect(server, tcp)
+            .await
+            .expect("a classical handshake, as configured");
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name);
+        assert_ne!(group, Some(GROUP));
+        let _ = tls.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut answer)).await;
+        assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(channel.refused.load(Ordering::SeqCst), 1);
+        assert_eq!(channel.hybrid.load(Ordering::SeqCst), 0);
+    }
+
+    /// A gateway that refuses the tunnel: nothing reaches the service, and the
+    /// status is told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_tunnel_sends_nothing() {
+        let channel = Arc::new(channel());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(Arc::clone(&channel).serve(listener, served(&hits)));
+        let (gateway, _) = relay(at, 429).await;
+        let name = server_name(Role::Provider, key(9).address());
+        let anchor = CertificateDer::from(channel.anchor.clone());
+        let http = tunnel(gateway, &name, client_tls(anchor).unwrap());
+        let refused = http
+            .send(
+                reqwest::Method::GET,
+                &format!("https://{name}/"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SendError::Refused(429))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(channel.hybrid.load(Ordering::SeqCst), 0);
     }
 }
