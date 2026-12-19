@@ -5,6 +5,7 @@
 | **Status** | **RESEARCH** (2026-12-17). Assesses; implements nothing. Authorizes no purchase, no provisioning, no protocol change |
 | **Question** | Can the provider and the independent verifier run so that **whoever controls their computer** cannot read a consumer's question and answer, and can the consumer check that before it sends? |
 | **Short answer** | **Feasible in part, on hardware we do not have.** A confidential VM can keep a software-only host operator out, within the vendor's threat model. **No platform keeps out an operator with physical access to the memory bus.** Only some clouds let the guest obtain a fresh hardware report with data it chooses, which is what binding the channel needs |
+| **Next phase** | [`CONFIDENTIAL_EXECUTION_SNP_PHASE.md`](CONFIDENTIAL_EXECUTION_SNP_PHASE.md): SEV-SNP evidence for both roles, VCEK and VLEK, the verifier inside an attested guest |
 | **Builds on** | [`CONFIDENTIAL_EXECUTION_PLAN.md`](CONFIDENTIAL_EXECUTION_PLAN.md) (options, consumer checks, test plan CE-1 to CE-12), [`GATEWAY_CONFIDENTIAL_COMPUTE.md`](GATEWAY_CONFIDENTIAL_COMPUTE.md) (the channel), [K-HW](compute-hardware-attestation-adapter.md) (the SEV-SNP verifier) |
 
 Facts below come from the cited pages, read on 2026-12-17. Prices change; they are given to size a trial, not to budget one. Where a source could only be seen as a search excerpt, it says so.
@@ -98,7 +99,7 @@ Two guests, one per role, on **different families** if possible: Google C3 TDX f
 2. **The consumer's refusal to write before the evidence check,** with no weaker mode (CE-2).
 3. **A reproducible minimal image** and its launch digest computed offline (CE-5). No hardware to build.
 4. **Policy minimums** from the AMD bulletins, refused below them (CE-3).
-5. Decide **VLEK** support (for AWS shared tenancy) or exclude it.
+5. Decide **VLEK** support (for AWS shared tenancy) or exclude it: proposed in the [SNP phase plan](CONFIDENTIAL_EXECUTION_SNP_PHASE.md#2-vcek-and-vlek), off by default.
 6. A **TDX verifier,** for the second family and Google C3. Same size as K-HW.
 7. **The live trial** (CE-6 to CE-12, the plan's hardware tests), with owner approval of the cost.
 
@@ -109,7 +110,7 @@ Two guests, one per role, on **different families** if possible: Google C3 TDX f
 | No live guest has ever answered a challenge here (#144) | Yes |
 | No channel binding to evidence yet; the channel today proves the operator's chain key only | No |
 | No reproducible image, no launch digest computed | No |
-| VLEK-signed reports refused; the report's signing-key field not read | No |
+| VLEK-signed reports refused; the report's signing-key field not read. Also found since: the VEK certificate's TCB and hardware ID are not compared with the report ([SNP phase plan](CONFIDENTIAL_EXECUTION_SNP_PHASE.md#1-what-the-verifier-checks-today-and-what-it-does-not), F1 to F5) | No |
 | No TDX verifier | No to write, yes to run |
 | No llama.cpp overhead figure under SNP or TDX | Yes |
 | Whether a guest keeps the AVX2 replay environment, and G3 reproducibility inside it | Yes |
