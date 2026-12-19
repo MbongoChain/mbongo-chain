@@ -23,6 +23,7 @@ use crate::chain::ChainClient;
 use crate::clock::{Clock, SystemClock};
 use crate::data_plane::LocalKey;
 use crate::mvp::client::random_bytes;
+use crate::private_transport::{PrivateEndpoint, PrivateHttp};
 use crate::provider::access::Consumers;
 use crate::provider::auth::{
     self, sign_request, verify_request, AuthHeaders, Received, SignedRequest,
@@ -39,7 +40,7 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Requests held: the one that computes, and those behind it.
 const MAX_WAITING: usize = 8;
 /// Longest wait for a report.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(900);
+pub const REPORT_TIMEOUT: Duration = Duration::from_secs(900);
 
 struct Inner<C> {
     verifier: Verifier,
@@ -225,6 +226,32 @@ pub async fn request_report<C: ChainClient>(
     if url.scheme() != "http" || !loopback {
         return Err(RequestError::InsecureUrl);
     }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REPORT_TIMEOUT)
+        .build()
+        .map_err(|_| RequestError::Unreachable)?;
+    let base = base.trim_end_matches('/').to_owned();
+    let way = PrivateEndpoint {
+        address: verifier,
+        base,
+        http: PrivateHttp::plain(http),
+    };
+    request_report_at(&way, key, chain, chain_id, evidence).await
+}
+
+/// The same, over a way already established: straight to a verifier on this
+/// computer, or through a gateway that cannot read the question, the answer or
+/// the report.
+pub async fn request_report_at<C: ChainClient>(
+    way: &PrivateEndpoint,
+    key: &LocalKey,
+    chain: &C,
+    chain_id: ChainId,
+    evidence: &Evidence,
+) -> Result<(SignedReport, Report), RequestError> {
+    let verifier = way.address;
     let subject = check_evidence(chain, chain_id, evidence).await?.subject;
     let body = serde_json::to_vec(evidence).map_err(|_| RequestError::Unreachable)?;
     let now = SystemClock.now();
@@ -240,17 +267,9 @@ pub async fn request_report<C: ChainClient>(
             request_id: random_bytes::<16>(),
         },
     );
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REPORT_TIMEOUT)
-        .build()
-        .map_err(|_| RequestError::Unreachable)?;
-    let mut request = http.post(format!("{}{VERIFY_PATH}", base.trim_end_matches('/')));
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    let response = request.body(body).send().await.map_err(|_| RequestError::Unreachable)?;
+    let url = format!("{}{VERIFY_PATH}", way.base);
+    let response = way.http.send(reqwest::Method::POST, &url, &headers, body).await;
+    let response = response.map_err(|_| RequestError::Unreachable)?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let code = response.json::<ErrorBody>().await;

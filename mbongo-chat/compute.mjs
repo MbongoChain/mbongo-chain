@@ -76,9 +76,10 @@ export function recordsInBlock(block) {
 
 /** What went wrong, from job_client's one-line error. */
 export function classify(line) {
+  if (/^PRIVATE_/.test(line)) return new ComputeError("private_refused", `There is no private way to the provider (${/^\w+/.exec(line)[0]}). Nothing was sent.`);
   if (/^verification failed/.test(line)) return new ComputeError("receipt_verification_failed", "The answer is withheld, because it or its receipt did not pass verification.");
   if (/JOB_LIMIT_WALL_TIME|^timed out/.test(line)) return new ComputeError("timeout", "The provider did not finish in time.");
-  if (/CONSUMER_/.test(line)) return new ComputeError("provider_refused", "The provider does not accept this gateway’s account, or its limits are reached.");
+  if (/CONSUMER_/.test(line)) return new ComputeError("provider_refused", "The provider does not accept this account, or its limits are reached.");
   if (/^provider unavailable|PROVIDER_/.test(line)) return new ComputeError("provider_unavailable", "The provider cannot be reached.");
   if (/^chain/.test(line)) return new ComputeError("node_unavailable", "The node cannot be reached, or did not accept the task.");
   return new ComputeError("inference_failed", "The provider could not run this request.");
@@ -119,8 +120,11 @@ function client(config, program, args, content) {
   return { ended, kill: () => child.kill() };
 }
 
+/** Through a gateway that cannot read the request: private.mjs. */
+const through = (gateway) => ["--gateway", gateway.url, "--gateway-key-file", gateway.key_file];
+
 function jobClient(config, args, content) {
-  const provider = config.endpoint_file ? ["--provider-endpoint", config.endpoint_file] : ["--provider", config.provider_url, "--executor", config.executor.replace(/^0x/, "")];
+  const provider = config.gateway ? [...through(config.gateway), "--executor", config.executor.replace(/^0x/, "")] : config.endpoint_file ? ["--provider-endpoint", config.endpoint_file] : ["--provider", config.provider_url, "--executor", config.executor.replace(/^0x/, "")];
   return client(config, config.job_client, [...provider, "--key-file", config.client_key_file, ...args], content);
 }
 
@@ -138,7 +142,7 @@ export function readEvidence(e) {
  */
 export async function recompute(config, verifier, evidence) {
   const { exit, stdout, line } = await client(config, config.verifier_client, [
-    "request", "--verifier-url", verifier.url, "--verifier", verifier.address, "--key-file", verifier.client_key_file,
+    "request", ...(config.gateway ? through(config.gateway) : ["--verifier-url", verifier.url]), "--verifier", verifier.address, "--key-file", verifier.client_key_file,
     "--rpc-url", config.rpc_url, "--rest-url", config.rest_url,
   ], evidence).ended;
   if (exit === 0) {
@@ -163,6 +167,7 @@ export function createCompute(config) {
     const wanted = models.flatMap((m) => ["--model", `${m.id}@${m.sha256}`]);
     const { exit, stdout, line } = await jobClient(config, ["--declaration", ...wanted, "--timeout-secs", "5"]).ended;
     if (exit === 0) return JSON.parse(stdout);
+    if (/^PRIVATE_/.test(line)) throw classify(line);
     return /CONSUMER_/.test(line) ? { refused: line } : null;
   }
 
@@ -201,7 +206,7 @@ export function createCompute(config) {
     // A provider that says its answers can be computed again gets a job that requires it.
     const environment = config.environment?.model.sha256 === model.sha256
       && told.declaration?.claims["x.mbongo.replay_environments"]?.includes(environmentDigest(config.environment)) ? config.environment : null;
-    const spec = Buffer.from(chatJob(model, request, environment));
+    const spec = Buffer.from(chatJob(model, request, environment, config.gateway ? randomBytes(32).toString("hex") : null));
     const input = Buffer.from(chatInput(request.messages, randomBytes(32).toString("hex")));
     const commitment = inputCommitment(input);
     const found = { next: (await client.getBlockHeight()) + 1n };
