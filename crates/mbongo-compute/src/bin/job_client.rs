@@ -15,6 +15,11 @@
 //! that provider's own trust anchors. `--provider <url> --executor <hex>` is
 //! plain HTTP, for a provider on this host only.
 //!
+//! `--gateway <url> --gateway-key-file <file> --executor <hex>` goes through a
+//! gateway that only relays: TLS 1.3 to the provider's own process, whose
+//! certificate this executor signed. Neither the job, nor the answer, nor the
+//! task's number is shown to the gateway.
+//!
 //! `--declaration` submits nothing: it asks the provider for its signed
 //! declaration, verifies it, and prints it with the decision of
 //! `provider-policy-v1` for the `--model` values given.
@@ -34,27 +39,37 @@ use std::time::Duration;
 use clap::Parser;
 use mbongo_compute::chain::RpcChainClient;
 use mbongo_compute::clock::{Clock, SystemClock};
+use mbongo_compute::data_plane::LocalKey;
 use mbongo_compute::mvp::client::{load_key_file, parse_hex32};
 use mbongo_compute::network::NetworkArgs;
+use mbongo_compute::private_transport::{Gateway, Role};
 use mbongo_compute::provider::client::{run_job, ProviderClient, WaitPolicy};
 use mbongo_compute::provider::endpoint::ProviderEndpoint;
-use mbongo_core::Address;
+use mbongo_core::{Address, ChainId};
 
 /// Largest job read from standard input.
 const MAX_STDIN_BYTES: u64 = 512 * 1024;
+/// Longest single request through a gateway.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Parser)]
 #[command(name = "job_client", about = "Submit a generic job to one provider")]
 struct Cli {
     /// The provider's endpoint file.
-    #[arg(long, conflicts_with_all = ["provider", "executor"], required_unless_present = "provider")]
+    #[arg(long, conflicts_with_all = ["provider", "executor", "gateway"], required_unless_present_any = ["provider", "gateway"])]
     provider_endpoint: Option<PathBuf>,
     /// The provider's base URL, on this host.
-    #[arg(long, requires = "executor")]
+    #[arg(long, requires = "executor", conflicts_with = "gateway")]
     provider: Option<String>,
+    /// A gateway to go through, on this host, which cannot read the job.
+    #[arg(long, requires_all = ["executor", "gateway_key_file"])]
+    gateway: Option<String>,
+    /// File holding the access key that gateway gave.
+    #[arg(long, requires = "gateway")]
+    gateway_key_file: Option<PathBuf>,
     /// The provider's executor address, known out of band: the signature's
     /// recipient and the task's executor.
-    #[arg(long, requires = "provider")]
+    #[arg(long)]
     executor: Option<String>,
     /// Print the provider's verified declaration, and submit nothing.
     #[arg(long, conflicts_with_all = ["job_spec", "input", "stdin"])]
@@ -117,16 +132,41 @@ async fn run(cli: Cli) -> Result<String, String> {
             ProviderClient::secure(&endpoint, key.clone()),
         )
     } else {
-        let provider = cli.provider.as_deref().ok_or("no provider")?;
         let executor = cli.executor.as_deref().and_then(parse_hex32);
         let executor = executor.ok_or("executor is not 32 bytes of hex")?;
         let executor = Address(executor);
+        if let (Some(url), Some(file)) = (&cli.gateway, &cli.gateway_key_file) {
+            let gateway = Gateway::new(url, file).map_err(|e| e.to_string())?;
+            let way = gateway
+                .reach(Role::Provider, executor, chain_id, REQUEST_TIMEOUT)
+                .await
+                .map_err(|e| e.to_string())?;
+            return finish(
+                cli,
+                chain_id,
+                &key,
+                executor,
+                &ProviderClient::through(way, key.clone()),
+            )
+            .await;
+        }
+        let provider = cli.provider.as_deref().ok_or("no provider")?;
         (
             executor,
             ProviderClient::new(provider, key.clone(), executor),
         )
     };
     let client = client.map_err(|e| e.to_string())?;
+    finish(cli, chain_id, &key, executor, &client).await
+}
+
+async fn finish(
+    cli: Cli,
+    chain_id: ChainId,
+    key: &LocalKey,
+    executor: Address,
+    client: &ProviderClient,
+) -> Result<String, String> {
     let timeout = Duration::from_secs(cli.timeout_secs);
     if cli.declaration {
         let asked = tokio::time::timeout(timeout, client.declaration()).await;
@@ -156,7 +196,7 @@ async fn run(cli: Cli) -> Result<String, String> {
         timeout,
         poll: Duration::from_millis(300),
     };
-    let report = run_job(&client, &chain, &key, &chain_id, &job_spec, &input, wait)
+    let report = run_job(client, &chain, key, &chain_id, &job_spec, &input, wait)
         .await
         .map_err(|e| e.to_string())?;
     serde_json::to_string(&report).map_err(|e| e.to_string())

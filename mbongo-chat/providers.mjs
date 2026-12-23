@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ComputeError } from "./compute.mjs";
+import { serverName } from "./relay.mjs";
 import { replace } from "./users.mjs";
 
 export const QUEUE = 4; // per provider: the running request and three behind it
@@ -178,5 +179,19 @@ export function createPool({ entries, compute, models, now = Date.now }) {
       }
     }
   }
-  return { providers, infer, names: () => entries().map((e) => e.name) };
+  /**
+   * Where the provider of this name answers a private connection, if this user may use it: the same rules as for a request,
+   * and an address that the operator registered for it (`private_url`). Nothing the provider says can change it.
+   */
+  async function permitted(user, name) {
+    const p = current().find(({ entry }) => serverName("provider", entry.executor) === name);
+    // The entry as checked here: the registry may change while the provider is asked, and what is returned is what was checked.
+    const entry = p?.entry;
+    if (!entry?.url || !entry.private_url || entry.suspended || !allowed(user, p)) return null;
+    if (!trusted(user, p, await state(p))) return null;
+    // And still so after the wait: a suspension or a removal during it wins.
+    const now = current().find((q) => q.entry.executor === entry.executor)?.entry;
+    return now && !now.suspended && now.private_url === entry.private_url && now.url === entry.url ? { url: entry.url, private_url: entry.private_url } : null;
+  }
+  return { providers, infer, permitted, names: () => entries().map((e) => e.name) };
 }

@@ -18,6 +18,7 @@ set -euo pipefail
 BASE=${MBONGO_VERIFIER_BASE:-/srv/mbongo-verifier}
 ETC=/etc/mbongo-verifier
 PORT=8780
+PRIVATE_PORT=8782 # the same requests, over TLS: for consumers behind a gateway that cannot read them
 HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 REFERENCE=$REPO/mbongo-chat/environments/llama.cpp-b11669-x86-64-avx2.json
@@ -87,11 +88,11 @@ configure() {
   esac
   cores=$(lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l)
   echo "MBONGO_NETWORK=$*" >"$ETC/verifier.env"
-  BASE=$BASE RPC=$rpc REST=$rest PORT=$PORT ID=$MODEL_ID THREADS=${MODEL_THREADS:-$cores} "$BASE/bin/node" -e '
+  BASE=$BASE RPC=$rpc REST=$rest PORT=$PORT PRIVATE_PORT=$PRIVATE_PORT ID=$MODEL_ID THREADS=${MODEL_THREADS:-$cores} "$BASE/bin/node" -e '
     const e = process.env, b = e.BASE;
     const { model } = JSON.parse(require("fs").readFileSync(`${b}/bin/environment.json`));
     console.log(JSON.stringify({
-      bind: `127.0.0.1:${e.PORT}`, rpc_url: e.RPC, rest_url: e.REST,
+      bind: `127.0.0.1:${e.PORT}`, private_bind: `127.0.0.1:${e.PRIVATE_PORT}`, rpc_url: e.RPC, rest_url: e.REST,
       key_file: `${b}/keys/verifier.key`, callers_file: `${b}/consumers.json`, work_dir: `${b}/work`,
       environments: [{
         environment_file: `${b}/bin/environment.json`, engine_dir: `${b}/engine`, model: `${b}/models/model.gguf`,

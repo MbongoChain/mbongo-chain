@@ -1,5 +1,6 @@
 # Independent verification, end to end, on a disposable machine: an isolated
 # provider, a verifier, and providers that lie, with the real engine and model.
+# Then private requests, through a gateway that must learn nothing.
 name: Independent verification
 
 on:
@@ -8,11 +9,15 @@ on:
     paths: &paths
       - .github/workflows/independent-verification.yml
       - scripts/verification/**
+      - scripts/private/**
       - scripts/provider/**
       - scripts/setup-mvp-inference-runtime.sh
       - crates/mbongo-compute/src/job/**
       - crates/mbongo-compute/src/replay/**
+      - crates/mbongo-compute/src/private_transport.rs
+      - crates/mbongo-compute/src/provider/client.rs
       - crates/mbongo-compute/src/provider/runner.rs
+      - crates/mbongo-compute/src/bin/job_client.rs
       - crates/mbongo-compute/src/bin/mbongo_verifier.rs
       - mbongo-chat/**
   push:

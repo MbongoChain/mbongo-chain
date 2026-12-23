@@ -23,6 +23,7 @@ use crate::data_plane::LocalKey;
 use crate::execution::reference_input_commitment;
 use crate::job::{verify_result, JobSpec, TechnicalLevel};
 use crate::mvp::client::{find_task, random_bytes, submit_task};
+use crate::private_transport::{PrivateEndpoint, PrivateHttp, SendError};
 
 use super::auth::{sign_request, SignedRequest};
 use super::declaration::{Declaration, SignedDeclaration};
@@ -94,7 +95,7 @@ impl JobClientError {
 
 /// A signing client for one provider.
 pub struct ProviderClient {
-    http: reqwest::Client,
+    http: PrivateHttp,
     base: String,
     key: LocalKey,
     recipient: Address,
@@ -126,6 +127,19 @@ fn is_tls_failure(e: &reqwest::Error) -> bool {
     false
 }
 
+/// The same, for a request sent either way.
+fn sent(e: SendError) -> JobClientError {
+    match e {
+        SendError::Http(e) => class(&e),
+        SendError::Handshake | SendError::NotHybrid => JobClientError::TlsRefused,
+        SendError::Unreachable | SendError::Refused(_) => {
+            JobClientError::Unavailable("connection refused or unreachable")
+        }
+        SendError::TimedOut => JobClientError::Unavailable("timed out"),
+        SendError::Failed => JobClientError::Unavailable("request failed"),
+    }
+}
+
 fn class(e: &reqwest::Error) -> JobClientError {
     if is_tls_failure(e) {
         return JobClientError::TlsRefused;
@@ -154,7 +168,7 @@ impl ProviderClient {
             .build()
             .map_err(|_| JobClientError::Unavailable("cannot build HTTP client"))?;
         Ok(Self {
-            http,
+            http: PrivateHttp::plain(http),
             base: base.trim_end_matches('/').to_owned(),
             key,
             recipient,
@@ -194,6 +208,18 @@ impl ProviderClient {
         Self::build(builder, &endpoint.base(), key, endpoint.executor())
     }
 
+    /// A client for a provider behind a gateway that only relays. The channel
+    /// is the one its executor signed for: the gateway cannot read it.
+    pub fn through(endpoint: PrivateEndpoint, key: LocalKey) -> Self {
+        Self {
+            http: endpoint.http,
+            base: endpoint.base,
+            key,
+            recipient: endpoint.address,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -213,11 +239,8 @@ impl ProviderClient {
                 request_id: random_bytes::<16>(),
             },
         );
-        let mut req = self.http.request(method, format!("{}{path}", self.base));
-        for (name, value) in headers {
-            req = req.header(name, value);
-        }
-        let resp = req.body(body).send().await.map_err(|e| class(&e))?;
+        let url = format!("{}{path}", self.base);
+        let resp = self.http.send(method, &url, &headers, body).await.map_err(sent)?;
         Self::checked(resp).await
     }
 
@@ -246,12 +269,8 @@ impl ProviderClient {
 
     /// `GET /v1/capabilities`: claims, not proofs.
     pub async fn capabilities(&self) -> Result<Capabilities, JobClientError> {
-        let resp = self
-            .http
-            .get(format!("{}/v1/capabilities", self.base))
-            .send()
-            .await
-            .map_err(|e| class(&e))?;
+        let url = format!("{}/v1/capabilities", self.base);
+        let resp = self.http.send(Method::GET, &url, &[], Vec::new()).await.map_err(sent)?;
         Self::json(Self::checked(resp).await?).await
     }
 

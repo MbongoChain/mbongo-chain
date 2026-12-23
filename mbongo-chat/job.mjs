@@ -12,8 +12,12 @@ export const SAMPLING = {
 };
 export const LIMITS = { inputBytes: 8192, outputBytes: 16384, schemaBytes: 4096, maxTokens: 512, wallMs: 180_000 };
 
-/** The job spec, in canonical bytes. `model` is { id, sha256 }: what the consumer asks for. With an environment, it can be computed again. */
-export function chatJob(model, p, environment = null) {
+/**
+ * The job spec, in canonical bytes. `model` is { id, sha256 }: what the consumer asks for. With an environment, it can be computed
+ * again. `blind` is random, and nobody reads it: the chain holds the hash of these bytes, and without it a schema or the settings
+ * could be guessed from that hash.
+ */
+export function chatJob(model, p, environment = null, blind = null) {
   return canonical({
     workload: "mbongo-chat",
     runtime: environment ? REPLAYABLE : RUNTIME,
@@ -32,6 +36,7 @@ export function chatJob(model, p, environment = null) {
       top_p_milli: p.topPMilli,
       ...(p.responseSchema && { response_schema: p.responseSchema }),
       ...(environment && { environment, sampling: SAMPLING }),
+      ...(blind && { blind }),
     },
   });
 }
