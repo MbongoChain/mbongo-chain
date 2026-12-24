@@ -15,8 +15,9 @@
 //!    normalization logic, in isolation from the chain. These are mocks by
 //!    construction and prove nothing about hardware.
 //! 3. **Re-signed pairs** under a throwaway test root, for the comparison of
-//!    the VCEK's certified TCB and chip id with the report: everything but
-//!    the field under test is valid. They prove the check, not hardware.
+//!    the VCEK's certified TCB and chip id with the report, and revocation
+//!    lists signed under it: everything but the field under test is valid.
+//!    They prove the check, not hardware. AMD's own lists are captured too.
 //! 4. **Live tests** (`#[ignore]`): run only on a SEV-SNP guest through
 //!    `snp_live_test`; reported as ignored, never as passed, elsewhere.
 //!
@@ -32,9 +33,9 @@ use mbongo_compute::confidential::snp::negative::{
     BindingBlindSnpVerifier, MeasurementBlindSnpVerifier, SignatureBlindSnpVerifier,
 };
 use mbongo_compute::confidential::snp::{
-    check_platform_policy, check_platform_policy_lax, parse_report, report_data_binding,
-    verify_chain_and_signature, SnpEvidence, SnpLaxity, SnpPolicy, SnpProduct, SnpVerifier,
-    TcbMinimum, VcekIdentity, HARDWARE_ATTESTATION_VERSION, SNP_ADAPTER_VERSION,
+    check_platform_policy, check_platform_policy_lax, check_revocation_list, parse_report,
+    report_data_binding, verify_chain_and_signature, SnpEvidence, SnpLaxity, SnpPolicy, SnpProduct,
+    SnpVerifier, TcbMinimum, VcekIdentity, HARDWARE_ATTESTATION_VERSION, SNP_ADAPTER_VERSION,
     SNP_ENVIRONMENT_TYPE, SNP_FORMAT, SNP_REPORT_LEN, SNP_VERIFIER_KIND,
 };
 use mbongo_compute::confidential::{
@@ -52,8 +53,11 @@ use p384::ecdsa::signature::Signer as _;
 use rsa::pkcs8::EncodePublicKey as _;
 use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
 use sev::certs::snp::Verifiable as _;
+use x509_cert::crl::{CertificateList, RevokedCert};
 use x509_cert::der::asn1::{BitString, ObjectIdentifier, OctetString};
 use x509_cert::der::{Decode as _, Encode as _};
+use x509_cert::ext::Extension;
+use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
 
 const FIXTURES: &str = concat!(
@@ -158,13 +162,14 @@ fn trust(allow_measurement: bool) -> TrustPolicy {
 }
 
 /// A policy that the captured report can pass stage 2 under: debug and SMT
-/// allowed (the fixture has both), certificate validity not enforced (the
-/// clock is not wall time). Explicitly **not** production grade.
+/// allowed (the fixture has both), certificate validity not enforced and no
+/// revocation list required (the clock is not wall time). Explicitly **not** production grade.
 fn lenient() -> SnpPolicy {
     let mut p = SnpPolicy::production(SnpProduct::Milan, TcbMinimum::default(), 0);
     p.allow_debug = true;
     p.allow_smt = true;
     p.enforce_certificate_validity = false;
+    p.require_revocation_list = false;
     p
 }
 
@@ -1237,6 +1242,297 @@ fn hw45_hw46_wrapped_hw_id_and_turin_layout_are_read() {
 }
 
 // ── negative controls ─────────────────────────────────────────────────────
+
+// ── AMD's certificate revocation lists ────────────────────────────────────
+//
+// The three lists AMD published, checked against its pinned CA certificates,
+// and lists signed under the test root. Every refusal below differs from an
+// accepted list by the one property under test.
+
+/// 2026-12-24T00:00:00Z: inside the dates of the three captured lists.
+const LIST_NOW: u64 = 1_798_070_400;
+/// The serial number AMD's Genoa list revokes.
+const REVOKED_GENOA_SERIAL: [u8; 3] = [0x02, 0x00, 0x01];
+
+fn amd_list(product: SnpProduct) -> Vec<u8> {
+    read(match product {
+        SnpProduct::Milan => "crl-milan.der",
+        SnpProduct::Genoa => "crl-genoa.der",
+        SnpProduct::Turin => "crl-turin.der",
+    })
+}
+
+/// AMD's pinned ARK and ASK for a product.
+fn amd_ca(product: SnpProduct) -> sev::certs::snp::ca::Chain {
+    use sev::certs::snp::builtin::{genoa, milan, turin};
+    let (ark, ask) = match product {
+        SnpProduct::Milan => (milan::ARK, milan::ASK),
+        SnpProduct::Genoa => (genoa::ARK, genoa::ASK),
+        SnpProduct::Turin => (turin::ARK, turin::ASK),
+    };
+    sev::certs::snp::ca::Chain {
+        ark: sev::certs::snp::Certificate::from_pem(ark).unwrap(),
+        ask: sev::certs::snp::Certificate::from_pem(ask).unwrap(),
+    }
+}
+
+fn check(list: &[u8], ca: &sev::certs::snp::ca::Chain, now: u64) -> Result<(), VerifyError> {
+    check_revocation_list(list, &ca.ark, &ca.ask, now)
+}
+
+fn serial_of(cert: &sev::certs::snp::Certificate) -> SerialNumber {
+    x509_cert::Certificate::from(cert.clone()).tbs_certificate.serial_number
+}
+
+fn entry(serial_number: SerialNumber) -> RevokedCert {
+    RevokedCert {
+        serial_number,
+        revocation_date: CertificateList::from_der(&amd_list(SnpProduct::Milan))
+            .unwrap()
+            .tbs_cert_list
+            .this_update,
+        crl_entry_extensions: None,
+    }
+}
+
+fn critical_extension() -> Extension {
+    Extension {
+        // issuingDistributionPoint: what makes a list partial or indirect.
+        extn_id: ObjectIdentifier::new_unwrap("2.5.29.28"),
+        critical: true,
+        extn_value: OctetString::new([0x30, 0x00]).unwrap(),
+    }
+}
+
+/// Edits AMD's Milan list, then signs it under the test root, whose ARK
+/// carries the same name.
+fn test_list(edit: impl FnOnce(&mut CertificateList)) -> Vec<u8> {
+    let mut list = CertificateList::from_der(&amd_list(SnpProduct::Milan)).unwrap();
+    edit(&mut list);
+    let tbs = list.tbs_cert_list.to_der().unwrap();
+    let signature = test_root().ca_key.sign_with_rng(&mut rsa::rand_core::OsRng, &tbs);
+    list.signature = BitString::from_bytes(&signature.to_vec()).unwrap();
+    list.to_der().unwrap()
+}
+
+/// Acceptance: AMD's own lists are authentic and clear the pinned CA.
+#[test]
+fn hw47_amd_lists_are_authentic_and_clear_the_pinned_ca() {
+    let products = [
+        (SnpProduct::Milan, vec![]),
+        (SnpProduct::Genoa, vec![REVOKED_GENOA_SERIAL]),
+        (SnpProduct::Turin, vec![]),
+    ];
+    for (product, revoked) in products {
+        let list = amd_list(product);
+        let serials: Vec<Vec<u8>> = CertificateList::from_der(&list)
+            .unwrap()
+            .tbs_cert_list
+            .revoked_certificates
+            .unwrap_or_default()
+            .iter()
+            .map(|e| e.serial_number.as_bytes().to_vec())
+            .collect();
+        assert_eq!(serials, revoked, "{product:?}: what AMD revoked");
+        assert_eq!(
+            check(&list, &amd_ca(product), LIST_NOW),
+            Ok(()),
+            "{product:?}"
+        );
+    }
+    // Why a list cannot name a VCEK: they all carry serial number zero.
+    for vcek in [real_vcek(), other_chip_vcek()] {
+        let vcek = sev::certs::snp::Certificate::from_der(&vcek).unwrap();
+        assert_eq!(serial_of(&vcek).as_bytes(), [0]);
+    }
+}
+
+/// Refusal: a revoked CA certificate, on AMD's own list and under the test
+/// root.
+#[test]
+fn hw47_a_revoked_ca_certificate_is_refused_as_revoked() {
+    // AMD's genuine Genoa list, against an ASK carrying the serial it names.
+    // The list check reads the serial alone; the chain check is stage 1.
+    let mut ca = amd_ca(SnpProduct::Genoa);
+    let list = amd_list(SnpProduct::Genoa);
+    assert_eq!(check(&list, &ca, LIST_NOW), Ok(()), "the pinned ASK");
+    let mut old: x509_cert::Certificate = ca.ask.clone().into();
+    old.tbs_certificate.serial_number = SerialNumber::new(&REVOKED_GENOA_SERIAL).unwrap();
+    ca.ask = old.into();
+    assert_eq!(
+        check(&list, &ca, LIST_NOW),
+        Err(VerifyError::CertificateRevoked)
+    );
+
+    let ca = &test_root().ca;
+    let other = || entry(SerialNumber::new(&[0x7F]).unwrap());
+    let naming = |entries: Vec<RevokedCert>| {
+        test_list(|l| l.tbs_cert_list.revoked_certificates = Some(entries))
+    };
+    assert_eq!(
+        check(&naming(vec![other(), other()]), ca, LIST_NOW),
+        Ok(()),
+        "another certificate"
+    );
+    for (name, cert) in [("ASK", &ca.ask), ("ARK", &ca.ark)] {
+        assert_eq!(
+            check(&naming(vec![other(), entry(serial_of(cert))]), ca, LIST_NOW),
+            Err(VerifyError::CertificateRevoked),
+            "{name}"
+        );
+    }
+}
+
+/// The adapter's own stage 2 at wall-clock time, with certificate validity
+/// enforced as in production.
+fn stage2_with_list(
+    list: Option<Vec<u8>>,
+    required: bool,
+    now: u64,
+) -> Result<mbongo_compute::confidential::VerifiedAttestation, VerifyError> {
+    let c = challenge(1, 0xA1, 7);
+    let ev = evidence(bound_copy(&c, &env_key().public()), real_vcek());
+    let mut env = envelope(&ev, &c);
+    env.issued_at = now - 5;
+    env.expires_at = now + 60;
+    let mut policy = lenient();
+    policy.enforce_certificate_validity = true;
+    policy.revocation_list = list;
+    policy.require_revocation_list = required;
+    let report = parse_report(&ev.report).unwrap();
+    let vcek = sev::certs::snp::Certificate::from_der(&ev.vcek_der).unwrap();
+    check_platform_policy(&report, &vcek, &ev, &env, &c, &policy, &trust(true), now)
+}
+
+/// The adapter applies the check with AMD's pinned CA and fails closed.
+#[test]
+fn hw48_the_adapter_fails_closed_without_a_usable_list() {
+    let milan = || Some(amd_list(SnpProduct::Milan));
+    assert!(stage2_with_list(milan(), true, LIST_NOW).is_ok());
+
+    let missing = Err(VerifyError::RevocationListMissing);
+    assert_eq!(stage2_with_list(None, true, LIST_NOW), missing);
+    assert!(stage2_with_list(None, false, LIST_NOW).is_ok());
+
+    // A supplied list is checked even where none is required.
+    for required in [true, false] {
+        for (name, list) in [
+            ("not a list", b"not a list".to_vec()),
+            ("another product's list", amd_list(SnpProduct::Genoa)),
+            ("a list signed by the test root", test_list(|_| {})),
+        ] {
+            assert_eq!(
+                stage2_with_list(Some(list), required, LIST_NOW),
+                Err(VerifyError::RevocationListInvalid),
+                "{name}, required {required}"
+            );
+        }
+        // The list's own dates: 60 days later the VCEK is still valid.
+        assert_eq!(
+            stage2_with_list(milan(), required, LIST_NOW + 60 * 86_400),
+            Err(VerifyError::ExpiredCollateral)
+        );
+    }
+    assert!(
+        stage2_with_list(None, false, LIST_NOW + 60 * 86_400).is_ok(),
+        "nothing but the list is out of date there"
+    );
+    let production = SnpPolicy::production(SnpProduct::Milan, TcbMinimum::default(), 0);
+    assert!(production.require_revocation_list && production.revocation_list.is_none());
+}
+
+/// Each unusable list differs from the accepted one by a single edit made
+/// before signing, or by damage after it.
+#[test]
+fn hw48_a_list_that_is_not_complete_current_and_signed_is_refused() {
+    type Edit = fn(&mut CertificateList);
+    let ca = &test_root().ca;
+    let good = test_list(|_| {});
+    assert_eq!(check(&good, ca, LIST_NOW), Ok(()), "control");
+    // Non-critical extensions are accepted: AMD's lists carry two.
+    let mut noted = critical_extension();
+    noted.critical = false;
+    let noted = test_list(|l| l.tbs_cert_list.crl_extensions.as_mut().unwrap().push(noted));
+    assert_eq!(
+        check(&noted, ca, LIST_NOW),
+        Ok(()),
+        "non-critical extension"
+    );
+
+    let edits: [(&str, Edit); 7] = [
+        ("version 1", |l| {
+            l.tbs_cert_list.version = x509_cert::Version::V1
+        }),
+        ("another issuer", |l| {
+            l.tbs_cert_list.issuer =
+                x509_cert::Certificate::from(test_root().ca.ask.clone()).tbs_certificate.subject;
+        }),
+        ("no end date", |l| l.tbs_cert_list.next_update = None),
+        ("critical list extension", |l| {
+            l.tbs_cert_list.crl_extensions.as_mut().unwrap().push(critical_extension());
+        }),
+        ("critical entry extension", |l| {
+            let mut e = entry(SerialNumber::new(&[0x7F]).unwrap());
+            e.crl_entry_extensions = Some(vec![critical_extension()]);
+            l.tbs_cert_list.revoked_certificates = Some(vec![e]);
+        }),
+        ("another algorithm", |l| {
+            let oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+            l.tbs_cert_list.signature.oid = oid;
+            l.signature_algorithm.oid = oid;
+        }),
+        ("two algorithms", |l| {
+            l.signature_algorithm.parameters = None
+        }),
+    ];
+    for (name, edit) in edits {
+        assert_eq!(
+            check(&test_list(edit), ca, LIST_NOW),
+            Err(VerifyError::RevocationListInvalid),
+            "{name}"
+        );
+    }
+
+    // Damage after signing: the ASK's entry removed from a list naming it.
+    let named = test_list(|l| {
+        l.tbs_cert_list.revoked_certificates = Some(vec![entry(serial_of(&ca.ask))]);
+    });
+    assert_eq!(
+        check(&named, ca, LIST_NOW),
+        Err(VerifyError::CertificateRevoked)
+    );
+    let mut stripped = CertificateList::from_der(&named).unwrap();
+    stripped.tbs_cert_list.revoked_certificates = None;
+    let mut trailing = good.clone();
+    trailing.push(0);
+    for (name, list) in [
+        ("entry removed", stripped.to_der().unwrap()),
+        ("trailing byte", trailing),
+        ("truncated", good[..good.len() - 1].to_vec()),
+        ("empty", Vec::new()),
+    ] {
+        assert_eq!(
+            check(&list, ca, LIST_NOW),
+            Err(VerifyError::RevocationListInvalid),
+            "{name}"
+        );
+    }
+
+    // The dates, to the second.
+    let dates = CertificateList::from_der(&good).unwrap().tbs_cert_list;
+    let from = dates.this_update.to_unix_duration().as_secs();
+    let to = dates.next_update.unwrap().to_unix_duration().as_secs();
+    assert_eq!(check(&good, ca, from), Ok(()));
+    assert_eq!(check(&good, ca, to), Ok(()));
+    assert_eq!(
+        check(&good, ca, from - 1),
+        Err(VerifyError::ExpiredCollateral)
+    );
+    assert_eq!(
+        check(&good, ca, to + 1),
+        Err(VerifyError::ExpiredCollateral)
+    );
+}
 
 #[test]
 fn negative_controls_are_caught() {

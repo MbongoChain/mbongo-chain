@@ -272,19 +272,19 @@ measurement allowlist accepts nothing.
 | VCEK certificate validity | adapter, when `enforce_certificate_validity` | `now` within the VCEK's X.509 `notBefore..notAfter` (`ExpiredCollateral`); requires a wall-clock `now` |
 | ARK/ASK validity | pinned; rotated by a crate update (§11) | — |
 | TCB status | adapter | reported TCB equal to the VCEK's certified TCB; component-wise minimums; AMD publishes TCB updates, the deployment raises `min_tcb` |
-| revocation | adapter + K trust policy | chip denylist; measurement revocation; anchor revocation |
+| CA certificate revocation | adapter, when `require_revocation_list` or a list is supplied | AMD's list for the product, signed by the pinned ARK, current, naming neither the ARK nor the ASK (§11.1); requires a wall-clock `now` |
+| other revocation | adapter + K trust policy | chip denylist; measurement revocation; anchor revocation |
 
-Not enforced (stated): **certificate revocation.** AMD publishes a CRL per
-product (57230 §4.3) and the adapter does not read it, so a certificate AMD
-revoked is still accepted; the deployment can revoke a whole root or deny a
-chip; `reported_tcb` lower than `current_tcb` is
+Not enforced (stated): **revocation of one VCEK**, which AMD's list cannot
+express (§11.1); `reported_tcb` lower than `current_tcb` is
 permitted by AMD and accepted here when both meet the minimum.
 
 ---
 
 ## 11. Collateral and revocation
 
-`VERIFICATION_MODE = OFFLINE`: the verifier needs no network. Roots are
+`VERIFICATION_MODE = OFFLINE`: the verifier makes no network call. The
+deployment supplies one file that ages, AMD's revocation list (§11.1). Roots are
 pinned; the VCEK is part of the evidence and is validated by chain, so a
 stale or forged VCEK fails signature verification rather than a freshness
 check. A deployment that prefers to fetch VCEKs itself from AMD KDS caches
@@ -297,6 +297,42 @@ of a product line. Verifier outage cannot occur offline; the K
 `VerifierUnavailable` and `TrustPolicyMissing` classes still apply when
 the adapter is not registered or the policy is absent, and fail closed
 (K §19).
+
+### 11.1 AMD's certificate revocation list
+
+AMD publishes one list per product, in DER, at
+`https://kdsintf.amd.com/vcek/v1/{product}/crl` (57230 §4.3).
+
+**What it can revoke.** The ARK signs the list, so it speaks for the
+certificates the ARK issued: the ASK, and the ARK itself. It cannot name a
+VCEK. The ASK issues those, and every one carries serial number zero (57230,
+table 9; both captured VCEKs do). Google's verifier applies the list the same
+way and records that AMD does not expect to revoke a VCEK, because TCB numbers
+supersede it
+([`go-sev-guest`, `verify/verify.go`](https://github.com/google/go-sev-guest/blob/main/verify/verify.go)).
+So a leaked chip key is handled by `min_tcb` and the chip denylist, **not** by
+this list, and those only hold because the certified TCB and chip id must match
+the report (§6).
+
+**What is checked** (`check_revocation_list`): one complete DER list, version
+2; RSASSA-PSS with SHA-384 by the pinned ARK; issuer equal to the ARK's
+subject; an end date; no critical extension on the list or an entry, since the
+adapter processes none and those mark a partial, delta or indirect list; `now`
+within the list's dates; then neither the ASK's nor the ARK's serial listed.
+
+**Who supplies it.** The deployment, in `SnpPolicy::revocation_list`. It is
+never read from the evidence: whoever runs the guest could otherwise present an
+older list that is still in date. A production policy refuses all evidence
+while there is none, and once the one it has expires. The adapter does not
+fetch or refresh it; the lists captured on 2026-12-24 run for 46 days. A
+revocation AMD publishes meanwhile is seen only when the deployment replaces its
+copy, so the refresh interval is the exposure, and nothing here warns before a
+list expires.
+
+**What AMD's lists contained on 2026-12-24.** Milan (number 14) and Turin
+(number 10): nothing. Genoa (number 13): serial `020001`, revoked 2022-10-31,
+the day the pinned Genoa ASK (serial `020002`) was issued. That it was an
+earlier Genoa ASK is an inference from those serials and dates.
 
 ---
 
@@ -312,7 +348,8 @@ required:
    chip id against the report (§6), report version,
    `REPORT_DATA` binding (§7), chip denylist, VMPL, debug, migration, SMT,
    TCB and guest SVN minimums, measurement allowlist and revocation,
-   report window, certificate validity, then normalization (§13). Pure;
+   report window, certificate validity, certificate revocation (§11.1), then
+   normalization (§13). Pure;
    takes `now` explicitly.
 
 Vendor-specific parsing lives entirely here (HW29). Neither J nor the
@@ -324,7 +361,7 @@ signature-blind negative control is caught (§16.2).
 
 ### 12.1 Failure taxonomy
 
-K's `VerifyError` classes, with seven added for hardware backends
+K's `VerifyError` classes, with ten added for hardware backends
 (additive; no existing class or rule changed):
 
 | Class | Raised when |
@@ -343,7 +380,10 @@ K's `VerifyError` classes, with seven added for hardware backends
 | `SecurityVersionTooLow` | a TCB component or the guest SVN below the minimum |
 | `MeasurementNotAllowed` / `MeasurementRevoked` | allowlist |
 | `EvidenceNotYetValid` / `EvidenceExpired` | report window |
-| `ExpiredCollateral` | VCEK outside its validity, when enforced |
+| `ExpiredCollateral` | VCEK outside its validity, when enforced; revocation list outside its dates |
+| `CertificateRevoked` | AMD's list names the ASK or the ARK |
+| `RevocationListMissing` | the policy requires a list and the deployment supplied none |
+| `RevocationListInvalid` | the list does not parse, is not signed by the pinned ARK, or fails another check of §11.1 |
 | `VerifierUnavailable` / `TrustPolicyMissing` | K, unchanged |
 | `VendorServiceUnavailable` | reserved for online backends; never raised here |
 
@@ -431,6 +471,14 @@ the same evidence is accepted once the comparison under test is skipped. The
 adapter itself refuses that root (`UntrustedRoot`). The Turin layout (8-byte
 `hwID`, `fmcSPL`) is tested on a constructed certificate only.
 
+AMD's three real revocation lists are authentic under the pinned ARKs and clear
+the pinned ASKs (HW47). AMD's real Genoa list refuses an ASK carrying the serial
+it names; that ASK is the pinned one with its serial changed. The other refusals
+use lists **signed under the test root**, each one edit away from an accepted
+list. Through the adapter itself, whose CA is fixed, the tests reach the missing,
+invalid and expired cases (HW48); they cannot reach `CertificateRevoked`, because
+AMD has revoked neither pinned certificate.
+
 Binding, normalization and J integration (HW03–HW07, HW16, HW17, HW20,
 HW21) are proven on an **unsigned copy** of the same report whose
 `REPORT_DATA` is set to a Mbongo binding: stage-2 logic in isolation,
@@ -483,7 +531,7 @@ action the maintainer must take. **How to run it:** an SNP guest (GCP
 `DCasv5`/`ECasv5`, or bare-metal EPYC), Linux with `/dev/sev-guest`, then
 `cargo run -p mbongo-compute --bin snp_live_test -- --print-report` to
 learn the measurement and TCB, then the gated run with `--measurement`,
-`--min-tcb` and `--out`, then the ignored test with
+`--min-tcb`, `--crl` (§11.1) and `--out`, then the ignored test with
 `MBONGO_SNP_LIVE_RESULT` set. Record platform, firmware/TCB, kernel and
 crate versions in #144 with the result file.
 
@@ -496,7 +544,7 @@ container (§16.4 records the result).
 
 | Item | Value |
 |---|---|
-| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 24 passed, 1 ignored (the live test) |
+| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 28 passed, 1 ignored (the live test) |
 | live SEV-SNP run | **not performed** (§16.3) |
 | Linux type-check of `snp_live_test` | `cargo check` and `cargo clippy -D warnings` of the crate with the Linux-only module compiled, in a `rust:1.94-bookworm` container: clean (2026-09-08) |
 
@@ -536,7 +584,8 @@ certificates are public. Nothing here reaches the chain (HW22, HW23).
   than consumed — fail-closed — but durable replay protection across
   restarts is not provided. `PRODUCTION_AUTHORITY_DURABILITY_GAP = YES`;
   follow-up "Persistent Confidential Authority State" (§23).
-- **No certificate revocation list.** See §10.
+- **The revocation list is refreshed by the deployment**, not by the adapter,
+  and covers the CA certificates only (§11.1).
 - **`SIGNING_KEY` is not read.** Only the VCEK chain is pinned, so a report
   signed by a VLEK fails the chain; the field must be checked before VLEK is
   supported.
@@ -629,10 +678,12 @@ in §4's "does not protect against" list.
 | HW44 | a skipped hardware job is never reported as a pass | DEFINED_BY_THIS_GATE (§16.3) |
 | HW45 | the TCB certified in the VCEK equals the reported TCB | §6 ★ |
 | HW46 | the chip certified in the VCEK equals the reported chip id | §6 ★ |
+| HW47 | evidence chaining through a CA certificate AMD revoked is refused | §11.1 ★ |
+| HW48 | without a current revocation list signed by the pinned root, a production policy accepts nothing | §11.1 ★ |
 
 ★ = exercised by the `hardware_attestation` group on captured or
 stage-2 evidence. Conflicts with existing authority: **none**; K's error
-taxonomy gained seven classes additively.
+taxonomy gained ten classes additively.
 
 ---
 
