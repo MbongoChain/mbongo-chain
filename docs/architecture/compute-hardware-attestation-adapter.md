@@ -173,9 +173,11 @@ attestation report  ──signed by──▶  VCEK (per chip, per TCB)
   is never trusted by presence: VCEK → ASK → ARK is verified by the crate,
   then the report's signature by the VCEK. A VCEK of another chip chains
   correctly and fails the report signature (HW10).
-- **The certificate must describe the report it signs.** AMD derives a VCEK
-  per chip and per reported TCB and states both in certificate extensions
-  (AMD 57230 rev. 1.05, §3.1). The adapter requires the certified TCB to
+- **The certificate must describe the report it signs.** A VCEK is
+  issued for one chip at one TCB, and the certificate states both (AMD 57230
+  rev. 1.05, §3.1 and §4.1); the TCB it is derived from is the report's
+  `REPORTED_TCB` (read from the `sev` crate's field description; the
+  firmware ABI, 56860, was not re-read). The adapter requires the certified TCB to
   equal `REPORTED_TCB`, every component, and the certified `hwID` to equal
   `CHIP_ID` (`CertificateTcbMismatch`, `CertificateChipMismatch`). The crate
   checks signatures only. Without this, a key extracted from a chip at an
@@ -494,7 +496,7 @@ container (§16.4 records the result).
 
 | Item | Value |
 |---|---|
-| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 18 passed, 1 ignored (the live test) |
+| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 24 passed, 1 ignored (the live test) |
 | live SEV-SNP run | **not performed** (§16.3) |
 | Linux type-check of `snp_live_test` | `cargo check` and `cargo clippy -D warnings` of the crate with the Linux-only module compiled, in a `rust:1.94-bookworm` container: clean (2026-09-08) |
 
