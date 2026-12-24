@@ -447,8 +447,18 @@ jobs:
 
       - name: Live SEV-SNP end-to-end
         run: |
-          cargo run -p mbongo-compute --bin snp_live_test --locked -- \n            --product "${MBONGO_SNP_PRODUCT:-milan}" \n            --measurement "$MBONGO_SNP_MEASUREMENT" \n            --min-tcb "$MBONGO_SNP_MIN_TCB" \n            --out "$RUNNER_TEMP/snp-live-result.txt"
-          MBONGO_SNP_LIVE_RESULT="$RUNNER_TEMP/snp-live-result.txt" \n            cargo test -p mbongo-compute --test hardware_attestation --locked -- --ignored
+          product="${MBONGO_SNP_PRODUCT:-milan}"
+          # AMD's current revocation list; its signature is checked by the verifier.
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/crl.der" \
+            "https://kdsintf.amd.com/vcek/v1/${product^}/crl"
+          cargo run -p mbongo-compute --bin snp_live_test --locked -- \
+            --product "$product" \
+            --measurement "$MBONGO_SNP_MEASUREMENT" \
+            --min-tcb "$MBONGO_SNP_MIN_TCB" \
+            --crl "$RUNNER_TEMP/crl.der" \
+            --out "$RUNNER_TEMP/snp-live-result.txt"
+          MBONGO_SNP_LIVE_RESULT="$RUNNER_TEMP/snp-live-result.txt" \
+            cargo test -p mbongo-compute --test hardware_attestation --locked -- --ignored
         env:
           MBONGO_SNP_PRODUCT: ${{ vars.MBONGO_SNP_PRODUCT }}
           MBONGO_SNP_MEASUREMENT: ${{ vars.MBONGO_SNP_MEASUREMENT }}

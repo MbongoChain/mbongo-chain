@@ -18,8 +18,12 @@
 //! ```text
 //! snp_live_test --print-report                      # step 1: learn measurement and TCB
 //! snp_live_test --product milan --measurement <hex48> \
-//!     --min-tcb 2,0,5,68 --out result.txt           # step 2: the gated run
+//!     --min-tcb 2,0,5,68 --crl crl.der \
+//!     --out result.txt                              # step 2: the gated run
 //! ```
+//! `--crl` is AMD's current revocation list for the product, DER
+//! (`https://kdsintf.amd.com/vcek/v1/{Milan|Genoa|Turin}/crl`); without it
+//! the strict policy refuses the evidence.
 //! `--vcek <der>` supplies the VCEK when the extended report carries none
 //! (fetch it from AMD KDS for the chip and TCB the report names).
 
@@ -74,6 +78,7 @@ mod linux {
         measurement: Option<[u8; 48]>,
         min_tcb: TcbMinimum,
         vcek: Option<Vec<u8>>,
+        crl: Option<Vec<u8>>,
         out: Option<String>,
     }
 
@@ -84,6 +89,7 @@ mod linux {
             measurement: None,
             min_tcb: TcbMinimum::default(),
             vcek: None,
+            crl: None,
             out: None,
         };
         let mut it = std::env::args().skip(1);
@@ -121,6 +127,7 @@ mod linux {
                 "--vcek" => {
                     a.vcek = Some(std::fs::read(it.next().expect("path")).expect("vcek file"))
                 }
+                "--crl" => a.crl = Some(std::fs::read(it.next().expect("path")).expect("crl file")),
                 "--out" => a.out = it.next(),
                 other => panic!("unknown argument {other}"),
             }
@@ -262,7 +269,8 @@ mod linux {
             challenge_ttl_secs: 120,
             release_ttl_secs: 120,
         };
-        let policy = SnpPolicy::production(args.product, args.min_tcb, 0);
+        let mut policy = SnpPolicy::production(args.product, args.min_tcb, 0);
+        policy.revocation_list.clone_from(&args.crl);
         let mut authority =
             ReleaseAuthority::new(Arc::clone(&clock), IdSource::new(seed("authority")), trust);
         authority.register_verifier(Box::new(SnpVerifier::new(policy)));
@@ -306,7 +314,9 @@ mod linux {
         say!("MEASUREMENT={}", hex::encode(parsed.measurement));
         say!("CHIP_ID_PREFIX={}", hex::encode(&parsed.chip_id[..16]));
         if args.print_report {
-            println!("RESULT=REPORT_PRINTED (pass --measurement and --min-tcb for the gated run)");
+            println!(
+                "RESULT=REPORT_PRINTED (pass --measurement, --min-tcb and --crl for the gated run)"
+            );
             return 0;
         }
         let vcek = args.vcek.clone().or_else(|| {

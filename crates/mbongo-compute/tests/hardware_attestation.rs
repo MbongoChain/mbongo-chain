@@ -1,7 +1,7 @@
 //! Mbongo Compute Hardware Attestation: the named test group for
 //! `hardware-attestation-v1` / `snp-adapter-v1`.
 //!
-//! Three layers, kept apart on purpose:
+//! Four layers, kept apart on purpose:
 //!
 //! 1. **Captured real evidence** (`test-vectors/attestation/snp/`): a real
 //!    AMD EPYC Milan report and its VCEK, published by Google under
@@ -14,7 +14,11 @@
 //!    `REPORT_DATA` is set to a Mbongo binding: binding, platform policy and
 //!    normalization logic, in isolation from the chain. These are mocks by
 //!    construction and prove nothing about hardware.
-//! 3. **Live tests** (`#[ignore]`): run only on a SEV-SNP guest through
+//! 3. **Re-signed pairs** under a throwaway test root, for the comparison of
+//!    the VCEK's certified TCB and chip id with the report, and revocation
+//!    lists signed under it: everything but the field under test is valid.
+//!    They prove the check, not hardware. AMD's own lists are captured too.
+//! 4. **Live tests** (`#[ignore]`): run only on a SEV-SNP guest through
 //!    `snp_live_test`; reported as ignored, never as passed, elsewhere.
 //!
 //! Negative-control verifiers (signature-, binding- and measurement-blind)
@@ -29,9 +33,10 @@ use mbongo_compute::confidential::snp::negative::{
     BindingBlindSnpVerifier, MeasurementBlindSnpVerifier, SignatureBlindSnpVerifier,
 };
 use mbongo_compute::confidential::snp::{
-    check_platform_policy, parse_report, report_data_binding, verify_chain_and_signature,
-    SnpEvidence, SnpPolicy, SnpProduct, SnpVerifier, TcbMinimum, HARDWARE_ATTESTATION_VERSION,
-    SNP_ADAPTER_VERSION, SNP_ENVIRONMENT_TYPE, SNP_FORMAT, SNP_REPORT_LEN, SNP_VERIFIER_KIND,
+    check_platform_policy, check_platform_policy_lax, check_revocation_list, parse_report,
+    report_data_binding, verify_chain_and_signature, SnpEvidence, SnpLaxity, SnpPolicy, SnpProduct,
+    SnpVerifier, TcbMinimum, VcekIdentity, HARDWARE_ATTESTATION_VERSION, SNP_ADAPTER_VERSION,
+    SNP_ENVIRONMENT_TYPE, SNP_FORMAT, SNP_REPORT_LEN, SNP_VERIFIER_KIND,
 };
 use mbongo_compute::confidential::{
     seal_input, to_policy_evidence, unwrap_key, wrap_key, AttestationChallenge,
@@ -44,6 +49,16 @@ use mbongo_compute::policy::{
     SessionFacts, Source, TaskFacts, Value,
 };
 use mbongo_core::Address;
+use p384::ecdsa::signature::Signer as _;
+use rsa::pkcs8::EncodePublicKey as _;
+use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
+use sev::certs::snp::Verifiable as _;
+use x509_cert::crl::{CertificateList, RevokedCert};
+use x509_cert::der::asn1::{BitString, ObjectIdentifier, OctetString};
+use x509_cert::der::{Decode as _, Encode as _};
+use x509_cert::ext::Extension;
+use x509_cert::serial_number::SerialNumber;
+use x509_cert::spki::SubjectPublicKeyInfoOwned;
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -147,13 +162,14 @@ fn trust(allow_measurement: bool) -> TrustPolicy {
 }
 
 /// A policy that the captured report can pass stage 2 under: debug and SMT
-/// allowed (the fixture has both), certificate validity not enforced (the
-/// clock is not wall time). Explicitly **not** production grade.
+/// allowed (the fixture has both), certificate validity not enforced and no
+/// revocation list required (the clock is not wall time). Explicitly **not** production grade.
 fn lenient() -> SnpPolicy {
     let mut p = SnpPolicy::production(SnpProduct::Milan, TcbMinimum::default(), 0);
     p.allow_debug = true;
     p.allow_smt = true;
     p.enforce_certificate_validity = false;
+    p.require_revocation_list = false;
     p
 }
 
@@ -819,7 +835,704 @@ fn hw23_reference_verifier_and_confidential_auth_v1_are_unchanged() {
     assert_eq!(report.cases.len(), 30);
 }
 
+// ── the VCEK's certified identity against the report ─────────────────────
+//
+// Two genuine Milan pairs, and pairs signed under a throwaway test root. The
+// genuine ones cannot show a refusal in isolation: any edit to a report
+// breaks AMD's signature first. The test root re-signs the edited evidence,
+// so its chain, its signature and its binding are all valid and only the
+// comparison under test can refuse. The root exists in this file alone; the
+// adapter refuses it.
+
+/// Byte offset of `CURRENT_TCB`.
+const CURRENT_TCB_OFFSET: usize = 0x38;
+/// Byte offset of `REPORTED_TCB`.
+const REPORTED_TCB_OFFSET: usize = 0x180;
+/// Byte offset of `CHIP_ID`.
+const CHIP_ID_OFFSET: usize = 0x1A0;
+
+const OID_STRUCT_VERSION: &str = "1.3.6.1.4.1.3704.1.1";
+const OID_BL_SPL: &str = "1.3.6.1.4.1.3704.1.3.1";
+const OID_TEE_SPL: &str = "1.3.6.1.4.1.3704.1.3.2";
+const OID_SNP_SPL: &str = "1.3.6.1.4.1.3704.1.3.3";
+const OID_SPL_4: &str = "1.3.6.1.4.1.3704.1.3.4";
+const OID_UCODE_SPL: &str = "1.3.6.1.4.1.3704.1.3.8";
+const OID_FMC_SPL: &str = "1.3.6.1.4.1.3704.1.3.9";
+const OID_HW_ID: &str = "1.3.6.1.4.1.3704.1.4";
+
+/// The report of the `virtee/sev` pair; its VCEK is [`other_chip_vcek`].
+fn virtee_report() -> Vec<u8> {
+    let r = read("milan-virtee-sev/attestation-report.bin");
+    assert_eq!(r.len(), SNP_REPORT_LEN);
+    r
+}
+
+/// Keys and CA certificates that exist for one test process. The RSA key is
+/// small because it protects nothing and is generated in a debug build; it
+/// serves as both ARK and ASK.
+struct TestRoot {
+    ca: sev::certs::snp::ca::Chain,
+    ca_key: rsa::pss::SigningKey<sha2::Sha384>,
+    vcek_key: p384::ecdsa::SigningKey,
+}
+
+fn sign_certificate(
+    mut cert: x509_cert::Certificate,
+    key: &rsa::pss::SigningKey<sha2::Sha384>,
+) -> x509_cert::Certificate {
+    let tbs = cert.tbs_certificate.to_der().unwrap();
+    let signature = key.sign_with_rng(&mut rsa::rand_core::OsRng, &tbs);
+    cert.signature = BitString::from_bytes(&signature.to_vec()).unwrap();
+    cert
+}
+
+fn test_root() -> &'static TestRoot {
+    static ROOT: std::sync::OnceLock<TestRoot> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap();
+        let spki = private.to_public_key().to_public_key_der().unwrap();
+        let ca_key = rsa::pss::SigningKey::<sha2::Sha384>::new(private);
+        // The real CA certificates with the test key in place of AMD's.
+        let ca_certificate = |pem: &[u8]| -> sev::certs::snp::Certificate {
+            let mut cert: x509_cert::Certificate =
+                sev::certs::snp::Certificate::from_pem(pem).unwrap().into();
+            cert.tbs_certificate.subject_public_key_info =
+                SubjectPublicKeyInfoOwned::from_der(spki.as_bytes()).unwrap();
+            sign_certificate(cert, &ca_key).into()
+        };
+        TestRoot {
+            ca: sev::certs::snp::ca::Chain {
+                ark: ca_certificate(sev::certs::snp::builtin::milan::ARK),
+                ask: ca_certificate(sev::certs::snp::builtin::milan::ASK),
+            },
+            ca_key,
+            vcek_key: p384::ecdsa::SigningKey::from_slice(&[0x07; 48]).unwrap(),
+        }
+    })
+}
+
+/// Edits the real VCEK, puts the test key in it and signs it under the test
+/// root.
+fn test_vcek(edit: impl FnOnce(&mut x509_cert::Certificate)) -> Vec<u8> {
+    let root = test_root();
+    let mut cert = x509_cert::Certificate::from_der(&real_vcek()).unwrap();
+    edit(&mut cert);
+    let point = root.vcek_key.verifying_key().to_encoded_point(false);
+    cert.tbs_certificate.subject_public_key_info.subject_public_key =
+        BitString::from_bytes(point.as_bytes()).unwrap();
+    sign_certificate(cert, &root.ca_key).to_der().unwrap()
+}
+
+/// Binds the real report to `c`, edits it and signs it with the test key.
+fn test_report(c: &AttestationChallenge, edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut report = bound_copy(c, &env_key().public());
+    edit(&mut report);
+    let signature: p384::ecdsa::Signature = test_root().vcek_key.sign(&report[..SIGNATURE_OFFSET]);
+    let mut rs = signature.to_bytes();
+    let (r, s) = rs.split_at_mut(48);
+    // The ABI stores each half little-endian in a zero-padded 72-byte field.
+    for (half, offset) in [(r, SIGNATURE_OFFSET), (s, SIGNATURE_OFFSET + 72)] {
+        half.reverse();
+        report[offset..offset + 48].copy_from_slice(half);
+        report[offset + 48..offset + 72].fill(0);
+    }
+    report
+}
+
+/// Index of the one extension with this OID.
+fn extension_index(cert: &x509_cert::Certificate, oid: &str) -> usize {
+    let oid = ObjectIdentifier::new_unwrap(oid);
+    let extensions = cert.tbs_certificate.extensions.as_ref().unwrap();
+    let found: Vec<usize> =
+        (0..extensions.len()).filter(|i| extensions[*i].extn_id == oid).collect();
+    assert_eq!(found.len(), 1, "exactly one {oid}");
+    found[0]
+}
+
+fn set_extension(cert: &mut x509_cert::Certificate, oid: &str, value: &[u8]) {
+    let i = extension_index(cert, oid);
+    cert.tbs_certificate.extensions.as_mut().unwrap()[i].extn_value =
+        OctetString::new(value).unwrap();
+}
+
+fn set_integer(cert: &mut x509_cert::Certificate, oid: &str, value: u8) {
+    set_extension(cert, oid, &value.to_der().unwrap());
+}
+
+/// Both stages under the test root: the crate's own chain and signature
+/// check, then the adapter's production stage 2 with `laxity`. The first two
+/// must pass, so an error can only come from stage 2.
+fn verify_under_test_root(
+    ev: &SnpEvidence,
+    c: &AttestationChallenge,
+    policy: &SnpPolicy,
+    laxity: SnpLaxity,
+) -> Result<mbongo_compute::confidential::VerifiedAttestation, VerifyError> {
+    let report = parse_report(&ev.report).unwrap();
+    let chain = sev::certs::snp::Chain {
+        ca: test_root().ca.clone(),
+        vek: sev::certs::snp::Certificate::from_der(&ev.vcek_der).unwrap(),
+    };
+    (&chain).verify().expect("the test chain is valid");
+    (&chain, &report).verify().expect("the test VCEK signed this report");
+    check_platform_policy_lax(
+        &report,
+        &chain.vek,
+        ev,
+        &envelope(ev, c),
+        c,
+        policy,
+        &trust(true),
+        NOW,
+        laxity,
+    )
+}
+
+const TCB_BLIND: SnpLaxity = SnpLaxity {
+    skip_certified_tcb: true,
+    ..SnpLaxity::STRICT
+};
+const CHIP_BLIND: SnpLaxity = SnpLaxity {
+    skip_certified_chip: true,
+    ..SnpLaxity::STRICT
+};
+
+/// Acceptance case 1: the reference pairs are accepted.
+#[test]
+fn hw45_hw46_reference_pairs_are_accepted() {
+    let c = challenge(1, 0xA1, 7);
+    for (name, report, vcek, tcb) in [
+        ("go-sev-guest", real_report(), real_vcek(), (2, 0, 5, 68)),
+        (
+            "virtee/sev",
+            virtee_report(),
+            other_chip_vcek(),
+            (3, 0, 8, 115),
+        ),
+    ] {
+        let ev = evidence(report, vcek);
+        let mut t = trust(false);
+        let parsed = parse_report(&ev.report).unwrap();
+        t.measurement.allowed.insert(*blake3::hash(&parsed.measurement).as_bytes());
+        // Untouched AMD bytes against the pinned AMD root.
+        let (report, vcek) = verify_chain_and_signature(&ev, &t).expect(name);
+        let certified = VcekIdentity::from_certificate(&vcek, SnpProduct::Milan).expect(name);
+        assert_eq!(
+            (
+                certified.tcb.bootloader,
+                certified.tcb.tee,
+                certified.tcb.snp,
+                certified.tcb.microcode
+            ),
+            tcb,
+            "{name}"
+        );
+        assert_eq!(certified.tcb, report.reported_tcb, "{name}");
+        assert_eq!(certified.hw_id, report.chip_id, "{name}");
+        // The whole adapter: a captured report answers no Mbongo challenge,
+        // so the binding is the one check left out, and the only one that
+        // refuses when it is put back.
+        let env = envelope(&ev, &c);
+        BindingBlindSnpVerifier::new(lenient()).verify(&env, &c, &t, NOW).expect(name);
+        assert_eq!(
+            SnpVerifier::new(lenient()).verify(&env, &c, &t, NOW),
+            Err(VerifyError::ChallengeMismatch),
+            "{name}"
+        );
+    }
+    // The same pair, bound and re-signed under the test root: nothing is left
+    // out. This is the baseline the refusals below depart from by one field.
+    let ev = evidence(test_report(&c, |_| {}), test_vcek(|_| {}));
+    verify_under_test_root(&ev, &c, &lenient(), SnpLaxity::STRICT).expect("baseline");
+}
+
+/// Acceptance case 2: a TCB mismatch is refused, for that reason.
+#[test]
+fn hw45_tcb_mismatch_is_refused_as_a_tcb_mismatch() {
+    let c = challenge(1, 0xA1, 7);
+    // Each component alone, on the certificate side.
+    for (name, oid, value) in [
+        ("bootloader", OID_BL_SPL, 1),
+        ("tee", OID_TEE_SPL, 1),
+        ("snp", OID_SNP_SPL, 4),
+        ("microcode", OID_UCODE_SPL, 67),
+        ("microcode above 127", OID_UCODE_SPL, 200),
+    ] {
+        let ev = evidence(
+            test_report(&c, |_| {}),
+            test_vcek(|cert| set_integer(cert, oid, value)),
+        );
+        assert_eq!(
+            verify_under_test_root(&ev, &c, &lenient(), SnpLaxity::STRICT),
+            Err(VerifyError::CertificateTcbMismatch),
+            "{name}"
+        );
+        assert!(
+            verify_under_test_root(&ev, &c, &lenient(), TCB_BLIND).is_ok(),
+            "{name}: the TCB comparison is the only check that refuses"
+        );
+    }
+    // What the check is for: a key certified at microcode 68 signs a report
+    // claiming 115, under a policy that requires 115. Without the comparison
+    // the minimum is satisfied by a claim.
+    let forged = evidence(
+        test_report(&c, |r| {
+            r[REPORTED_TCB_OFFSET + 7] = 115;
+            r[CURRENT_TCB_OFFSET + 7] = 115;
+        }),
+        test_vcek(|_| {}),
+    );
+    let mut patched = lenient();
+    patched.min_tcb.microcode = 115;
+    assert_eq!(
+        verify_under_test_root(&forged, &c, &patched, SnpLaxity::STRICT),
+        Err(VerifyError::CertificateTcbMismatch)
+    );
+    assert!(verify_under_test_root(&forged, &c, &patched, TCB_BLIND).is_ok());
+}
+
+/// Acceptance case 3: a chip id mismatch is refused, for that reason.
+#[test]
+fn hw46_chip_id_mismatch_is_refused_as_a_chip_mismatch() {
+    let c = challenge(1, 0xA1, 7);
+    let real_chip = parse_report(&real_report()).unwrap().chip_id;
+    let mut last_bit = real_chip;
+    last_bit[63] ^= 1;
+    let other_chip = parse_report(&virtee_report()).unwrap().chip_id;
+    for (name, chip) in [("one bit", last_bit), ("another chip", other_chip)] {
+        let ev = evidence(
+            test_report(&c, |_| {}),
+            test_vcek(|cert| set_extension(cert, OID_HW_ID, &chip)),
+        );
+        assert_eq!(
+            verify_under_test_root(&ev, &c, &lenient(), SnpLaxity::STRICT),
+            Err(VerifyError::CertificateChipMismatch),
+            "{name}"
+        );
+        assert!(
+            verify_under_test_root(&ev, &c, &lenient(), CHIP_BLIND).is_ok(),
+            "{name}: the chip comparison is the only check that refuses"
+        );
+    }
+    // What the check is for: a revoked chip's key signs a report that names
+    // another chip. Without the comparison the denylist reads a claim.
+    let forged = evidence(
+        test_report(&c, |r| {
+            r[CHIP_ID_OFFSET..CHIP_ID_OFFSET + 64].copy_from_slice(&other_chip);
+        }),
+        test_vcek(|_| {}),
+    );
+    let mut denylist = lenient();
+    denylist.revoked_chips.insert(real_chip);
+    assert_eq!(
+        verify_under_test_root(&forged, &c, &denylist, SnpLaxity::STRICT),
+        Err(VerifyError::CertificateChipMismatch)
+    );
+    assert!(verify_under_test_root(&forged, &c, &denylist, CHIP_BLIND).is_ok());
+}
+
+#[test]
+fn hw45_hw46_the_test_root_is_refused_by_the_adapter() {
+    let c = challenge(1, 0xA1, 7);
+    let ev = evidence(test_report(&c, |_| {}), test_vcek(|_| {}));
+    assert_eq!(
+        SnpVerifier::new(lenient()).verify(&envelope(&ev, &c), &c, &trust(true), NOW),
+        Err(VerifyError::UntrustedRoot)
+    );
+}
+
+#[test]
+fn hw45_hw46_a_vcek_without_a_readable_identity_is_malformed() {
+    type Edit = fn(&mut x509_cert::Certificate);
+    fn remove(cert: &mut x509_cert::Certificate, oid: &str) {
+        let i = extension_index(cert, oid);
+        cert.tbs_certificate.extensions.as_mut().unwrap().remove(i);
+    }
+    fn repeat(cert: &mut x509_cert::Certificate, oid: &str) {
+        let i = extension_index(cert, oid);
+        let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+        let copy = extensions[i].clone();
+        extensions.push(copy);
+    }
+    let c = challenge(1, 0xA1, 7);
+    let cases: [(&str, Edit); 12] = [
+        ("no extensions", |x| x.tbs_certificate.extensions = None),
+        ("no structVersion", |x| remove(x, OID_STRUCT_VERSION)),
+        ("no component", |x| remove(x, OID_UCODE_SPL)),
+        ("no hwID", |x| remove(x, OID_HW_ID)),
+        ("repeated component", |x| repeat(x, OID_UCODE_SPL)),
+        ("repeated hwID", |x| repeat(x, OID_HW_ID)),
+        ("Turin structVersion", |x| {
+            set_integer(x, OID_STRUCT_VERSION, 1);
+        }),
+        ("component not an INTEGER", |x| {
+            set_extension(x, OID_UCODE_SPL, &[0x04, 0x01, 68]);
+        }),
+        ("component above 255", |x| {
+            set_extension(x, OID_UCODE_SPL, &[0x02, 0x02, 0x01, 0x44]);
+        }),
+        ("trailing byte after a component", |x| {
+            set_extension(x, OID_UCODE_SPL, &[0x02, 0x01, 68, 0]);
+        }),
+        ("placeholder not zero", |x| set_integer(x, OID_SPL_4, 1)),
+        ("hwID of 63 bytes", |x| {
+            set_extension(x, OID_HW_ID, &[0x3A; 63]);
+        }),
+    ];
+    for (name, edit) in cases {
+        let ev = evidence(test_report(&c, |_| {}), test_vcek(edit));
+        // Refused even when neither comparison is made.
+        for laxity in [
+            SnpLaxity::STRICT,
+            SnpLaxity {
+                skip_certified_tcb: true,
+                ..CHIP_BLIND
+            },
+        ] {
+            assert_eq!(
+                verify_under_test_root(&ev, &c, &lenient(), laxity),
+                Err(VerifyError::Malformed),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// The formats the Milan pairs do not exercise. Built from the published
+/// tables, not from captured evidence.
+#[test]
+fn hw45_hw46_wrapped_hw_id_and_turin_layout_are_read() {
+    let parse = |der: Vec<u8>, product| {
+        let cert = sev::certs::snp::Certificate::from_der(&der).unwrap();
+        VcekIdentity::from_certificate(&cert, product)
+    };
+    let plain = parse(real_vcek(), SnpProduct::Milan).unwrap();
+    let wrapped = test_vcek(|cert| {
+        let der = OctetString::new(plain.hw_id.clone()).unwrap().to_der().unwrap();
+        set_extension(cert, OID_HW_ID, &der);
+    });
+    assert_eq!(parse(wrapped, SnpProduct::Milan), Ok(plain));
+
+    let turin = test_vcek(|cert| {
+        set_integer(cert, OID_STRUCT_VERSION, 1);
+        set_integer(cert, OID_BL_SPL, 2);
+        set_extension(cert, OID_HW_ID, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Table 11 has no spl_4 and adds fmcSPL.
+        let i = extension_index(cert, OID_SPL_4);
+        cert.tbs_certificate.extensions.as_mut().unwrap()[i].extn_id =
+            ObjectIdentifier::new_unwrap(OID_FMC_SPL);
+        set_integer(cert, OID_FMC_SPL, 9);
+    });
+    assert_eq!(
+        parse(turin.clone(), SnpProduct::Milan),
+        Err(VerifyError::Malformed)
+    );
+    let identity = parse(turin, SnpProduct::Turin).unwrap();
+    assert_eq!(identity.tcb.fmc, Some(9));
+    assert_eq!(identity.tcb.bootloader, 2);
+    let mut chip = [0u8; 64];
+    chip[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(identity.is_chip(&chip));
+    chip[63] = 1;
+    assert!(
+        !identity.is_chip(&chip),
+        "the rest of the field must be zero"
+    );
+    assert!(!identity.is_chip(&[0; 64]), "a masked chip id is no chip");
+}
+
 // ── negative controls ─────────────────────────────────────────────────────
+
+// ── AMD's certificate revocation lists ────────────────────────────────────
+//
+// The three lists AMD published, checked against its pinned CA certificates,
+// and lists signed under the test root. Every refusal below differs from an
+// accepted list by the one property under test.
+
+/// 2026-12-24T00:00:00Z: inside the dates of the three captured lists.
+const LIST_NOW: u64 = 1_798_070_400;
+/// The serial number AMD's Genoa list revokes.
+const REVOKED_GENOA_SERIAL: [u8; 3] = [0x02, 0x00, 0x01];
+
+fn amd_list(product: SnpProduct) -> Vec<u8> {
+    read(match product {
+        SnpProduct::Milan => "crl-milan.der",
+        SnpProduct::Genoa => "crl-genoa.der",
+        SnpProduct::Turin => "crl-turin.der",
+    })
+}
+
+/// AMD's pinned ARK and ASK for a product.
+fn amd_ca(product: SnpProduct) -> sev::certs::snp::ca::Chain {
+    use sev::certs::snp::builtin::{genoa, milan, turin};
+    let (ark, ask) = match product {
+        SnpProduct::Milan => (milan::ARK, milan::ASK),
+        SnpProduct::Genoa => (genoa::ARK, genoa::ASK),
+        SnpProduct::Turin => (turin::ARK, turin::ASK),
+    };
+    sev::certs::snp::ca::Chain {
+        ark: sev::certs::snp::Certificate::from_pem(ark).unwrap(),
+        ask: sev::certs::snp::Certificate::from_pem(ask).unwrap(),
+    }
+}
+
+fn check(list: &[u8], ca: &sev::certs::snp::ca::Chain, now: u64) -> Result<(), VerifyError> {
+    check_revocation_list(list, &ca.ark, &ca.ask, now)
+}
+
+fn serial_of(cert: &sev::certs::snp::Certificate) -> SerialNumber {
+    x509_cert::Certificate::from(cert.clone()).tbs_certificate.serial_number
+}
+
+fn entry(serial_number: SerialNumber) -> RevokedCert {
+    RevokedCert {
+        serial_number,
+        revocation_date: CertificateList::from_der(&amd_list(SnpProduct::Milan))
+            .unwrap()
+            .tbs_cert_list
+            .this_update,
+        crl_entry_extensions: None,
+    }
+}
+
+fn critical_extension() -> Extension {
+    Extension {
+        // issuingDistributionPoint: what makes a list partial or indirect.
+        extn_id: ObjectIdentifier::new_unwrap("2.5.29.28"),
+        critical: true,
+        extn_value: OctetString::new([0x30, 0x00]).unwrap(),
+    }
+}
+
+/// Edits AMD's Milan list, then signs it under the test root, whose ARK
+/// carries the same name.
+fn test_list(edit: impl FnOnce(&mut CertificateList)) -> Vec<u8> {
+    let mut list = CertificateList::from_der(&amd_list(SnpProduct::Milan)).unwrap();
+    edit(&mut list);
+    let tbs = list.tbs_cert_list.to_der().unwrap();
+    let signature = test_root().ca_key.sign_with_rng(&mut rsa::rand_core::OsRng, &tbs);
+    list.signature = BitString::from_bytes(&signature.to_vec()).unwrap();
+    list.to_der().unwrap()
+}
+
+/// Acceptance: AMD's own lists are authentic and clear the pinned CA.
+#[test]
+fn hw47_amd_lists_are_authentic_and_clear_the_pinned_ca() {
+    let products = [
+        (SnpProduct::Milan, vec![]),
+        (SnpProduct::Genoa, vec![REVOKED_GENOA_SERIAL]),
+        (SnpProduct::Turin, vec![]),
+    ];
+    for (product, revoked) in products {
+        let list = amd_list(product);
+        let serials: Vec<Vec<u8>> = CertificateList::from_der(&list)
+            .unwrap()
+            .tbs_cert_list
+            .revoked_certificates
+            .unwrap_or_default()
+            .iter()
+            .map(|e| e.serial_number.as_bytes().to_vec())
+            .collect();
+        assert_eq!(serials, revoked, "{product:?}: what AMD revoked");
+        assert_eq!(
+            check(&list, &amd_ca(product), LIST_NOW),
+            Ok(()),
+            "{product:?}"
+        );
+    }
+    // Why a list cannot name a VCEK: they all carry serial number zero.
+    for vcek in [real_vcek(), other_chip_vcek()] {
+        let vcek = sev::certs::snp::Certificate::from_der(&vcek).unwrap();
+        assert_eq!(serial_of(&vcek).as_bytes(), [0]);
+    }
+}
+
+/// Refusal: a revoked CA certificate, on AMD's own list and under the test
+/// root.
+#[test]
+fn hw47_a_revoked_ca_certificate_is_refused_as_revoked() {
+    // AMD's genuine Genoa list, against an ASK carrying the serial it names.
+    // The list check reads the serial alone; the chain check is stage 1.
+    let mut ca = amd_ca(SnpProduct::Genoa);
+    let list = amd_list(SnpProduct::Genoa);
+    assert_eq!(check(&list, &ca, LIST_NOW), Ok(()), "the pinned ASK");
+    let mut old: x509_cert::Certificate = ca.ask.clone().into();
+    old.tbs_certificate.serial_number = SerialNumber::new(&REVOKED_GENOA_SERIAL).unwrap();
+    ca.ask = old.into();
+    assert_eq!(
+        check(&list, &ca, LIST_NOW),
+        Err(VerifyError::CertificateRevoked)
+    );
+
+    let ca = &test_root().ca;
+    let other = || entry(SerialNumber::new(&[0x7F]).unwrap());
+    let naming = |entries: Vec<RevokedCert>| {
+        test_list(|l| l.tbs_cert_list.revoked_certificates = Some(entries))
+    };
+    assert_eq!(
+        check(&naming(vec![other(), other()]), ca, LIST_NOW),
+        Ok(()),
+        "another certificate"
+    );
+    for (name, cert) in [("ASK", &ca.ask), ("ARK", &ca.ark)] {
+        assert_eq!(
+            check(&naming(vec![other(), entry(serial_of(cert))]), ca, LIST_NOW),
+            Err(VerifyError::CertificateRevoked),
+            "{name}"
+        );
+    }
+}
+
+/// The adapter's own stage 2 at wall-clock time, with certificate validity
+/// enforced as in production.
+fn stage2_with_list(
+    list: Option<Vec<u8>>,
+    required: bool,
+    now: u64,
+) -> Result<mbongo_compute::confidential::VerifiedAttestation, VerifyError> {
+    let c = challenge(1, 0xA1, 7);
+    let ev = evidence(bound_copy(&c, &env_key().public()), real_vcek());
+    let mut env = envelope(&ev, &c);
+    env.issued_at = now - 5;
+    env.expires_at = now + 60;
+    let mut policy = lenient();
+    policy.enforce_certificate_validity = true;
+    policy.revocation_list = list;
+    policy.require_revocation_list = required;
+    let report = parse_report(&ev.report).unwrap();
+    let vcek = sev::certs::snp::Certificate::from_der(&ev.vcek_der).unwrap();
+    check_platform_policy(&report, &vcek, &ev, &env, &c, &policy, &trust(true), now)
+}
+
+/// The adapter applies the check with AMD's pinned CA and fails closed.
+#[test]
+fn hw48_the_adapter_fails_closed_without_a_usable_list() {
+    let milan = || Some(amd_list(SnpProduct::Milan));
+    assert!(stage2_with_list(milan(), true, LIST_NOW).is_ok());
+
+    let missing = Err(VerifyError::RevocationListMissing);
+    assert_eq!(stage2_with_list(None, true, LIST_NOW), missing);
+    assert!(stage2_with_list(None, false, LIST_NOW).is_ok());
+
+    // A supplied list is checked even where none is required.
+    for required in [true, false] {
+        for (name, list) in [
+            ("not a list", b"not a list".to_vec()),
+            ("another product's list", amd_list(SnpProduct::Genoa)),
+            ("a list signed by the test root", test_list(|_| {})),
+        ] {
+            assert_eq!(
+                stage2_with_list(Some(list), required, LIST_NOW),
+                Err(VerifyError::RevocationListInvalid),
+                "{name}, required {required}"
+            );
+        }
+        // The list's own dates: 60 days later the VCEK is still valid.
+        assert_eq!(
+            stage2_with_list(milan(), required, LIST_NOW + 60 * 86_400),
+            Err(VerifyError::ExpiredCollateral)
+        );
+    }
+    assert!(
+        stage2_with_list(None, false, LIST_NOW + 60 * 86_400).is_ok(),
+        "nothing but the list is out of date there"
+    );
+    let production = SnpPolicy::production(SnpProduct::Milan, TcbMinimum::default(), 0);
+    assert!(production.require_revocation_list && production.revocation_list.is_none());
+}
+
+/// Each unusable list differs from the accepted one by a single edit made
+/// before signing, or by damage after it.
+#[test]
+fn hw48_a_list_that_is_not_complete_current_and_signed_is_refused() {
+    type Edit = fn(&mut CertificateList);
+    let ca = &test_root().ca;
+    let good = test_list(|_| {});
+    assert_eq!(check(&good, ca, LIST_NOW), Ok(()), "control");
+    // Non-critical extensions are accepted: AMD's lists carry two.
+    let mut noted = critical_extension();
+    noted.critical = false;
+    let noted = test_list(|l| l.tbs_cert_list.crl_extensions.as_mut().unwrap().push(noted));
+    assert_eq!(
+        check(&noted, ca, LIST_NOW),
+        Ok(()),
+        "non-critical extension"
+    );
+
+    let edits: [(&str, Edit); 7] = [
+        ("version 1", |l| {
+            l.tbs_cert_list.version = x509_cert::Version::V1
+        }),
+        ("another issuer", |l| {
+            l.tbs_cert_list.issuer =
+                x509_cert::Certificate::from(test_root().ca.ask.clone()).tbs_certificate.subject;
+        }),
+        ("no end date", |l| l.tbs_cert_list.next_update = None),
+        ("critical list extension", |l| {
+            l.tbs_cert_list.crl_extensions.as_mut().unwrap().push(critical_extension());
+        }),
+        ("critical entry extension", |l| {
+            let mut e = entry(SerialNumber::new(&[0x7F]).unwrap());
+            e.crl_entry_extensions = Some(vec![critical_extension()]);
+            l.tbs_cert_list.revoked_certificates = Some(vec![e]);
+        }),
+        ("another algorithm", |l| {
+            let oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+            l.tbs_cert_list.signature.oid = oid;
+            l.signature_algorithm.oid = oid;
+        }),
+        ("two algorithms", |l| {
+            l.signature_algorithm.parameters = None
+        }),
+    ];
+    for (name, edit) in edits {
+        assert_eq!(
+            check(&test_list(edit), ca, LIST_NOW),
+            Err(VerifyError::RevocationListInvalid),
+            "{name}"
+        );
+    }
+
+    // Damage after signing: the ASK's entry removed from a list naming it.
+    let named = test_list(|l| {
+        l.tbs_cert_list.revoked_certificates = Some(vec![entry(serial_of(&ca.ask))]);
+    });
+    assert_eq!(
+        check(&named, ca, LIST_NOW),
+        Err(VerifyError::CertificateRevoked)
+    );
+    let mut stripped = CertificateList::from_der(&named).unwrap();
+    stripped.tbs_cert_list.revoked_certificates = None;
+    let mut trailing = good.clone();
+    trailing.push(0);
+    for (name, list) in [
+        ("entry removed", stripped.to_der().unwrap()),
+        ("trailing byte", trailing),
+        ("truncated", good[..good.len() - 1].to_vec()),
+        ("empty", Vec::new()),
+    ] {
+        assert_eq!(
+            check(&list, ca, LIST_NOW),
+            Err(VerifyError::RevocationListInvalid),
+            "{name}"
+        );
+    }
+
+    // The dates, to the second.
+    let dates = CertificateList::from_der(&good).unwrap().tbs_cert_list;
+    let from = dates.this_update.to_unix_duration().as_secs();
+    let to = dates.next_update.unwrap().to_unix_duration().as_secs();
+    assert_eq!(check(&good, ca, from), Ok(()));
+    assert_eq!(check(&good, ca, to), Ok(()));
+    assert_eq!(
+        check(&good, ca, from - 1),
+        Err(VerifyError::ExpiredCollateral)
+    );
+    assert_eq!(
+        check(&good, ca, to + 1),
+        Err(VerifyError::ExpiredCollateral)
+    );
+}
 
 #[test]
 fn negative_controls_are_caught() {
@@ -864,7 +1577,7 @@ fn negative_controls_are_caught() {
     );
 }
 
-// ── layer 3: live hardware (ignored unless run on an SEV-SNP guest) ───────
+// ── layer 4: live hardware (ignored unless run on an SEV-SNP guest) ───────
 
 /// Runs only on a SEV-SNP guest: `cargo test -p mbongo-compute --test
 /// hardware_attestation -- --ignored`. Reads the results file written by

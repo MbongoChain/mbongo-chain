@@ -432,6 +432,27 @@ pub enum VerifyError {
     /// deployment revocation list.
     #[error("platform revoked")]
     RevokedPlatform,
+    /// Hardware adapters: the TCB certified for the key that signed the
+    /// evidence is not the TCB the evidence reports.
+    #[error("certified TCB does not match the reported TCB")]
+    CertificateTcbMismatch,
+    /// Hardware adapters: the chip certified for the key that signed the
+    /// evidence is not the chip the evidence names.
+    #[error("certified chip does not match the reported chip")]
+    CertificateChipMismatch,
+    /// Hardware adapters: the vendor revoked a certificate the evidence
+    /// chains through.
+    #[error("certificate revoked by its issuer")]
+    CertificateRevoked,
+    /// Hardware adapters: the policy requires the vendor's certificate
+    /// revocation list and the deployment supplied none.
+    #[error("certificate revocation list missing")]
+    RevocationListMissing,
+    /// Hardware adapters: the supplied revocation list is not a complete
+    /// list signed by the pinned root, or carries something the adapter does
+    /// not process.
+    #[error("certificate revocation list invalid")]
+    RevocationListInvalid,
     /// Hardware adapters that depend on a vendor service: it did not answer.
     /// The reference and SNP adapters never raise it.
     #[error("vendor verification service unavailable")]

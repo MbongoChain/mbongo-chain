@@ -36,6 +36,10 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 # ARK/ASK roots. The guest ioctl path compiles only on Linux.
 sev = { version = "8.0.0", default-features = false, features = ["snp", "crypto_nossl"] }
 x509-cert = "0.2.5"
+# Checks the RSA-PSS signature on AMD's certificate revocation lists, which
+# `sev` does for certificates only. Public-key operations; the version is the
+# one `sev` already brings, so no new crate enters the workspace.
+rsa = "0.9"
 sha2 = { workspace = true }
 
 # Error handling
@@ -116,5 +120,9 @@ name = "mbongo-mvp"
 path = "src/bin/mbongo_mvp.rs"
 
 [dev-dependencies]
+# Re-signs SEV-SNP evidence and revocation lists under a test root. Both are in
+# the lock through `sev`; no new crate enters the workspace.
+p384 = "0.13"
+rsa = { version = "0.9", features = ["getrandom"] }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
