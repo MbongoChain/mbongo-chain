@@ -138,6 +138,25 @@ Asked for by the maintainer before this document merges.
 
 **Followers behind one address share its 4 pending places.** Two of them that connect at the same instant can be refused for a moment, as `not_delivered`, and succeed on the next attempt. Operators who place followers behind one address should know it.
 
+### 5.2 Pacing refusals: a prototype, not accepted (#359)
+
+Added on 2026-12-25 for the maintainer's decision. It is not part of what was accepted on 2026-12-11.
+
+The rate limits bound the connections that are let in. Nothing bounded the ones refused, and refusing is where the
+producer's CPU goes under a flood: 84 to 88 % of the samples at 24 sources are in the accept loop **[measured]**,
+[#359](https://github.com/MbongoChain/mbongo-chain/issues/359).
+
+| Question | Answer |
+|---|---|
+| **Where the limit acts** | In the accept loop, after `accept`, when the rate or the pending places refuse a connection |
+| **What it saves on that connection** | **Nothing.** The kernel has done the TCP handshake, and the listener has accepted, registered and must close it |
+| **What it saves after it** | After 32 refusals the loop stops accepting for 5 ms. The connections that follow stay in the kernel's queue: no `accept4`, no `epoll_ctl`, no `close`. A host that opens again only when it is closed also comes back less often. Once the queue is full (`net.core.somaxconn`, 4,096 on current Linux), the kernel drops the rest |
+| **The bound** | At most 6,400 refusals a second, whatever arrives |
+| **What it does not touch** | Open connections, admission, the list and its 250 ms reading. No limit in total or per source is raised |
+| **What it can cost** | A follower that connects during a flood waits in the same queue, about a second when it is full, of the 2 s that it allows for a connection. A host that opens connections without waiting for their end fills that queue at a lower rate than before |
+
+A rule per source in the firewall (measure E) is still what stops a flood before it reaches the producer's process.
+
 ## 6. How a legitimate follower gets through when the pending stage is full
 
 1. **It is usually not asking.** A connected follower uses its open connections (C). Handshake saturation does not

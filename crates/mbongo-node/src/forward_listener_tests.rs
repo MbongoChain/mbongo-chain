@@ -1269,6 +1269,101 @@ async fn new_connections_are_limited_by_rate() {
     assert_eq!(s.producer.submissions(), 20);
 }
 
+/// Limits that refuse every connection after `admitted` of them, and pause for
+/// `pause` after 5 refusals.
+#[cfg(not(target_os = "macos"))]
+fn paced(admitted: u32, pause: Duration) -> Limits {
+    let mut limits = Limits {
+        refusals: 5,
+        refusal_pause: pause,
+        ..Limits::default()
+    };
+    (limits.rate.global_burst, limits.rate.global_per_second) = (admitted, 0);
+    limits
+}
+
+/// How long the listener takes to close each of these connections, in order.
+#[cfg(not(target_os = "macos"))]
+async fn closed_after(held: Vec<TcpStream>, since: tokio::time::Instant) -> Vec<Duration> {
+    let mut times = Vec::new();
+    for mut stream in held {
+        let mut byte = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await;
+        assert!(
+            matches!(end, Ok(Ok(0) | Err(_))),
+            "it was not closed: {end:?}"
+        );
+        times.push(since.elapsed());
+    }
+    times
+}
+
+/// #359. The rate refuses, and refusing is paced: after 5 refusals the
+/// listener accepts nothing until the pause has passed.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn refusals_by_the_rate_are_paced() {
+    let pause = Duration::from_millis(400);
+    let s = setup(&["follower-a"], paced(0, pause)).await;
+    let since = tokio::time::Instant::now();
+    let times = closed_after(idle("127.0.0.2", s.address, 11).await, since).await;
+    assert_eq!(times.len(), 11);
+    assert!(
+        times[4] < pause,
+        "the first five are refused at once: {times:?}"
+    );
+    assert!(
+        times[5] >= pause,
+        "the sixth waits for one pause: {times:?}"
+    );
+    assert!(times[10] >= pause * 2, "the eleventh, for two: {times:?}");
+}
+
+/// #359. The same when it is a source's pending places that are full.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn refusals_for_want_of_a_place_are_paced() {
+    let pause = Duration::from_millis(400);
+    let mut limits = paced(1_000, pause);
+    (limits.hello, limits.handshake) = (Duration::from_secs(30), Duration::from_secs(30));
+    let s = setup(&["follower-a"], limits).await;
+    let since = tokio::time::Instant::now();
+    let mut held = idle("127.0.0.2", s.address, limits.pending_per_source + 6).await;
+    let refused = held.split_off(limits.pending_per_source);
+    let times = closed_after(refused, since).await;
+    assert_eq!(times.len(), 6);
+    assert!(
+        times[4] < pause,
+        "the first five are refused at once: {times:?}"
+    );
+    assert!(
+        times[5] >= pause,
+        "the sixth waits for one pause: {times:?}"
+    );
+}
+
+/// #359. During a pause a connected follower forwards as before, and one that
+/// connects waits for its end and is then let in: it is not refused.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_pause_delays_a_new_follower_and_spares_a_connected_one() {
+    let pause = Duration::from_millis(900);
+    let s = setup(&["follower-a", "follower-b"], paced(1_000, pause)).await;
+    let connected = s.follower("follower-a");
+    admitted(&connected, &transfer(1, 0)).await;
+    // Four places, then the five refusals that start a pause.
+    let mut held = idle("127.0.0.2", s.address, 9).await;
+    let since = tokio::time::Instant::now();
+    let times = closed_after(held.split_off(4), since).await;
+    assert_eq!(times.len(), 5);
+    admitted(&connected, &transfer(1, 1)).await;
+    assert!(since.elapsed() < pause / 2, "{:?}", since.elapsed());
+    admitted(&s.follower("follower-b"), &transfer(1, 2)).await;
+    let waited = since.elapsed();
+    assert!(waited >= pause / 2, "it did not wait: {waited:?}");
+    assert_eq!(s.producer.submissions(), 3);
+}
+
 /// One certificate used from many places shares one limit, and is told that
 /// nothing was admitted.
 #[tokio::test]
