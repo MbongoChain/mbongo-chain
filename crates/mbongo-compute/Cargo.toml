@@ -116,5 +116,9 @@ name = "mbongo-mvp"
 path = "src/bin/mbongo_mvp.rs"
 
 [dev-dependencies]
+# Re-signs SEV-SNP evidence under a test root. Both are in the lock through
+# `sev`; no new crate enters the workspace.
+p384 = "0.13"
+rsa = { version = "0.9", features = ["getrandom"] }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
