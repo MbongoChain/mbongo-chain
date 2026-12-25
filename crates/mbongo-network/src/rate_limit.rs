@@ -562,7 +562,7 @@ mod tests {
 
     /// Distinct sources admitted at `now`, one after another, until one is not.
     fn admitted_at(l: &mut RateLimiter, first: u32, now: Instant) -> usize {
-        (first..)
+        (first..first + 1_000)
             .take_while(|ip| l.try_admit(IpAddr::V4(Ipv4Addr::from(*ip)), now).is_ok())
             .count()
     }
