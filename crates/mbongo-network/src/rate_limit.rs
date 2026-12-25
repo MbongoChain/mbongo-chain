@@ -102,16 +102,16 @@ impl Bucket {
     }
 
     /// Adds what has accrued since the last update, up to the capacity. A
-    /// clock reading earlier than the last one adds nothing.
+    /// clock reading earlier than the last one adds nothing. Time is credited
+    /// in whole milliseconds, and the rest of one is kept for the next call:
+    /// calls closer together than that would otherwise never add anything.
     pub(crate) fn refill(&mut self, per_second: u32, burst: u32, now: Instant) {
         let elapsed = now.saturating_duration_since(self.updated);
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let earned = millis.saturating_mul(u64::from(per_second));
         let capacity = u64::from(burst) * MILLI;
         self.tokens = self.tokens.saturating_add(earned).min(capacity);
-        if now > self.updated {
-            self.updated = now;
-        }
+        self.updated += Duration::from_millis(millis);
     }
 
     fn has_one(&self) -> bool {
