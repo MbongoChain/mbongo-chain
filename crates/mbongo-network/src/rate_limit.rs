@@ -102,16 +102,16 @@ impl Bucket {
     }
 
     /// Adds what has accrued since the last update, up to the capacity. A
-    /// clock reading earlier than the last one adds nothing.
+    /// clock reading earlier than the last one adds nothing. Time is credited
+    /// in whole milliseconds, and the rest of one is kept for the next call:
+    /// calls closer together than that would otherwise never add anything.
     pub(crate) fn refill(&mut self, per_second: u32, burst: u32, now: Instant) {
         let elapsed = now.saturating_duration_since(self.updated);
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let earned = millis.saturating_mul(u64::from(per_second));
         let capacity = u64::from(burst) * MILLI;
         self.tokens = self.tokens.saturating_add(earned).min(capacity);
-        if now > self.updated {
-            self.updated = now;
-        }
+        self.updated += Duration::from_millis(millis);
     }
 
     fn has_one(&self) -> bool {
@@ -558,6 +558,73 @@ mod tests {
         assert!(fast.try_admit(ip, far).is_ok());
         assert!(fast.try_admit(ip, far).is_ok());
         assert!(fast.try_admit(ip, far).is_err(), "capped at the burst");
+    }
+
+    /// Distinct sources admitted at `now`, one after another, until one is not.
+    fn admitted_at(l: &mut RateLimiter, first: u32, now: Instant) -> usize {
+        (first..first + 1_000)
+            .take_while(|ip| l.try_admit(IpAddr::V4(Ipv4Addr::from(*ip)), now).is_ok())
+            .count()
+    }
+
+    /// A limiter at 256 per second with an empty global bucket, and a source
+    /// that has spent the only token it will ever have: its attempts show the
+    /// limiter the time and take nothing.
+    fn exhausted(t0: Instant) -> (RateLimiter, IpAddr) {
+        let mut l = RateLimiter::new(config((256, 64), (0, 1), 10_000), t0);
+        let spent = v4(192, 0, 2, 1);
+        assert_eq!(l.try_admit(spent, t0), Ok(()));
+        assert_eq!(admitted_at(&mut l, 0x0a00_0000, t0), 63);
+        (l, spent)
+    }
+
+    #[test]
+    fn time_counts_the_same_however_finely_it_is_read() {
+        let t0 = Instant::now();
+        let total = Duration::from_millis(125);
+        let (mut once, spent) = exhausted(t0);
+        assert!(once.try_admit(spent, t0 + total).is_err());
+        assert_eq!(
+            admitted_at(&mut once, 0x0b00_0000, t0 + total),
+            32,
+            "256 per second for 125 ms, read once"
+        );
+        for step in [33, 250, 999].map(Duration::from_micros) {
+            let (mut often, spent) = exhausted(t0);
+            let mut at = Duration::ZERO;
+            while at < total {
+                at = (at + step).min(total);
+                assert!(often.try_admit(spent, t0 + at).is_err());
+            }
+            assert_eq!(often.stats().admitted, 64, "the readings took nothing");
+            assert_eq!(
+                admitted_at(&mut often, 0x0b00_0000, t0 + total),
+                32,
+                "256 per second for 125 ms, read every {step:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_instant_earns_once_however_often_it_is_read() {
+        let t0 = Instant::now();
+        let (mut l, spent) = exhausted(t0);
+        // 15 ms are 3.84 tokens; the 700 us that follow earn nothing yet.
+        let now = t0 + Duration::from_micros(15_700);
+        for _ in 0..10_000 {
+            assert!(l.try_admit(spent, now).is_err());
+        }
+        assert_eq!(admitted_at(&mut l, 0x0b00_0000, now), 3);
+    }
+
+    #[test]
+    fn a_long_idle_time_fills_the_bucket_and_no_more() {
+        let t0 = Instant::now();
+        let (mut l, spent) = exhausted(t0);
+        assert!(l.try_admit(spent, t0 + Duration::from_micros(700)).is_err());
+        let later = t0 + secs(3600) + Duration::from_micros(300);
+        assert_eq!(admitted_at(&mut l, 0x0b00_0000, later), 64);
+        assert_eq!(admitted_at(&mut l, 0x0c00_0000, later), 0);
     }
 
     /// The swarm calls the behaviour through `&mut`, so attempts are already
