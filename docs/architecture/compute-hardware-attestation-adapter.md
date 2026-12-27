@@ -173,6 +173,17 @@ attestation report  ──signed by──▶  VCEK (per chip, per TCB)
   is never trusted by presence: VCEK → ASK → ARK is verified by the crate,
   then the report's signature by the VCEK. A VCEK of another chip chains
   correctly and fails the report signature (HW10).
+- **The certificate must describe the report it signs.** A VCEK is
+  issued for one chip at one TCB, and the certificate states both (AMD 57230
+  rev. 1.05, §3.1 and §4.1); the TCB it is derived from is the report's
+  `REPORTED_TCB` (read from the `sev` crate's field description; the
+  firmware ABI, 56860, was not re-read). The adapter requires the certified TCB to
+  equal `REPORTED_TCB`, every component, and the certified `hwID` to equal
+  `CHIP_ID` (`CertificateTcbMismatch`, `CertificateChipMismatch`). The crate
+  checks signatures only. Without this, a key extracted from a chip at an
+  old, vulnerable TCB could sign a report claiming a current TCB or another
+  chip, and the TCB minimum and the chip denylist would read that claim. A
+  host that masks `CHIP_ID` (all zeros) is therefore refused.
 - No self-declared root id, string label or provider-controlled
   certificate participates in trust (HW2, HW9).
 
@@ -234,7 +245,7 @@ protected — which is why the claim in §20 depends on the live run.
 | platform info `SMT_ENABLED` | — | refused unless `allow_smt` (`PlatformStateUnacceptable`) |
 | VMPL | — | ≤ `max_vmpl` (`PlatformStateUnacceptable`) |
 | report version | — | ≥ `min_report_version` (`PlatformStateUnacceptable`) |
-| chip id | — | not in `revoked_chips` (`RevokedPlatform`) |
+| chip id | — | equals the VCEK's `hwID` (`CertificateChipMismatch`); not in `revoked_chips` (`RevokedPlatform`) |
 | `environment_type` | `amd-sev-snp-guest` | abstract; no vendor name is a policy key (P13, J §18) |
 
 Meaningful vendor state is not flattened into one boolean: debug,
@@ -260,11 +271,13 @@ measurement allowlist accepts nothing.
 | report window | adapter | the envelope's `issued_at ≤ now ≤ expires_at`, with `expires_at` capped at `issued_at + max_report_validity_secs`; the report itself carries no time |
 | VCEK certificate validity | adapter, when `enforce_certificate_validity` | `now` within the VCEK's X.509 `notBefore..notAfter` (`ExpiredCollateral`); requires a wall-clock `now` |
 | ARK/ASK validity | pinned; rotated by a crate update (§11) | — |
-| TCB status | adapter | component-wise minimums; AMD publishes TCB updates, the deployment raises `min_tcb` |
+| TCB status | adapter | reported TCB equal to the VCEK's certified TCB; component-wise minimums; AMD publishes TCB updates, the deployment raises `min_tcb` |
 | revocation | adapter + K trust policy | chip denylist; measurement revocation; anchor revocation |
 
-Not enforced (stated): AMD publishes no VCEK CRL; "revocation" of a chip
-is a deployment denylist; `reported_tcb` lower than `current_tcb` is
+Not enforced (stated): **certificate revocation.** AMD publishes a CRL per
+product (57230 §4.3) and the adapter does not read it, so a certificate AMD
+revoked is still accepted; the deployment can revoke a whole root or deny a
+chip; `reported_tcb` lower than `current_tcb` is
 permitted by AMD and accepted here when both meet the minimum.
 
 ---
@@ -295,7 +308,8 @@ required:
 1. **`verify_chain_and_signature`** — anchor resolution and digest match
    (§6), report parse (exact length), VCEK parse, VCEK → ASK → ARK, report
    signature by the VCEK. Establishes genuineness only.
-2. **`check_platform_policy`** — product matches policy, report version,
+2. **`check_platform_policy`** — product matches policy, certified TCB and
+   chip id against the report (§6), report version,
    `REPORT_DATA` binding (§7), chip denylist, VMPL, debug, migration, SMT,
    TCB and guest SVN minimums, measurement allowlist and revocation,
    report window, certificate validity, then normalization (§13). Pure;
@@ -310,16 +324,18 @@ signature-blind negative control is caught (§16.2).
 
 ### 12.1 Failure taxonomy
 
-K's `VerifyError` classes, with five added for hardware backends
+K's `VerifyError` classes, with seven added for hardware backends
 (additive; no existing class or rule changed):
 
 | Class | Raised when |
 |---|---|
 | `UnknownFormat` | not `amd-sev-snp-report:v1` |
-| `Malformed` | payload, report length or VCEK DER does not parse |
+| `Malformed` | payload, report length or VCEK DER does not parse; an AMD extension of the VCEK is missing, repeated or not in the published format |
 | `UntrustedRoot` | no anchor for the product, digest mismatch, chain failure, product mislabelled |
 | `RevokedRoot` | anchor revoked |
 | `BadSignature` | the VCEK does not sign the report (tamper, other chip) |
+| `CertificateTcbMismatch` | a TCB component certified in the VCEK ≠ `REPORTED_TCB` |
+| `CertificateChipMismatch` | the VCEK's `hwID` ≠ `CHIP_ID`, including a masked one |
 | `ChallengeMismatch` | `REPORT_DATA` ≠ the binding for this challenge and environment key (covers session, executor, task, purpose, nonce and key substitution) |
 | `RevokedPlatform` | chip id on the denylist |
 | `PlatformStateUnacceptable` | migration allowed, SMT enabled, VMPL too high, report version too old, against policy |
@@ -391,7 +407,7 @@ data, the recipient or the release binding fails (K tests; HW20, HW21).
 
 `test-vectors/attestation/snp/` holds a real Milan report (1,184 bytes)
 with its VCEK, captured by Google and published in `go-sev-guest` under
-Apache-2.0, plus a second Milan VCEK from `virtee/sev`. Provenance and
+Apache-2.0, plus a second Milan pair from `virtee/sev`. Provenance and
 digests are in its README. Against them the `hardware_attestation` test
 group proves, on this repository's own verifier:
 
@@ -407,6 +423,14 @@ group proves, on this repository's own verifier:
 | component-wise TCB and guest SVN minimums | HW12 |
 | report window, cap, not-yet-valid, VCEK validity against a clock outside and inside its window | HW14 |
 
+The certified TCB and chip id match the report on both real pairs (HW45,
+HW46). The refusals are proven on pairs **re-signed under a test root** made
+for the run, because any edit to real evidence breaks AMD's signature first:
+the chain, the signature and the binding are valid, one field differs, and
+the same evidence is accepted once the comparison under test is skipped. The
+adapter itself refuses that root (`UntrustedRoot`). The Turin layout (8-byte
+`hwID`, `fmcSPL`) is tested on a constructed certificate only.
+
 Binding, normalization and J integration (HW03–HW07, HW16, HW17, HW20,
 HW21) are proven on an **unsigned copy** of the same report whose
 `REPORT_DATA` is set to a Mbongo binding: stage-2 logic in isolation,
@@ -417,7 +441,9 @@ mocks by construction, proving nothing about hardware.
 Three deliberately unsafe adapters — signature-blind, binding-blind,
 measurement-blind — each accept an input the strict adapter rejects
 (`BadSignature`, `ChallengeMismatch`, `MeasurementNotAllowed`); the group
-asserts it. They exist only in tests and are never registered.
+asserts it. They exist only in tests and are never registered. The two
+identity comparisons have their own controls (`SnpLaxity`), applied to the
+re-signed pairs of §16.1.
 
 ### 16.3 What has not been run: the live guest
 
@@ -470,7 +496,7 @@ container (§16.4 records the result).
 
 | Item | Value |
 |---|---|
-| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 18 passed, 1 ignored (the live test) |
+| captured-evidence group | `cargo test -p mbongo-compute --test hardware_attestation`: 24 passed, 1 ignored (the live test) |
 | live SEV-SNP run | **not performed** (§16.3) |
 | Linux type-check of `snp_live_test` | `cargo check` and `cargo clippy -D warnings` of the crate with the Linux-only module compiled, in a `rust:1.94-bookworm` container: clean (2026-09-08) |
 
@@ -510,6 +536,13 @@ certificates are public. Nothing here reaches the chain (HW22, HW23).
   than consumed — fail-closed — but durable replay protection across
   restarts is not provided. `PRODUCTION_AUTHORITY_DURABILITY_GAP = YES`;
   follow-up "Persistent Confidential Authority State" (§23).
+- **No certificate revocation list.** See §10.
+- **`SIGNING_KEY` is not read.** Only the VCEK chain is pinned, so a report
+  signed by a VLEK fails the chain; the field must be checked before VLEK is
+  supported.
+- **The VCEK has no size bound of its own**, only the envelope's.
+- **Attestation is classical.** AMD signs with ECDSA P-384 and RSA-4096; it
+  is not post-quantum.
 - **Certificate validity needs wall time.** The fixture tests run on a
   manual clock and disable it; production enables it.
 - **Report time.** SNP reports carry no timestamp; the window is the
@@ -594,10 +627,12 @@ in §4's "does not protect against" list.
 | HW42 | the measurement allowlist has no wildcard; an empty allowlist accepts nothing | DEFINED_BY_THIS_GATE (§10) ★ |
 | HW43 | `production_grade()` is a function of policy strictness, never of a label | DEFINED_BY_THIS_GATE (§10) ★ |
 | HW44 | a skipped hardware job is never reported as a pass | DEFINED_BY_THIS_GATE (§16.3) |
+| HW45 | the TCB certified in the VCEK equals the reported TCB | §6 ★ |
+| HW46 | the chip certified in the VCEK equals the reported chip id | §6 ★ |
 
 ★ = exercised by the `hardware_attestation` group on captured or
 stage-2 evidence. Conflicts with existing authority: **none**; K's error
-taxonomy gained five classes additively.
+taxonomy gained seven classes additively.
 
 ---
 
