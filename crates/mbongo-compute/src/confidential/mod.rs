@@ -440,6 +440,19 @@ pub enum VerifyError {
     /// evidence is not the chip the evidence names.
     #[error("certified chip does not match the reported chip")]
     CertificateChipMismatch,
+    /// Hardware adapters: the vendor revoked a certificate the evidence
+    /// chains through.
+    #[error("certificate revoked by its issuer")]
+    CertificateRevoked,
+    /// Hardware adapters: the policy requires the vendor's certificate
+    /// revocation list and the deployment supplied none.
+    #[error("certificate revocation list missing")]
+    RevocationListMissing,
+    /// Hardware adapters: the supplied revocation list is not a complete
+    /// list signed by the pinned root, or carries something the adapter does
+    /// not process.
+    #[error("certificate revocation list invalid")]
+    RevocationListInvalid,
     /// Hardware adapters that depend on a vendor service: it did not answer.
     /// The reference and SNP adapters never raise it.
     #[error("vendor verification service unavailable")]

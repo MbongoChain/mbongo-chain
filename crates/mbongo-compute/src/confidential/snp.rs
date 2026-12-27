@@ -30,6 +30,9 @@
 //!   chip-id denylist, the K measurement allowlist over the BLAKE3 digest of
 //!   the 48-byte launch measurement, a bounded validity window and, when
 //!   the clock is wall time, the VCEK's X.509 validity;
+//! - **certificate revocation**: AMD's revocation list for the product,
+//!   supplied by the deployment, must be signed by the pinned ARK, be
+//!   current, and not name the ARK or the ASK;
 //! - **normalization** into the K [`VerifiedAttestation`] with the
 //!   `HARDWARE_ATTESTED` label, so J and the release authority never see a
 //!   vendor structure.
@@ -47,13 +50,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use parity_scale_codec::{Decode, Encode};
+use rsa::signature::Verifier as _;
 use sev::certs::snp::{builtin, ca, Certificate, Chain, Verifiable};
 use sev::firmware::guest::AttestationReport;
 use sev::firmware::host::TcbVersion;
 use sev::parser::ByteParser;
 use sha2::{Digest, Sha512};
+use x509_cert::crl::CertificateList;
 use x509_cert::der::asn1::{ObjectIdentifier, OctetStringRef};
-use x509_cert::der::Decode as _;
+use x509_cert::der::referenced::OwnedToRef as _;
+use x509_cert::der::{Decode as _, Encode as _};
 
 use super::{
     AttestationChallenge, AttestationVerifier, EvidenceEnvelope, SecurityLabel, TrustAnchor,
@@ -90,6 +96,8 @@ mod oid {
     pub const UCODE_SPL: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.3704.1.3.8");
     pub const FMC_SPL: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.3704.1.3.9");
     pub const HW_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.3704.1.4");
+    /// RSASSA-PSS, the algorithm AMD signs its certificates and lists with.
+    pub const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 }
 
 /// AMD product line whose root the adapter pins.
@@ -251,6 +259,14 @@ pub struct SnpPolicy {
     /// Enforce the VCEK's X.509 validity against `now` as Unix seconds.
     /// True in production; false only where the clock is not wall time.
     pub enforce_certificate_validity: bool,
+    /// AMD's certificate revocation list for the product, DER, as published
+    /// at `https://kdsintf.amd.com/vcek/v1/{product}/crl`. The deployment
+    /// supplies and refreshes it; evidence never carries it, so a guest
+    /// cannot choose an older one. Checked whenever present.
+    pub revocation_list: Option<Vec<u8>>,
+    /// Refuse all evidence while no revocation list is supplied. True in
+    /// production.
+    pub require_revocation_list: bool,
     /// Longest window an envelope may claim for a report.
     pub max_report_validity_secs: u64,
 }
@@ -258,7 +274,8 @@ pub struct SnpPolicy {
 impl SnpPolicy {
     /// A strict production policy: no debug, no migration, no SMT, VMPL 0,
     /// report version 2 or later, certificate validity enforced, a
-    /// ten-minute window.
+    /// ten-minute window. It refuses everything until the deployment sets
+    /// [`SnpPolicy::revocation_list`].
     pub fn production(product: SnpProduct, min_tcb: TcbMinimum, min_guest_svn: u32) -> Self {
         Self {
             product,
@@ -271,18 +288,21 @@ impl SnpPolicy {
             min_report_version: 2,
             revoked_chips: BTreeSet::new(),
             enforce_certificate_validity: true,
+            revocation_list: None,
+            require_revocation_list: true,
             max_report_validity_secs: 600,
         }
     }
 
     /// Whether this policy is strict enough for the verifier to report
-    /// production grade: debug and migration refused, VMPL 0 only, and
-    /// certificate validity enforced.
+    /// production grade: debug and migration refused, VMPL 0 only,
+    /// certificate validity enforced, and a revocation list required.
     pub fn is_strict(&self) -> bool {
         !self.allow_debug
             && !self.allow_migration
             && self.max_vmpl == 0
             && self.enforce_certificate_validity
+            && self.require_revocation_list
     }
 }
 
@@ -409,6 +429,72 @@ impl VcekIdentity {
             .split_at_checked(self.hw_id.len())
             .is_some_and(|(id, rest)| id == self.hw_id && rest.iter().all(|b| *b == 0))
     }
+}
+
+/// Checks the CA certificates against `list`, AMD's certificate revocation
+/// list in DER (57230 §4.3, RFC 5280 §5), at `now` in Unix seconds.
+///
+/// The ARK signs the list, so the list speaks for the certificates the ARK
+/// issued: the ASK and the ARK itself. **It says nothing about a VCEK**: the
+/// ASK issues those, and all of them carry serial number zero (57230,
+/// table 9), so no list could name one. A compromised chip or TCB is refused
+/// by [`SnpPolicy::revoked_chips`] and [`SnpPolicy::min_tcb`].
+///
+/// The list must be a complete version 2 list issued and signed by `ark`,
+/// with an end date; otherwise it is [`VerifyError::RevocationListInvalid`].
+/// So is a list or an entry with a critical extension: the adapter processes
+/// none, and those are what mark a partial, delta or indirect list. Outside
+/// its dates it is [`VerifyError::ExpiredCollateral`].
+pub fn check_revocation_list(
+    list: &[u8],
+    ark: &Certificate,
+    ask: &Certificate,
+    now: u64,
+) -> Result<(), VerifyError> {
+    const INVALID: VerifyError = VerifyError::RevocationListInvalid;
+    let ark: x509_cert::Certificate = ark.clone().into();
+    let ask: x509_cert::Certificate = ask.clone().into();
+    let list = CertificateList::from_der(list).map_err(|_| INVALID)?;
+    let tbs = &list.tbs_cert_list;
+
+    if tbs.signature != list.signature_algorithm || tbs.signature.oid != oid::RSASSA_PSS {
+        return Err(INVALID);
+    }
+    let key = ark.tbs_certificate.subject_public_key_info.owned_to_ref();
+    let key = rsa::RsaPublicKey::try_from(key).map_err(|_| VerifyError::UntrustedRoot)?;
+    let signature =
+        rsa::pss::Signature::try_from(list.signature.raw_bytes()).map_err(|_| INVALID)?;
+    // Over the encoding of what was parsed, so nothing unread is trusted.
+    let signed = tbs.to_der().map_err(|_| INVALID)?;
+    rsa::pss::VerifyingKey::<sha2::Sha384>::new(key)
+        .verify(&signed, &signature)
+        .map_err(|_| INVALID)?;
+
+    if tbs.version != x509_cert::Version::V2 || tbs.issuer != ark.tbs_certificate.subject {
+        return Err(INVALID);
+    }
+    let entries = tbs.revoked_certificates.as_deref().unwrap_or_default();
+    let mut extensions = tbs
+        .crl_extensions
+        .iter()
+        .chain(entries.iter().filter_map(|e| e.crl_entry_extensions.as_ref()))
+        .flatten();
+    if extensions.any(|e| e.critical) {
+        return Err(INVALID);
+    }
+    let next_update = tbs.next_update.ok_or(INVALID)?;
+    if now < tbs.this_update.to_unix_duration().as_secs()
+        || now > next_update.to_unix_duration().as_secs()
+    {
+        return Err(VerifyError::ExpiredCollateral);
+    }
+    let revoked = |cert: &x509_cert::Certificate| {
+        entries.iter().any(|e| e.serial_number == cert.tbs_certificate.serial_number)
+    };
+    if revoked(&ask) || revoked(&ark) {
+        return Err(VerifyError::CertificateRevoked);
+    }
+    Ok(())
 }
 
 /// Stage 1: chain and signature. Resolves the product's pinned root, checks
@@ -573,6 +659,16 @@ pub fn check_platform_policy_lax(
         if now < nb || now > na {
             return Err(VerifyError::ExpiredCollateral);
         }
+    }
+    match &policy.revocation_list {
+        Some(list) => {
+            let ca = evidence.product.ca_chain()?;
+            check_revocation_list(list, &ca.ark, &ca.ask, now)?;
+        }
+        None if policy.require_revocation_list => {
+            return Err(VerifyError::RevocationListMissing);
+        }
+        None => {}
     }
     Ok(VerifiedAttestation {
         verifier: SNP_VERIFIER_KIND.to_owned(),
@@ -791,8 +887,11 @@ mod tests {
     fn strictness_defines_production_grade() {
         let strict = SnpPolicy::production(SnpProduct::Milan, TcbMinimum::default(), 0);
         assert!(SnpVerifier::new(strict.clone()).production_grade());
-        let mut lax = strict;
+        let mut lax = strict.clone();
         lax.allow_debug = true;
         assert!(!SnpVerifier::new(lax).production_grade());
+        let mut no_list = strict;
+        no_list.require_revocation_list = false;
+        assert!(!SnpVerifier::new(no_list).production_grade());
     }
 }
