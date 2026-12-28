@@ -33,6 +33,10 @@ use mbongo_core::{
 use parity_scale_codec::Encode;
 use serde_json::{json, Value};
 
+/// When A5's connections open and close (#360). It observes only.
+#[path = "forward_netns/a5_trace.rs"]
+mod a5_trace;
+
 const SWITCH: &str = "mbfwd-switch";
 const WAIT: Duration = Duration::from_secs(150);
 const FORWARD: u16 = 9955;
@@ -1749,6 +1753,8 @@ fn sec01_acceptance() {
     // ── V9: withdrawal during traffic, with and without an attack, and
     // with the other followers sending one transaction after another ──────
     for (k, busy) in [(0usize, false), (6, false), (0, true)] {
+        let mut trace =
+            a5_trace::Trace::start(producer.namespace, &address(2), FORWARD, dir.as_path());
         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
         let mut changed_at = None;
         let mut load = String::new();
@@ -1770,7 +1776,7 @@ fn sec01_acceptance() {
                 listed.iter().copied().filter(|(n, _)| *n != "follower-b").collect();
             // b's connections, by port, before the change: these are "its
             // connections". Any other is one it opened after.
-            let before: BTreeSet<u16> = ports_from(&producer, &address(2));
+            let before: BTreeSet<u16> = trace.read(|| ports_from(&producer, &address(2)));
             log_from = std::fs::metadata(producer.log()).map_or(0, |m| m.len());
             list(&dir, &without_b);
             changed_at = Some(Instant::now());
@@ -1781,7 +1787,7 @@ fn sec01_acceptance() {
             let mut left = None;
             while changed.elapsed() < Duration::from_secs(3) {
                 std::thread::sleep(Duration::from_millis(50));
-                let now: BTreeSet<u16> = ports_from(&producer, &address(2));
+                let now: BTreeSet<u16> = trace.read(|| ports_from(&producer, &address(2)));
                 if released.is_none() && now.is_disjoint(&before) {
                     released = Some(changed.elapsed());
                 }
@@ -1796,6 +1802,7 @@ fn sec01_acceptance() {
                         new
                     );
                     left = Some(now.len());
+                    trace.decided();
                 }
             }
             let left = left.unwrap_or(usize::MAX);
@@ -1863,6 +1870,16 @@ fn sec01_acceptance() {
                 sample.line()
             ),
         );
+        // The verdict is given: what follows only says when things happened.
+        let word = match (
+            flood.contains("ATTACK INVALID"),
+            late.is_empty() && left == 0,
+        ) {
+            (true, _) => "INVALID",
+            (false, true) => "PASS",
+            (false, false) => "FAIL",
+        };
+        println!("{}", trace.finish(&name, word, changed_at));
         std::thread::sleep(Duration::from_secs(1));
     }
 
