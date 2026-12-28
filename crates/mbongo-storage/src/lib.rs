@@ -1672,6 +1672,50 @@ mod tests {
     }
 
     #[test]
+    fn a_location_rocksdb_cannot_read_is_a_database_failure() {
+        // The fourth outcome of a location read (RFC 0007 §4.2, read
+        // outcomes), beside absent, valid and malformed: the index's own
+        // file is damaged, so its checksum fails and RocksDB returns an error.
+        let dir = tempfile::tempdir().unwrap();
+        let (hash, height, position) = LOCATIONS[1];
+        {
+            let store = RocksDbStorage::open(dir.path()).unwrap();
+            write_genesis(&store, 1);
+            store.write_batch(vec![BatchOp::PutTxLocation(hash, height, position)]).unwrap();
+        }
+        let file = {
+            let db = raw(dir.path());
+            db.flush_cf(&db.cf_handle("tx_locations").unwrap()).unwrap();
+            let files: Vec<String> = db
+                .live_files()
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.column_family_name == "tx_locations")
+                .map(|f| f.name)
+                .collect();
+            assert_eq!(files.len(), 1, "{files:?}");
+            dir.path().join(files[0].trim_start_matches('/'))
+        };
+        {
+            let store = RocksDbStorage::open(dir.path()).unwrap();
+            assert_eq!(
+                store.get_tx_location(&hash).unwrap(),
+                Some((height, position))
+            );
+        }
+        // The first data block starts the file.
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[8] ^= 0xFF;
+        std::fs::write(&file, bytes).unwrap();
+        let store = RocksDbStorage::open(dir.path()).unwrap();
+        assert!(matches!(
+            store.get_tx_location(&hash),
+            Err(StorageError::Database)
+        ));
+        assert_eq!(store.get_latest_height().unwrap(), 0);
+    }
+
+    #[test]
     fn latest_height_is_never_lowered() {
         // R-3: a batch indexing a lower height leaves latest_height where it
         // was, on both stores.

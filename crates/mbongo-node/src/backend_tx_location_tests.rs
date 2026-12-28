@@ -483,6 +483,76 @@ fn a_position_beyond_u32_fails_the_batch() {
     }
 }
 
+// ── Submissions to a node that is not the producer (RFC 0006 §7) ────────
+
+#[tokio::test]
+async fn a_submission_refused_by_a_follower_leaves_no_location() {
+    // However it refuses, the index and the tip stay what they were. The
+    // same transaction in a peer's block is then located, so the refusal is
+    // what left it out; sent again, it keeps that location.
+    let mut node = NodeBackend::new(InMemoryStorage::new(), false);
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    apply_workload(&node, 1);
+    let before = (node.storage.entries(), tip(&node));
+    assert_eq!(before.0.len(), 3);
+    let valid = signed_transfer(&dev_key(), CAROL, 1, 3);
+    let mut forged = valid.clone();
+    forged.amount += 1;
+
+    let mut refusals = vec![
+        (
+            "no route",
+            &valid,
+            SubmitFailure::NoRoute,
+            node.submit_transaction(valid.clone()).await,
+        ),
+        (
+            "altered after signing",
+            &forged,
+            SubmitFailure::Invalid,
+            node.submit_transaction(forged.clone()).await,
+        ),
+        (
+            "forwarded to it",
+            &valid,
+            SubmitFailure::Misrouted,
+            node.submit_forwarded_transaction(valid.clone()).await,
+        ),
+    ];
+    // A producer that takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/rpc", silent.local_addr().unwrap());
+    let wait = std::time::Duration::from_millis(200);
+    node.set_forwarder(Forwarder::loopback(&url, wait, Genesis::dev().chain_id).unwrap());
+    refusals.push((
+        "a producer that does not answer",
+        &valid,
+        SubmitFailure::NotDelivered,
+        node.submit_transaction(valid.clone()).await,
+    ));
+    assert_eq!(refusals.len(), 4);
+    for (name, tx, expected, result) in refusals {
+        assert_eq!(result.unwrap_err().submit_failure(), expected, "{name}");
+        assert_eq!(location(&node, tx), None, "{name}");
+        assert!(!node.is_pending(&compute_tx_hash(tx)).await, "{name}");
+    }
+    assert_eq!((node.storage.entries(), tip(&node)), before);
+
+    let block = build_valid_block(&node, vec![valid.clone()]);
+    assert!(matches!(
+        node.receive_block(&block).await,
+        Received::Applied(_)
+    ));
+    assert_eq!(location(&node, &valid), Some((2, 0)));
+    let after = (node.storage.entries(), tip(&node));
+    assert_eq!(after.0.len(), 4);
+    assert_eq!(
+        node.submit_transaction(valid.clone()).await.unwrap(),
+        compute_tx_hash(&valid).to_string()
+    );
+    assert_eq!((node.storage.entries(), tip(&node)), after);
+}
+
 // ── Corrupt and absent metadata on the commit path (EXP-4B1 D4, R-1) ────
 
 /// A data directory of its own under the system temporary directory,
