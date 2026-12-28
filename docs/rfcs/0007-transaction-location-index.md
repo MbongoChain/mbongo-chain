@@ -883,7 +883,7 @@ records its own proposal, review and acceptance here.
 |---|---|
 | **Identifier** | 0007-A1 |
 | **Parent** | RFC 0007, Accepted — sole-maintainer, 2026-12-08 (#302) |
-| **Status** | **Proposed.** Not accepted. Until it is accepted, the text it replaces below is the normative text |
+| **Status** | **Accepted — sole-maintainer**, 2026-12-28, in the text of revision 3. See *Acceptance record*, at the end of this amendment |
 | **Owner decision** | D5, of the frozen EXP-4B1 plan, retained by the owner on 2026-12-09 |
 | **Changes** | Assignment of work between EXP-4B1 and EXP-4B2: §4.2 (two passages), Rollout steps 2 and 3. From revision 2, three clarifications from its review: the exposure rule (§4.2, LOW-2), the count of new `Storage` reads (Scope, §3, LOW-3), and the distinct outcomes of a read (§4.2, Rollout 2, LOW-4). From revision 3, two corrections: which reads have a distinct missing outcome (§4.2, R2-1), and that the raw stored-block read supplies `B` for step 4 (Scope, §3, §4.2, Rollout 3, R2-2) |
 | **Does not change** | Any invariant, encoding, hash, signature, consensus rule, storage layout, RPC behaviour, error identifier, or Testing table entry. No requirement is relaxed |
@@ -965,3 +965,20 @@ The cooling period of RFC 0007 itself does not count for it.
 
 LOW-1 is not a text change. The *Status* row stays **Proposed** until a separately
 authorized acceptance commit, made before any merge.
+
+**Acceptance record.**
+
+| | |
+|---|---|
+| **Status** | Accepted — sole-maintainer |
+| **Governance mode** | SINGLE_MAINTAINER |
+| **Accepted** | 2026-12-28 |
+| **Accepted by** | @gkalombo21 (author) |
+| **Independent Core Maintainer review** | unavailable — `E(R) = 0` at acceptance |
+| **Accepted text** | Revision 3, as carried by `9d6244d8caf30645303338dac46c1616ee40abf8` |
+| **READY_FOR_REVIEW** | 2026-12-11T04:04:38Z (#304); cooling period completed 2026-12-18T04:04:38Z |
+| **Written adversarial review** | Posted on #304 for revision 3, 2026-12-11T04:04:39Z. It is a self-review, not independent approval |
+| **Unresolved findings** | 0 CRITICAL, 0 HIGH. LOW-1 is closed by this record |
+| **References** | Checked before acceptance against `dev` at `191f70104bf238f4f8d03f575bd6dea951bf14c8`. What this amendment says of the code still holds |
+
+This record authorizes no merge, no implementation and no activation of schema 5.
