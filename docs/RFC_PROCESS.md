@@ -77,6 +77,24 @@ Every RFC MUST contain the following sections. Use the template at [docs/rfcs/00
 | **Testing** | Required tests to validate the change. Acceptance criteria. |
 | **Rollout** | Deployment sequence, version bump strategy, coordination steps. |
 
+### Cryptographic agility statement
+
+An RFC or an architecture proposal opened from **2026-12-11** on that introduces or reuses
+cryptography states, in its Security section or its own:
+
+1. the algorithms and libraries it depends on, and which of them are new;
+2. whether each one protects a connection, or a chain record such as a transaction, a block or a
+   receipt;
+3. that operational credentials are separate from account, authority and receipt keys, or why not;
+4. what replacing each algorithm would take, and what would get in the way, post-quantum algorithms
+   included;
+5. that it writes no cryptographic primitive, and ties no format to one signature scheme without
+   need.
+
+One line is enough for a change that touches no cryptography. Documents opened before that date,
+RFC 0007 and its amendment 0007-A1 included, are not affected. The statement authorizes no
+algorithm change: that takes an accepted RFC.
+
 ---
 
 ## Versioning Rules

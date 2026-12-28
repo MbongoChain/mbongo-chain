@@ -70,28 +70,30 @@
       "kind": "vulnerability",
       "package": "ring",
       "version": "0.16.20",
-      "scope": "compiled-build-or-test",
+      "scope": "compiled-runtime",
       "reached_by": [
+        "mbongo-compute",
         "mbongo-network",
         "mbongo-node"
       ],
       "title": "Some AES functions may panic when overflow checking is enabled.",
       "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
+      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted. 2026-12-17: also compiled into provider_service, mbongo_verifier and job_client, through rcgen 0.11, which makes the private channel's certificate (ECDSA P-256 only: the AES functions of RUSTSEC-2025-0009 are not called). Not assessed further, not accepted."
     },
     {
       "id": "RUSTSEC-2025-0010",
       "kind": "unmaintained",
       "package": "ring",
       "version": "0.16.20",
-      "scope": "compiled-build-or-test",
+      "scope": "compiled-runtime",
       "reached_by": [
+        "mbongo-compute",
         "mbongo-network",
         "mbongo-node"
       ],
       "title": "Versions of *ring* prior to 0.17 are unmaintained.",
       "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
+      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted. 2026-12-17: also compiled into provider_service, mbongo_verifier and job_client, through rcgen 0.11, which makes the private channel's certificate (ECDSA P-256 only: the AES functions of RUSTSEC-2025-0009 are not called). Not assessed further, not accepted."
     },
     {
       "id": "RUSTSEC-2026-0002",
@@ -895,6 +897,37 @@
         "GHSA-hrj5-67jp-wqp9"
       ],
       "path": "url <- multiaddr 0.18.2 <- libp2p 0.53.2 <- mbongo-network, mbongo-node, mbongo-stress; url <- reqwest 0.12.26 <- mbongo-compute <- mbongo-node; mbongo-api reaches it only through the build script of utoipa-swagger-ui 7.1.0"
+    },
+    {
+      "id": "RUSTSEC-2026-0620",
+      "kind": "vulnerability",
+      "package": "curve25519-dalek",
+      "version": "4.1.3",
+      "scope": "compiled-runtime",
+      "reached_by": [
+        "mbongo-api",
+        "mbongo-compute",
+        "mbongo-consensus",
+        "mbongo-core",
+        "mbongo-network",
+        "mbongo-node",
+        "mbongo-runtime",
+        "mbongo-storage",
+        "mbongo-stress",
+        "mbongo-verification",
+        "mbongo-wallet"
+      ],
+      "title": "Scalar Multiplication Arithmetic Bug in AVX-512 Backend",
+      "status": "open",
+      "decision": "Recorded on 2026-12-10 (SEC-DEP-3), from the RustSec advisory of 2026-11-29. Assessed: the affected AVX-512 backend of 4.1.3 is compiled only by a nightly rustc, and every toolchain this repository pins is stable (1.94.0, 1.85.0). Not accepted: the patch is a major version, and a node built with nightly would be exposed. See rust-advisories.md, Recorded 2026-12-10.",
+      "patched": [
+        ">= 5.1.0"
+      ],
+      "unaffected": [
+        "< 1.1.0"
+      ],
+      "aliases": [],
+      "path": "curve25519-dalek <- ed25519-dalek 2.2.0 <- mbongo-core and every crate above it; also <- libp2p-noise 0.44.0, snow 0.9.7 and x25519-dalek 2.0.1 <- libp2p 0.53.2 <- mbongo-network; x25519-dalek <- mbongo-compute"
     },
     {
       "id": "YANKED",

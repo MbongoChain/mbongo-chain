@@ -6,8 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use log::info;
 use mbongo_api::rest::{
-    Account as RestAccount, ApiBackend, ApiError, BlockDetail, BlockSummary,
-    Transaction as RestTransaction, Validator,
+    Account as RestAccount, ApiBackend, ApiError, BlockDetail, BlockSummary, NodeStatus,
+    Transaction as RestTransaction, TransactionStatus, Validator,
 };
 use mbongo_core::{
     compute_transactions_root, genesis_state_root, next_state_root, Account, Address, Block,
@@ -15,7 +15,7 @@ use mbongo_core::{
     Transaction, TransactionPayload, TransactionType, COMPUTE_TASK_VERSION,
     MAX_EXECUTION_SPEC_BYTES, MAX_TRANSACTION_NONCE,
 };
-use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend};
+use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend, SubmitFailure};
 use mbongo_network::BlockBroadcaster;
 use mbongo_storage::{BatchOp, ChainIdentity, Durability, Storage, StorageError};
 use mbongo_verification::{verify_receipt_signature, ReceiptError, ReceiptIndex, RECEIPT_VERSION};
@@ -27,6 +27,14 @@ use crate::mempool::{Eviction, EvictionReason, Mempool, MempoolConfig, MempoolEr
 #[path = "producer_gate.rs"]
 pub(crate) mod producer_gate;
 use producer_gate::ProducerGate;
+
+#[path = "forwarder.rs"]
+pub(crate) mod forwarder;
+use forwarder::Forwarder;
+
+#[path = "node_status.rs"]
+mod node_status;
+use node_status::Activity;
 
 /// Maximum transactions per block.
 const MAX_TX_PER_BLOCK: usize = 1000;
@@ -255,6 +263,11 @@ pub struct NodeBackend<S: Storage> {
     writer: Arc<tokio::sync::Mutex<()>>,
     /// When this node may produce (RFC 0006 §3). Open unless set.
     gate: Arc<ProducerGate>,
+    /// The route to the producer, on a node that is not the producer. Without
+    /// one, such a node refuses every submission.
+    forwarder: Option<Arc<Forwarder>>,
+    /// Recent events, for the status endpoints.
+    activity: Arc<Activity>,
 }
 
 /// Held for as long as one commit decision runs; functions that commit take
@@ -297,6 +310,8 @@ impl<S: Storage> Clone for NodeBackend<S> {
             chain: Arc::clone(&self.chain),
             writer: Arc::clone(&self.writer),
             gate: Arc::clone(&self.gate),
+            forwarder: self.forwarder.clone(),
+            activity: Arc::clone(&self.activity),
         }
     }
 }
@@ -315,6 +330,7 @@ impl<S: Storage> NodeBackend<S> {
     pub fn with_mempool_config(storage: S, is_producer: bool, config: MempoolConfig) -> Self {
         Self {
             storage: Arc::new(storage),
+            activity: Arc::new(Activity::new(config.ttl)),
             mempool: Arc::new(RwLock::new(Mempool::with_config(config))),
             broadcaster: None,
             is_producer,
@@ -322,13 +338,31 @@ impl<S: Storage> NodeBackend<S> {
             chain: Arc::new(std::sync::OnceLock::new()),
             writer: Arc::default(),
             gate: Arc::new(ProducerGate::open()),
+            forwarder: None,
         }
+    }
+
+    /// Sets the route this node forwards submitted transactions through.
+    /// It has no effect on a producer, which admits them itself.
+    pub fn set_forwarder(&mut self, forwarder: Forwarder) {
+        self.forwarder = Some(Arc::new(forwarder));
+    }
+
+    /// What the sync layer knows of its peers, for the status endpoints.
+    pub fn report_peers(&self, connected: usize, highest_reported: Option<u64>) {
+        self.activity.peers(connected, highest_reported);
     }
 
     /// Sets when this node may produce. An authority outside `--dev` starts
     /// waiting (RFC 0006 §3); every other node keeps the open gate.
     pub fn set_producer_gate(&mut self, gate: ProducerGate) {
         self.gate = Arc::new(gate);
+    }
+
+    /// Holds the single writer, for a test that needs admission to wait.
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.writer).lock_owned().await
     }
 
     /// Waits for the single writer.
@@ -787,6 +821,8 @@ impl<S: Storage> NodeBackend<S> {
         evicted.extend(pool.sweep_expired(Instant::now(), |task_id| {
             Self::task_registered(storage, task_id)
         }));
+        // With the pool still locked, so that no reader finds one in neither.
+        self.activity.evicted(&evicted, Instant::now());
         drop(pool);
         log_evictions(&evicted);
     }
@@ -798,11 +834,10 @@ impl<S: Storage> NodeBackend<S> {
             return;
         }
         let storage = &self.storage;
-        let evicted = self
-            .mempool
-            .write()
-            .await
-            .evict_failed(failed, |task_id| Self::task_registered(storage, task_id));
+        let mut pool = self.mempool.write().await;
+        let evicted = pool.evict_failed(failed, |task_id| Self::task_registered(storage, task_id));
+        self.activity.evicted(&evicted, Instant::now());
+        drop(pool);
         log_evictions(&evicted);
     }
 
@@ -830,9 +865,12 @@ impl<S: Storage> NodeBackend<S> {
     /// Evicts what has stayed pending too long.
     pub async fn sweep_mempool(&self) {
         let storage = &self.storage;
-        let evicted = self.mempool.write().await.sweep_expired(Instant::now(), |task_id| {
+        let mut pool = self.mempool.write().await;
+        let evicted = pool.sweep_expired(Instant::now(), |task_id| {
             Self::task_registered(storage, task_id)
         });
+        self.activity.evicted(&evicted, Instant::now());
+        drop(pool);
         log_evictions(&evicted);
     }
 
@@ -1461,6 +1499,113 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+// ── Submission on a node that is not the producer ───────────────────────
+
+/// This node's storage failed while a submission was decided.
+fn storage_failure() -> BackendError {
+    BackendError::submission(SubmitFailure::ProducerError, "storage error")
+}
+
+/// The answer to a submission of `tx`, which is already in a block. A plain
+/// transaction gives its hash again. An `AnchorReceipt` or a `ComputeTask` is
+/// refused as a duplicate, mirroring `apply_block`'s stored-transaction rules.
+fn stored_submission(tx: &Transaction, hash: &Hash) -> Result<String, BackendError> {
+    let duplicate = match tx.payload {
+        TransactionPayload::None => return Ok(hash.to_string()),
+        TransactionPayload::AnchorReceipt(_) => "task_id already anchored",
+        TransactionPayload::ComputeTask(_) => "task_id already registered",
+    };
+    Err(BackendError::submission(
+        SubmitFailure::AlreadyIncluded,
+        duplicate,
+    ))
+}
+
+/// The rules on `tx` alone, with no signature: type, fields and task
+/// envelope, in admission's words. Nonce, balance, and task and receipt
+/// state are the producer's to judge: this node's view may lag behind it.
+fn check_form(tx: &Transaction) -> Result<(), &'static str> {
+    let Ok(typed) = check_type_payload(tx) else {
+        return Err("payload does not match transaction type");
+    };
+    let canonical_fields = tx.amount == 0 && tx.receiver == Address::zero();
+    match typed {
+        TypedPayload::Plain => Ok(()),
+        TypedPayload::Anchor(_) if !canonical_fields => {
+            Err("anchor receipt requires amount 0 and zero receiver")
+        }
+        TypedPayload::Anchor(receipt) => {
+            if receipt.metadata.len() > MAX_RECEIPT_METADATA_BYTES {
+                return Err("receipt metadata too large");
+            }
+            if receipt.version != RECEIPT_VERSION {
+                return Err("unsupported receipt version");
+            }
+            if tx.sender != receipt.executor {
+                return Err("sender must equal receipt executor");
+            }
+            Ok(())
+        }
+        TypedPayload::Task(_) if !canonical_fields => {
+            Err("compute task requires amount 0 and zero receiver")
+        }
+        TypedPayload::Task(task) => match check_task_envelope(tx, task) {
+            Ok(_) => Ok(()),
+            Err(TaskRuleViolation::Version) => Err("unsupported compute task version"),
+            Err(TaskRuleViolation::SpecTooLarge) => Err("compute task execution_spec too large"),
+            Err(TaskRuleViolation::SubmitterMismatch) => Err("sender must equal task submitter"),
+        },
+    }
+}
+
+impl<S: Storage> NodeBackend<S> {
+    /// Submits `tx` from a node that is not the producer: this node's own
+    /// checks, then one forward. Nothing is kept here, whatever happens.
+    async fn forward_submission(&self, tx: &Transaction) -> Result<String, BackendError> {
+        let invalid = |why| BackendError::submission(SubmitFailure::Invalid, why);
+        check_form(tx).map_err(invalid)?;
+        let hash = compute_tx_hash(tx);
+        // Only a yes counts: an included transaction never leaves the chain,
+        // while a node behind the producer may not have it yet.
+        let stored = self.storage.get_transaction(&hash).map_err(|_| {
+            BackendError::submission(
+                SubmitFailure::NotDelivered,
+                "storage error on this node: the transaction was not sent",
+            )
+        })?;
+        if stored.is_some() {
+            return stored_submission(tx, &hash);
+        }
+        self.check_signatures(tx).map_err(invalid)?;
+        let Some(forwarder) = &self.forwarder else {
+            return Err(BackendError::submission(
+                SubmitFailure::NoRoute,
+                "this node is not the producer and has no route to it (--producer-rpc-url or \
+                 --producer-endpoint): the transaction was neither sent nor kept",
+            ));
+        };
+        let attempt = self.activity.forwarding(hash, Instant::now());
+        let result = forwarder.submit(tx, &hash).await;
+        let unix_time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        attempt.ended(&result, unix_time, Instant::now());
+        result
+    }
+
+    /// The transaction's signature, for this node's network, and the
+    /// receipt's when it carries one.
+    fn check_signatures(&self, tx: &Transaction) -> Result<(), &'static str> {
+        if !self.signature_is_valid(tx) {
+            return Err("invalid signature");
+        }
+        match &tx.payload {
+            TransactionPayload::AnchorReceipt(receipt) if !verify_receipt_signature(receipt) => {
+                Err("invalid receipt signature")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 // ── RpcBackend ──────────────────────────────────────────────────────────
 
 impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
@@ -1483,6 +1628,12 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
         let storage = Arc::clone(&self.storage);
         let mempool = Arc::clone(&self.mempool);
         async move {
+            // Only the producer admits transactions (RFC 0006 §7). Any other
+            // node holds nothing: it forwards, or refuses.
+            if !self.is_producer {
+                return self.forward_submission(&tx).await;
+            }
+
             // ── Admission checks mirroring apply_block's normative order
             // (RFC 0002 §2, RFC 0005 §3). Admission is best-effort:
             // consensus in apply_block stays authoritative, and nothing
@@ -1527,22 +1678,8 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // anchored AnchorReceipt or a registered ComputeTask — even
             // byte-identically — is a duplicate attempt and is rejected,
             // mirroring apply_block's stored-transaction rules.
-            if storage
-                .get_transaction(&tx_hash)
-                .map_err(|_| BackendError::Internal("storage error".to_string()))?
-                .is_some()
-            {
-                if anchor.is_some() {
-                    return Err(BackendError::Internal(
-                        "task_id already anchored".to_string(),
-                    ));
-                }
-                if task_check.is_some() {
-                    return Err(BackendError::Internal(
-                        "task_id already registered".to_string(),
-                    ));
-                }
-                return Ok(tx_hash.to_string());
+            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                return stored_submission(&tx, &tx_hash);
             }
 
             // Verify signature, for this node's network.
@@ -1562,8 +1699,25 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             // (plan D-6): no block commits between its read of the sender's
             // committed account and its insertion. Writer, then mempool, as
             // every path takes them.
+            //
+            // INVARIANT, relied on by the forward listener (`forward_router`'s
+            // `withdrawn`): these two lock waits are the only points where this
+            // admission can pause. From here to its end it runs without one, so
+            // a caller that drops it admitted nothing, and one that sees it
+            // finish has its true answer. An await added below voids that, and
+            // a withdrawn follower's waiting request could then be reported as
+            // refused after it was admitted. `admission_pauses_only_at_its_locks`
+            // checks this.
+            // ADMISSION-NO-PAUSE-BEGIN
             let _writer = self.lock_writer().await;
             let mut pool = mempool.write().await;
+
+            // Again, now that no block can commit. The wait above may have
+            // been for the block that holds this very transaction, and the
+            // nonce rules would then refuse one that is included.
+            if storage.get_transaction(&tx_hash).map_err(|_| storage_failure())?.is_some() {
+                return stored_submission(&tx, &tx_hash);
+            }
 
             // Idempotent re-submission of an already pending transaction.
             // This moved ahead of the nonce rules: the transaction
@@ -1578,7 +1732,7 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
             let sender_addr = tx.sender;
             let sender = storage
                 .get_account(&sender_addr)
-                .map_err(|_| BackendError::Internal("storage error".to_string()))?
+                .map_err(|_| storage_failure())?
                 .ok_or_else(|| BackendError::Internal("insufficient balance".to_string()))?;
 
             let pending = pool.sender_pending(&sender_addr, sender.nonce);
@@ -1665,10 +1819,7 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                     ));
                 }
                 // (i) Already anchored in persistent state (read-only).
-                if storage
-                    .has_receipt(task_id)
-                    .map_err(|_| BackendError::Internal("storage error".to_string()))?
-                {
+                if storage.has_receipt(task_id).map_err(|_| storage_failure())? {
                     return Err(BackendError::Internal(
                         "task_id already anchored".to_string(),
                     ));
@@ -1677,8 +1828,8 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                 // prior chain state, else a task pending in this mempool,
                 // which precedes the receipt in the block this node would
                 // produce (insertion order) — the same-block half.
-                let stored_task =
-                    load_task(storage.as_ref(), task_id).map_err(BackendError::Internal)?;
+                let stored_task = load_task(storage.as_ref(), task_id)
+                    .map_err(|e| BackendError::submission(SubmitFailure::ProducerError, e))?;
                 let registered = stored_task.or_else(|| pool.pending_compute_task(task_id));
                 check_receipt_binding(receipt, registered.as_ref()).map_err(|why| {
                     BackendError::Internal(
@@ -1719,10 +1870,7 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                     }
                 };
                 // (p) Already registered in persistent state (read-only).
-                if storage
-                    .has_task(&task_id)
-                    .map_err(|_| BackendError::Internal("storage error".to_string()))?
-                {
+                if storage.has_task(&task_id).map_err(|_| storage_failure())? {
                     return Err(BackendError::Internal(
                         "task_id already registered".to_string(),
                     ));
@@ -1764,8 +1912,21 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
                 MempoolError::PoolFull => BackendError::Internal("mempool full".to_string()),
             })?;
 
+            // ADMISSION-NO-PAUSE-END
             Ok(tx_hash.to_string())
         }
+    }
+
+    async fn submit_forwarded_transaction(&self, tx: Transaction) -> Result<String, BackendError> {
+        // One hop: a target that is not the producer is a wrong address, and
+        // must not send the transaction on.
+        if !self.is_producer {
+            return Err(BackendError::submission(
+                SubmitFailure::Misrouted,
+                "this node is not the producer, and does not forward a forwarded transaction",
+            ));
+        }
+        self.submit_transaction(tx).await
     }
 
     fn produce_block(
@@ -2100,6 +2261,15 @@ impl<S: Storage + Send + Sync + 'static> ApiBackend for NodeBackend<S> {
     async fn list_validators(&self) -> Result<Vec<Validator>, ApiError> {
         // Phase 1 minimal: no validator tracking yet.
         Ok(Vec::new())
+    }
+
+    async fn node_status(&self) -> Result<NodeStatus, ApiError> {
+        self.status_now().await
+    }
+
+    async fn transaction_status(&self, hash: String) -> Result<TransactionStatus, ApiError> {
+        let parsed: Hash = hash.parse().map_err(|e: String| ApiError::Invalid(e))?;
+        self.transaction_status_now(&parsed).await
     }
 }
 
@@ -7966,6 +8136,11 @@ mod state_tests;
 #[path = "backend_block_tests.rs"]
 mod block_tests;
 
+/// S3 PR 3: submissions on a node that is not the producer.
+#[cfg(test)]
+#[path = "backend_forward_tests.rs"]
+mod forward_tests;
+
 /// S1-8: synced genesis and production commits, before any broadcast.
 #[cfg(test)]
 #[path = "backend_durability_tests.rs"]
@@ -7980,6 +8155,60 @@ mod producer_tests;
 #[cfg(test)]
 #[path = "backend_chain_info_tests.rs"]
 mod chain_info_tests;
+
+/// The admission invariant that the forward listener relies on.
+#[cfg(test)]
+mod admission_pause_tests {
+    use super::tests::{fund, make_backend, signed_transfer};
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    /// Between its markers, admission has two await points: its two lock
+    /// waits. Everything after them runs without a pause. Read from the source,
+    /// so that an await added there fails here, and is seen.
+    #[test]
+    fn admission_pauses_only_at_its_locks() {
+        let source = include_str!("backend.rs");
+        let begin = source.find(concat!("// ADMISSION-NO-PAUSE-", "BEGIN")).unwrap();
+        let end = source.find(concat!("// ADMISSION-NO-PAUSE-", "END")).unwrap();
+        let region = &source[begin..end];
+        assert_eq!(region.matches(".await").count(), 2, "{region}");
+        assert!(region.contains("let _writer = self.lock_writer().await;"));
+        assert!(region.contains("let mut pool = mempool.write().await;"));
+        assert_eq!(
+            source.matches(concat!("ADMISSION-NO-PAUSE-", "BEGIN")).count(),
+            1
+        );
+    }
+
+    /// A submission dropped while it waits for the writer admitted nothing:
+    /// the same transaction is admitted afterwards, once.
+    #[tokio::test]
+    async fn a_submission_dropped_while_it_waits_admits_nothing() {
+        let backend = make_backend();
+        backend.ensure_genesis(&Genesis::dev()).unwrap();
+        let sk = SigningKey::from_bytes(&[0x42; 32]);
+        fund(&backend, &sk, 1_000);
+        let tx = signed_transfer(&sk, Address([9; 32]), 1, 0);
+        let hash = compute_tx_hash(&tx);
+        let writer = backend.hold_writer().await;
+        let waiting = {
+            let (backend, tx) = (backend.clone(), tx.clone());
+            tokio::spawn(async move { backend.submit_transaction(tx).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "it did not wait for the writer");
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        drop(writer);
+        assert!(!backend.mempool.read().await.contains_hash(&hash));
+        assert_eq!(
+            backend.submit_transaction(tx).await.unwrap(),
+            hash.to_string()
+        );
+        assert!(backend.mempool.read().await.contains_hash(&hash));
+    }
+}
 
 /// EXP-4B1: the transaction location index (RFC 0007 §3).
 #[cfg(test)]

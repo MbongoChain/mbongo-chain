@@ -47,7 +47,7 @@ const docCategories = [
         label: "Public Bounty Ledger",
         href: GITHUB.docs.bountyLedger,
         path: "docs/BOUNTY_LEDGER_PUBLIC.md",
-        desc: "Append-only record of earned bounties for all contributors.",
+        desc: "Append-only record of contributions. There is no MBO token today.",
       },
     ],
   },
@@ -57,14 +57,14 @@ const docCategories = [
       {
         label: "Vision",
         href: GITHUB.docs.vision,
-        path: "docs/vision.md",
-        desc: "Project mission, design pillars, and consensus model overview.",
+        path: "docs/VISION_v2.md",
+        desc: "Scope and principles in force: verifiable off-chain compute, anchored on-chain.",
       },
       {
-        label: "Architecture Overview",
-        href: GITHUB.docs.architecture,
-        path: "docs/architecture_master_overview.md",
-        desc: "Full system architecture, crate structure, and module design.",
+        label: "Documentation Index",
+        href: GITHUB.docs.index,
+        path: "docs/INDEX.md",
+        desc: "The authority map: which document decides each subject, and which ones are historical.",
       },
     ],
   },
@@ -78,8 +78,8 @@ export default function DocsPage() {
           Documentation
         </h1>
         <p className="text-lg text-slate-600 dark:text-slate-400 max-w-2xl">
-          Documentation lives in the repository. All links point to the main
-          branch on GitHub.
+          Documentation lives in the repository. Many older files
+          describe designs that were never built: start from the index.
         </p>
       </header>
 
@@ -122,15 +122,14 @@ export default function DocsPage() {
         <p className="text-sm text-slate-500 dark:text-slate-500">
           The full documentation index is available at{" "}
           <a
-            href={`${GITHUB.repo}/blob/main/docs/INDEX.md`}
+            href={GITHUB.docs.index}
             target="_blank"
             rel="noopener noreferrer"
             className="text-mbongo-600 dark:text-mbongo-400 hover:underline"
           >
             docs/INDEX.md
           </a>
-          . The repository contains 70+ documentation files covering
-          architecture, consensus, economics, tooling, and more.
+          .
         </p>
       </section>
     </article>

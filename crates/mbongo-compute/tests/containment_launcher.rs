@@ -4,8 +4,10 @@
 //! The launcher runs as root on Linux and ends in `exec setpriv … <service>`.
 //! Here it runs unmodified with stand-ins first on `PATH`: `uname`, `id` and
 //! `nft` answer as a prepared host would, and `setpriv` records the exact
-//! argument vector it was given instead of starting anything. Unix only:
-//! the launcher is a Linux deployment tool.
+//! argument vector it was given instead of starting anything. `unshare` records
+//! the namespaces it was asked for and carries on without them, and `mount` does
+//! nothing: the private view itself is proven by `provider_harness --contained`.
+//! Unix only: the launcher is a Linux deployment tool.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -54,6 +56,19 @@ impl Host {
                 dir.join("argv").display()
             ),
         );
+        stub(
+            "unshare",
+            &format!(
+                "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n\
+                 shift 4; exec \"$@\"",
+                dir.join("unshare").display()
+            ),
+        );
+        // Every path is its own inode: two mount namespaces never look the same.
+        stub("stat", "echo \"$4\"");
+        for tool in ["mount", "umount", "pivot_root"] {
+            stub(tool, ":");
+        }
         // What `prepare` would have recorded for MBONGO_INBOUND_ALLOW=22.
         std::fs::write(
             dir.join("base/inbound.policy"),
@@ -80,6 +95,7 @@ impl Host {
             .args(network)
             .env("PATH", path)
             .env("MBONGO_CGROUP", self.dir.join("cgroup"))
+            .env("MBONGO_VIEW", self.dir.join("view"))
             .env("MBONGO_INBOUND_ALLOW", "22")
             .env_remove("MBONGO_RUNNER_NETWORK")
             .output()
@@ -88,7 +104,11 @@ impl Host {
 
     /// The argument vector `setpriv` received, if it was reached.
     fn argv(&self) -> Option<Vec<String>> {
-        std::fs::read_to_string(self.dir.join("argv"))
+        self.recorded("argv")
+    }
+
+    fn recorded(&self, name: &str) -> Option<Vec<String>> {
+        std::fs::read_to_string(self.dir.join(name))
             .ok()
             .map(|s| s.lines().map(str::to_owned).collect())
     }
@@ -116,6 +136,11 @@ fn assert_started(host: &Host, out: &Output, network: &[&str]) {
         out.status.success(),
         "launcher failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let namespaces = host.recorded("unshare").expect("no private view was asked for");
+    assert_eq!(
+        namespaces[..5],
+        ["--mount", "--ipc", "--propagation", "private", "bash"]
     );
     let argv = host.argv().expect("setpriv was not reached");
     let mut expected: Vec<String> = SANDBOX.iter().map(|s| (*s).to_owned()).collect();

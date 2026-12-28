@@ -13,8 +13,9 @@
 >
 > A REST surface does exist, in `crates/mbongo-api`, but it is small and
 > differently named: `/blocks`, `/blocks/:hash`, `/transactions/:hash`,
-> `/accounts/:address`, `/validators`. It has no versioned prefix and no
-> compute, governance or staking endpoints.
+> `/accounts/:address`, `/validators`, and the health and transaction status
+> endpoints of [`architecture/NODE_STATUS_ENDPOINTS.md`](architecture/NODE_STATUS_ENDPOINTS.md).
+> It has no versioned prefix and no compute, governance or staking endpoints.
 >
 > For the JSON-RPC contract, which is the interface the SDK and CLI use, see
 > [`specs/rpc_v0.2.md`](specs/rpc_v0.2.md) (**FROZEN**).

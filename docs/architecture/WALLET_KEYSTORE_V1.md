@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **PROPOSED, NON-NORMATIVE.** A design for review (S2 B0). It authorizes no implementation, and becomes binding only when the maintainer approves it. |
+| **Status** | **PROPOSED, NON-NORMATIVE, DEFERRED.** A design for review (S2 B0). It authorizes no implementation, and becomes binding only when the maintainer approves it. On 2026-12-11 the maintainer deferred it until a post-quantum cryptographic architecture is approved ([`MVP_v0.2_NETWORK_READINESS.md`](../product/MVP_v0.2_NETWORK_READINESS.md) §8.1). The choices of section 13 stay open. |
 | **Kind** | Off-chain file format and local key handling for `mbongo-wallet`. Not consensus, not a protocol surface. |
 | **Date** | 2026-11-08 |
 | **Changes nothing in** | Ed25519 transaction, receipt or block signatures; RFC 0006 (#211) and its gates; S0; S1; the MVP v0.2 gates; any code |

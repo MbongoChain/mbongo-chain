@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::containment::{Containment, JobCgroup};
+use super::containment::{Containment, JobCgroup, ModelConnection};
 use crate::job::{
     JobSource, ResolvedJob, RunOutput, RuntimeAdapter, RuntimeFailed, RuntimeIdentity,
     UntrustedMetering,
@@ -31,6 +31,9 @@ pub const MAX_HEADER_BYTES: usize = 128;
 /// reports `JOB_LIMIT_WALL_TIME` first.
 const KILL_GRACE: Duration = Duration::from_millis(50);
 const POLL: Duration = Duration::from_millis(5);
+/// How long a job waits for a model server that is restarting.
+const MODEL_WAIT: Duration = Duration::from_secs(60);
+const MODEL_POLL: Duration = Duration::from_millis(200);
 
 /// How a provider runs one runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +46,8 @@ pub struct RunnerConfig {
     pub pass_env: Vec<String>,
     /// Parent of the per-job directories.
     pub work_dir: PathBuf,
+    /// The model server each job is connected to. Contained runners only.
+    pub model_socket: Option<PathBuf>,
 }
 
 /// A runtime reached through `mbongo-runner:v1`.
@@ -118,6 +123,14 @@ fn hex(bytes: &[u8]) -> String {
     hex::encode(bytes)
 }
 
+/// [`RuntimeFailed`] says nothing more, by design, and covers every step below:
+/// this names the step in the debug log. Pass step names and I/O error kinds
+/// only, never a path or what the runner wrote.
+fn failed(step: impl std::fmt::Display) -> RuntimeFailed {
+    log::debug!("runner failed: {step}");
+    RuntimeFailed
+}
+
 /// A contained runner is under another account, so the service cannot signal
 /// it, and its descendants are the cgroup's to kill anyway.
 fn kill(child: &mut Child, group: Option<&JobCgroup>) {
@@ -181,7 +194,34 @@ impl SubprocessRuntime {
         Ok(dir)
     }
 
-    fn spawn(&self, dir: &Path, group: Option<&JobCgroup>) -> io::Result<Child> {
+    /// The job's connection to its model server, if this runtime has one. A
+    /// server that restarts is waited for, within the job's own deadline.
+    fn connect_model(&self, deadline: Instant) -> io::Result<Option<ModelConnection>> {
+        let Some(socket) = &self.config.model_socket else {
+            return Ok(None);
+        };
+        let containment =
+            self.containment.as_ref().ok_or(io::Error::from(io::ErrorKind::Unsupported))?;
+        let deadline = deadline.min(Instant::now() + MODEL_WAIT);
+        loop {
+            match containment.connect_model(socket) {
+                Ok(connection) => return Ok(Some(connection)),
+                Err(e)
+                    if e.kind() != io::ErrorKind::PermissionDenied && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(MODEL_POLL);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn spawn(
+        &self,
+        dir: &Path,
+        group: Option<&JobCgroup>,
+        model: Option<&ModelConnection>,
+    ) -> io::Result<Child> {
         let (program, args) = self
             .config
             .command
@@ -202,7 +242,7 @@ impl SubprocessRuntime {
             }
         }
         if let Some(group) = group {
-            group.confine(&mut command);
+            group.confine(&mut command, model);
         }
         command.spawn()
     }
@@ -216,23 +256,33 @@ impl RuntimeAdapter for SubprocessRuntime {
     fn run(&self, job: &ResolvedJob, input: &[u8]) -> Result<RunOutput, RuntimeFailed> {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(job.spec.max_wall_ms) + KILL_GRACE;
-        let dir = self.job_dir(job).map_err(|_| RuntimeFailed)?;
+        let dir = self
+            .job_dir(job)
+            .map_err(|e| failed(format_args!("job directory: {}", e.kind())))?;
         // Declared after `dir`: what is left in the cgroup dies first.
         let group = match &self.containment {
             Some(c) => {
                 let label = hex(&job.digest[..8]);
-                Some(c.job(job.spec.max_memory_mib, &label).map_err(|_| RuntimeFailed)?)
+                Some(c.job(job.spec.max_memory_mib, &label).map_err(|_| failed("cgroup"))?)
             }
             None => None,
         };
         let group = group.as_ref();
-        let mut child = self.spawn(&dir.0, group).map_err(|_| RuntimeFailed)?;
+        let mut child = {
+            let model = self
+                .connect_model(deadline)
+                .map_err(|e| failed(format_args!("model server: {}", e.kind())))?;
+            // The runner has its own copy: this one closes here, so the server
+            // sees the connection end with the job.
+            self.spawn(&dir.0, group, model.as_ref())
+                .map_err(|e| failed(format_args!("spawn: {}", e.kind())))?
+        };
 
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             kill(&mut child, group);
-            return Err(RuntimeFailed);
+            return Err(failed("missing pipe"));
         };
         let mut request =
             format!("{RUNNER_CONTRACT} {} {}\n", hex(&job.digest), input.len()).into_bytes();
@@ -253,42 +303,45 @@ impl RuntimeAdapter for SubprocessRuntime {
 
         let collected = loop {
             match response.try_recv() {
-                Ok(r) => break Some(r),
-                Err(mpsc::TryRecvError::Disconnected) => break None,
+                Ok(r) => break Ok(r),
+                Err(mpsc::TryRecvError::Disconnected) => break Err("response reader stopped"),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             if Instant::now() >= deadline {
-                break None;
+                break Err("deadline before the response");
             }
             std::thread::sleep(POLL);
         };
         let raw = match collected {
-            Some(Response::Output(bytes)) => bytes,
-            Some(Response::TooLarge(bytes)) => {
+            Ok(Response::Output(bytes)) => bytes,
+            Ok(Response::TooLarge(bytes)) => {
                 kill(&mut child, group);
                 return Ok(RunOutput {
                     raw: bytes,
                     metering: UntrustedMetering::default(),
                 });
             }
-            Some(Response::Malformed) | None => {
+            Ok(Response::Malformed) => {
                 kill(&mut child, group);
-                return Err(RuntimeFailed);
+                return Err(failed("malformed or missing response"));
+            }
+            Err(step) => {
+                kill(&mut child, group);
+                return Err(failed(step));
             }
         };
-        let success = loop {
+        let exit = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
+                Ok(Some(status)) if status.success() => break Ok(()),
+                Ok(Some(_)) => break Err("unsuccessful exit"),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
                 _ => {
                     kill(&mut child, group);
-                    break false;
+                    break Err("no exit before the deadline");
                 }
             }
         };
-        if !success {
-            return Err(RuntimeFailed);
-        }
+        exit.map_err(failed)?;
         Ok(RunOutput {
             raw,
             metering: UntrustedMetering {

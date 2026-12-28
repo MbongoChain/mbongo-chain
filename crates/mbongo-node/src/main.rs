@@ -23,6 +23,10 @@
 #[cfg(feature = "alloc-stats")]
 mod alloc_stats;
 mod backend;
+mod forward_config;
+#[cfg(test)]
+mod forward_fixtures;
+mod forward_listener;
 mod genesis_dir;
 mod mempool;
 mod producer_key;
@@ -34,7 +38,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 
+use backend::forwarder::Forwarder;
 use backend::NodeBackend;
+use forward_config::{ListenerConfig, ProducerEndpoint};
 use mbongo_network::{
     InboundBlock, P2PNode, RpcBackend, SyncCommand, SyncEvent, SyncResponse, MAX_RANGE,
 };
@@ -131,6 +137,35 @@ struct Args {
     #[arg(long, value_name = "HEIGHT")]
     producer_start_alone: Option<u64>,
 
+    /// The producer's JSON-RPC, where this node sends the transactions it is
+    /// given: http://<loopback address>:<port>/rpc. Without it, a node that is
+    /// not the producer refuses submissions. Never with --producer. Loopback
+    /// only: the producer's RPC has no authentication
+    #[arg(long, value_name = "URL", group = "route")]
+    producer_rpc_url: Option<String>,
+
+    /// The producer on another host: a mbongo-producer-endpoint-v1 file, with
+    /// its address and the certificates of both sides. Instead of
+    /// --producer-rpc-url, and never with --producer
+    #[arg(long, value_name = "FILE", group = "route")]
+    producer_endpoint: Option<std::path::PathBuf>,
+
+    /// Take transactions from the nodes that a mbongo-forward-listener-v1 file
+    /// lists, over TLS with a certificate on each side. Only with --producer
+    #[arg(long, value_name = "FILE")]
+    forward_listener: Option<std::path::PathBuf>,
+
+    /// Longest time one forwarded transaction may take, in milliseconds
+    /// (100 to 60000)
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 5000,
+        requires = "route",
+        value_parser = clap::value_parser!(u64).range(100..=60_000)
+    )]
+    forward_timeout_ms: u64,
+
     /// Block production interval in seconds (only used with --producer)
     #[arg(long, default_value = "5")]
     block_time: u64,
@@ -177,6 +212,76 @@ fn resolve_bind_addr(host: &str, port: u16, flag: &str) -> Result<SocketAddr, St
         format!("invalid {flag} value {host:?}: expected an IP literal, e.g. 127.0.0.1 or 0.0.0.0")
     })?;
     Ok(SocketAddr::new(ip, port))
+}
+
+/// Outside --dev, a producer keeps its ordinary RPC on this host: that RPC has
+/// no authentication, and serves `produce_block`.
+fn check_producer_rpc(args: &Args, rpc: SocketAddr) -> Result<(), String> {
+    if args.producer && !args.genesis.dev && !rpc.ip().is_loopback() {
+        return Err(
+            "--producer needs a loopback --rpc-host outside --dev: its RPC has no authentication \
+             and can produce blocks. Followers use --forward-listener"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The route to the producer that the flags name, for a node of `chain_id`,
+/// and what its operator should know. Its TLS key may be none of `chain_keys`.
+fn producer_route(
+    args: &Args,
+    chain_id: mbongo_core::ChainId,
+    chain_keys: &[[u8; 32]],
+) -> Result<Option<(Forwarder, Vec<String>)>, String> {
+    if args.producer && (args.producer_rpc_url.is_some() || args.producer_endpoint.is_some()) {
+        return Err(
+            "--producer-rpc-url and --producer-endpoint cannot be used with --producer, which \
+             admits transactions itself"
+                .to_string(),
+        );
+    }
+    let timeout = std::time::Duration::from_millis(args.forward_timeout_ms);
+    match (&args.producer_rpc_url, &args.producer_endpoint) {
+        (None, None) => Ok(None),
+        (Some(url), None) => {
+            Forwarder::loopback(url, timeout, chain_id).map(|route| Some((route, Vec::new())))
+        }
+        (None, Some(file)) => {
+            let endpoint = ProducerEndpoint::load(file, chain_keys)
+                .map_err(|e| format!("--producer-endpoint {e}"))?;
+            let mut notes = vec![
+                format!("with certificate {}", endpoint.fingerprint),
+                format!(
+                    "over at most {} kept connections",
+                    backend::forwarder::MAX_SECURE_CONNECTIONS
+                ),
+            ];
+            notes.extend(endpoint.notice.clone());
+            Forwarder::secure(endpoint.url, endpoint.tls, timeout, chain_id)
+                .map(|route| Some((route, notes)))
+        }
+        // clap enforces the group; this keeps the code total.
+        (Some(_), Some(_)) => {
+            Err("--producer-rpc-url and --producer-endpoint exclude each other".to_string())
+        }
+    }
+}
+
+/// The producer's forward listener, if the flags ask for one.
+fn forward_listener_config(
+    args: &Args,
+    chain_keys: &[[u8; 32]],
+) -> Result<Option<ListenerConfig>, String> {
+    let Some(file) = &args.forward_listener else {
+        return Ok(None);
+    };
+    if !args.producer {
+        return Err("--forward-listener is only used with --producer".to_string());
+    }
+    ListenerConfig::load(file, chain_keys)
+        .map(Some)
+        .map_err(|e| format!("--forward-listener {e}"))
 }
 
 /// The protocol lock this binary implements (informational; see the lock).
@@ -266,6 +371,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    check_producer_rpc(&args, rpc_addr)?;
+
+    let node_identity =
+        args.node_key_file.as_deref().map(mbongo_network::load_node_key).transpose()?;
+
+    // The TLS key of forwarding is for that alone: it may be neither the
+    // network's authority nor this node's P2P identity.
+    let mut chain_keys = vec![selected.genesis.authority().0];
+    if let Some(key) = node_identity.as_ref().and_then(|k| k.public().try_into_ed25519().ok()) {
+        chain_keys.push(key.to_bytes());
+    }
+    // A wrong route to the producer, or a wrong listener, stops the node before
+    // any data is opened.
+    let route = producer_route(&args, selected.genesis.chain_id, &chain_keys)?;
+    let forward_listener = match forward_listener_config(&args, &chain_keys)? {
+        Some(config) => {
+            let socket = tokio::net::TcpListener::bind(config.listen)
+                .await
+                .map_err(|e| format!("--forward-listener: cannot use {}: {e}", config.listen))?;
+            Some((socket, config))
+        }
+        None => None,
+    };
+
     println!("Starting Mbongo Chain node...");
     // Operator version visibility (not a protocol field, not negotiated):
     // the authority this binary implements. See
@@ -276,6 +405,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  RPC:      http://{rpc_addr}");
     println!("  REST:     http://{rest_addr}");
     println!("  P2P:      0.0.0.0:{}", args.p2p_port);
+    match &route {
+        Some((route, notes)) => {
+            println!("  Forward:  transactions go to {}", route.target());
+            for note in notes {
+                println!("            {note}");
+            }
+        }
+        None if args.producer => {}
+        None => println!("  Forward:  none, submitted transactions are refused"),
+    }
+
+    if let Some((_, config)) = &forward_listener {
+        println!(
+            "  Forward:  from {} listed nodes, on {}",
+            config.followers, config.listen
+        );
+        println!("            with certificate {}", config.fingerprint);
+        let limits = forward_listener::Limits::default();
+        println!(
+            "            at most {} connections: {} before authorization, {} after",
+            limits.connections(),
+            limits.pending,
+            limits.established
+        );
+        if let Some(notice) = &config.notice {
+            println!("            {notice}");
+        }
+    }
 
     if let Some(name) = &args.name {
         println!("  Name:     {name}");
@@ -283,9 +440,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mempool_config =
         mempool::MempoolConfig::new(args.mempool_max_pending, args.mempool_ttl_secs)?;
-
-    let node_identity =
-        args.node_key_file.as_deref().map(mbongo_network::load_node_key).transpose()?;
 
     // The data directory must be new, an interrupted initialization of this
     // genesis, or this chain; anything else is refused unopened.
@@ -315,6 +469,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = NodeBackend::with_mempool_config(storage, args.producer, mempool_config);
     if let Some(seed) = &producer_seed {
         backend.set_producer_key(seed);
+    }
+    if let Some((route, _)) = route {
+        backend.set_forwarder(route);
     }
     // An authority outside --dev waits to catch up, and stops on a signed
     // block above its tip (RFC 0006 §3). --dev does neither.
@@ -398,6 +555,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // ── Forward listener ───────────────────────────────────────────────
+    let forward_backend = backend.clone();
+    let forward_handle = tokio::spawn(async move {
+        match forward_listener {
+            Some((socket, config)) => {
+                let limits = forward_listener::Limits::default();
+                forward_listener::run(socket, config, limits, forward_backend).await;
+            }
+            None => std::future::pending().await,
+        }
+    });
+
     // ── REST ───────────────────────────────────────────────────────────
     let rest_backend = backend.clone();
     let rest_handle = tokio::spawn(async move {
@@ -457,6 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Wait for any task to finish (normally they run forever).
     tokio::select! {
         _ = rpc_handle => eprintln!("RPC server exited"),
+        _ = forward_handle => eprintln!("Forward listener exited"),
         _ = rest_handle => eprintln!("REST server exited"),
         _ = p2p_handle => eprintln!("P2P event loop exited"),
         _ = sync_handle => eprintln!("Sync service exited"),
@@ -532,6 +702,8 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
         tracker.release_expired(now);
         tracker.poll_heights(now);
         send_due_requests(&backend, &mut tracker, &cmd_tx, now);
+        let (connected, highest) = tracker.summary();
+        backend.report_peers(connected, highest);
         let wake = tracker.next_wake(now);
         tokio::select! {
             // ── Inbound block announcements (push) ──────────
@@ -606,7 +778,10 @@ async fn run_sync_orchestrator<S: mbongo_storage::Storage + Send + Sync + 'stati
                             }
                         }
                         SyncResponse::Error(e) => {
-                            log::warn!("Sync error from {peer_id}: {e}");
+                            log::warn!(
+                                "Sync error from {peer_id}: {}",
+                                mbongo_network::log_text::Untrusted(&e)
+                            );
                             tracker.error_answered(peer_id, now);
                         }
                     },
@@ -838,6 +1013,134 @@ mod tests {
         assert_eq!(args.p2p_host, std::net::Ipv4Addr::LOCALHOST);
         // The flag takes no value.
         assert!(Args::try_parse_from(["mbongo-node", "--dev", "--no-mdns", "true"]).is_err());
+    }
+
+    /// F12: every wrong route is refused before the node opens anything, and
+    /// the message names no credentials.
+    #[test]
+    fn a_producer_route_is_loopback_http_and_never_with_producer() {
+        let chain_id = mbongo_core::Genesis::dev().chain_id;
+        let route = |extra: &[&str]| {
+            let args = ["mbongo-node", "--dev"].iter().chain(extra).copied();
+            producer_route(&Args::try_parse_from(args).unwrap(), chain_id, &[])
+                .map(|f| f.map(|(route, _)| route.target().to_string()))
+        };
+        assert_eq!(route(&[]), Ok(None));
+        for url in ["http://127.0.0.1:9944/rpc", "http://[::1]:9944/rpc"] {
+            assert_eq!(
+                route(&["--producer-rpc-url", url]),
+                Ok(Some(url.to_string()))
+            );
+        }
+        let refused = [
+            ("not a url", "not a URL"),
+            ("https://127.0.0.1:9944/rpc", "expected http://"),
+            ("http://127.0.0.1:9944/", "the path must be /rpc"),
+            ("http://127.0.0.1:9944/rpc?x=1", "the path must be /rpc"),
+            ("http://user:secret@127.0.0.1:9944/rpc", "credentials"),
+            ("http://10.0.0.5:9944/rpc", "loopback"),
+            ("http://0.0.0.0:9944/rpc", "loopback"),
+            ("http://producer:9944/rpc", "loopback"),
+            ("http://localhost:9944/rpc", "loopback"),
+        ];
+        assert_eq!(refused.len(), 9, "cases stated before they run");
+        for (url, why) in refused {
+            let err = route(&["--producer-rpc-url", url]).unwrap_err();
+            assert!(err.contains(why), "{url}: {err}");
+            assert!(!err.contains("secret"), "{err}");
+        }
+        let err = route(&[
+            "--producer",
+            "--producer-rpc-url",
+            "http://127.0.0.1:9944/rpc",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--producer"), "{err}");
+    }
+
+    #[test]
+    fn the_forward_timeout_is_bounded_and_needs_a_route() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(["mbongo-node", "--dev"].iter().chain(extra).copied())
+        };
+        assert_eq!(parse(&[]).unwrap().forward_timeout_ms, 5000);
+        assert!(parse(&["--forward-timeout-ms", "1000"]).is_err());
+        let url = "http://127.0.0.1:9944/rpc";
+        for (ms, ok) in [
+            ("99", false),
+            ("100", true),
+            ("60000", true),
+            ("60001", false),
+        ] {
+            let args = ["--producer-rpc-url", url, "--forward-timeout-ms", ms];
+            assert_eq!(parse(&args).is_ok(), ok, "{ms}");
+        }
+    }
+
+    /// T14: the producer's ordinary RPC stays on its host, outside --dev.
+    #[test]
+    fn a_producer_keeps_its_rpc_on_loopback_outside_dev() {
+        let check = |flags: &[&str]| {
+            let args = parse(flags).unwrap();
+            let rpc = resolve_bind_addr(&args.rpc_host, args.rpc_port, "--rpc-host").unwrap();
+            check_producer_rpc(&args, rpc)
+        };
+        let net = ["--genesis", "net.json"];
+        let with = |extra: &[&'static str]| [&net[..], extra].concat();
+        for host in ["0.0.0.0", "10.0.0.5", "::", "fe80::1"] {
+            let err = check(&with(&["--producer", "--rpc-host", host])).unwrap_err();
+            assert!(err.contains("--forward-listener"), "{err}");
+            // A follower may serve its clients, and --dev is unchanged.
+            assert_eq!(check(&with(&["--rpc-host", host])), Ok(()));
+            assert_eq!(check(&["--dev", "--producer", "--rpc-host", host]), Ok(()));
+        }
+        assert_eq!(check(&with(&["--producer"])), Ok(()));
+        assert_eq!(check(&with(&["--producer", "--rpc-host", "::1"])), Ok(()));
+    }
+
+    /// T6, T14: one route, and one side of it, per node.
+    #[test]
+    fn the_secure_route_and_the_listener_each_have_their_node() {
+        let files = forward_fixtures::Files::new();
+        let write = |name: &str, file: &serde_json::Value| {
+            files.write(name, &file.to_string()).to_str().unwrap().to_string()
+        };
+        let endpoint = write("endpoint.json", &files.endpoint("follower-a", 9955));
+        let listener = write("listener.json", &files.listener(&["follower-a"]));
+        let chain_id = mbongo_core::Genesis::dev().chain_id;
+        let route = |args: &Args| {
+            producer_route(args, chain_id, &[]).map(|r| r.map(|(f, n)| (f.target().to_string(), n)))
+        };
+
+        let args = parse(&["--dev", "--producer-endpoint", &endpoint]).unwrap();
+        let (target, notes) = route(&args).unwrap().unwrap();
+        assert_eq!(target, "https://localhost:9955/rpc");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(forward_listener_config(&args, &[]).unwrap().is_none());
+        let timeout = ["--forward-timeout-ms", "900"];
+        assert!(parse(&[&["--dev", "--producer-endpoint", "x"], &timeout[..]].concat()).is_ok());
+
+        // Two routes are never both set, so neither can stand in for the other.
+        let url = "http://127.0.0.1:9944/rpc";
+        let both = [
+            "--dev",
+            "--producer-endpoint",
+            "x",
+            "--producer-rpc-url",
+            url,
+        ];
+        let err = parse(&both).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let args = parse(&["--dev", "--producer", "--producer-endpoint", &endpoint]).unwrap();
+        assert!(route(&args).unwrap_err().contains("--producer"));
+
+        let args = parse(&["--dev", "--producer", "--forward-listener", &listener]).unwrap();
+        assert!(forward_listener_config(&args, &[]).unwrap().is_some());
+        let args = parse(&["--dev", "--forward-listener", &listener]).unwrap();
+        let Err(err) = forward_listener_config(&args, &[]) else {
+            panic!("a follower may not listen");
+        };
+        assert!(err.contains("only used with --producer"), "{err}");
     }
 
     #[test]
@@ -1080,6 +1383,61 @@ mod tests {
         fn failed(&self, peer_id: libp2p::PeerId, kind: mbongo_network::SyncRequestKind) {
             self.events.send(SyncEvent::RequestFailed { peer_id, kind }).unwrap();
         }
+    }
+
+    /// Every log record of this test process, from the first call on.
+    fn captured() -> &'static std::sync::Mutex<Vec<String>> {
+        struct Capture;
+        static LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+            std::sync::OnceLock::new();
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                let line = format!("{} {}", record.level(), record.args());
+                captured().lock().unwrap().push(line);
+            }
+            fn flush(&self) {}
+        }
+        LINES.get_or_init(|| {
+            let _ = log::set_boxed_logger(Box::new(Capture));
+            log::set_max_level(log::LevelFilter::Trace);
+            std::sync::Mutex::default()
+        })
+    }
+
+    /// A peer's error text is written on one line, escaped and bounded, so the
+    /// peer cannot write lines of its own into this node's log.
+    #[tokio::test(start_paused = true)]
+    async fn a_peers_error_text_cannot_forge_a_log_line() {
+        captured();
+        let mut h = harness();
+        let peer = libp2p::PeerId::random();
+        h.report(peer, 0).await;
+        let forged = format!(
+            "nothing\nWARN Applied incoming block: height=9\r\u{1b}[2K{}",
+            "x".repeat(20_000)
+        );
+        h.answer(peer, SyncResponse::Error(forged));
+        let mut line = None;
+        for _ in 0..1000 {
+            let lines = captured().lock().unwrap().clone();
+            line = lines
+                .into_iter()
+                .find(|l| l.contains(&peer.to_string()) && l.contains("Sync error"));
+            if line.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let line = line.expect("the error was not logged");
+        assert!(line.starts_with("WARN Sync error from"), "{line}");
+        assert!(!line.contains(['\n', '\r', '\u{1b}']), "{line}");
+        assert!(line.contains("nothing\\nWARN Applied"), "{line}");
+        assert!(line.len() < 1_000, "{} bytes", line.len());
+        assert!(line.ends_with("bytes in all)"), "{line}");
+        h.task.abort();
     }
 
     fn is_blocks_to(command: &SyncCommand, peer: libp2p::PeerId) -> bool {

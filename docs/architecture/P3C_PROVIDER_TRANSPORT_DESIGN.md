@@ -74,6 +74,9 @@ Each step proves one thing, and none stands in for another:
 operator holding a trusted certificate could front another executor until step 5
 fails. P4's signed declaration is the place to close this.
 
+> **Since 2026-12-17,** a service behind a gateway signs its certificate:
+> [`GATEWAY_CONFIDENTIAL_COMPUTE.md`](GATEWAY_CONFIDENTIAL_COMPUTE.md). `provider-endpoint-v1` is unchanged, and still does not.
+
 ## 4. Certificates and trust
 
 - **Trust anchors are per provider.** The client's root store is built from this

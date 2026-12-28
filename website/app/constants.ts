@@ -1,7 +1,9 @@
 export const SITE = {
-  name: "Mbongo Chain",
+  name: "Mbongo Labs",
+  protocol: "MbongoChain",
+  tagline: "Infrastructure for the intelligent economy.",
   description:
-    "A Rust-native Layer-1 focused on deterministic verification of off-chain compute. Mbongo Chain verifies AI inference and other off-chain computation using cryptographic receipts and deterministic replay. No hype. Just verifiable compute.",
+    "Mbongo Labs builds MbongoChain, an experimental blockchain for verifiable compute. Work runs off-chain. The chain records which task was asked for, and a signed receipt for its result.",
   domain: "mbongochain.org",
 };
 
@@ -10,6 +12,13 @@ export const GITHUB = {
   issues: "https://github.com/MbongoChain/mbongo-chain/issues",
   issuesPhase2:
     "https://github.com/MbongoChain/mbongo-chain/issues?q=is%3Aissue+label%3Aphase-2",
+  explorer: "https://github.com/MbongoChain/mbongo-chain/tree/dev/mbongo-explorer",
+  milestone:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md#13-first-run-on-separate-machines-2026-12-15",
+  vision:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/strategy/MBONGO_LABS_VISION.md",
+  inferenceNotes:
+    "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/product/AI_INFERENCE_DEMONSTRATION_2026-12-16.md",
   contributing:
     "https://github.com/MbongoChain/mbongo-chain/blob/main/CONTRIBUTING.md",
   readme: "https://github.com/MbongoChain/mbongo-chain/blob/main/README.md",
@@ -19,11 +28,11 @@ export const GITHUB = {
     onboarding:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/onboarding.md",
     bountyLedger:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/BOUNTY_LEDGER_PUBLIC.md",
+      "https://github.com/MbongoChain/mbongo-chain/blob/fec6b3ed058ab304d66dcf41ecfacbbc1a2a9589/docs/BOUNTY_LEDGER_PUBLIC.md",
     vision:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/vision.md",
-    architecture:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/architecture_master_overview.md",
+      "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/VISION_v2.md",
+    index:
+      "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/INDEX.md",
     gettingStarted:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/getting_started.md",
   },
@@ -33,6 +42,6 @@ export const NAV_LINKS = [
   { href: "/", label: "Home" },
   { href: "/roadmap/", label: "Roadmap" },
   { href: "/contribute/", label: "Contribute" },
-  { href: "/bounties/", label: "Bounties" },
+  { href: "/bounties/", label: "Contribution record" },
   { href: "/docs/", label: "Docs" },
 ] as const;

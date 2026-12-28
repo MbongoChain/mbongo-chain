@@ -34,9 +34,9 @@ pub async fn run_sync_service<S: Storage + Send + Sync + 'static>(
         }
         let response = handle_request(storage.as_ref(), &inbound.request);
         debug!(
-            "Sync response to {}: {:?}",
+            "Sync response to {}: {}",
             inbound.peer,
-            response_summary(&response)
+            mbongo_network::log_text::Summary(&response)
         );
         let cmd = inbound.respond(response);
         if cmd_tx.send(cmd).is_err() {
@@ -89,14 +89,5 @@ fn handle_request<S: Storage>(storage: &S, request: &SyncRequest) -> SyncRespons
 
             SyncResponse::Blocks(blocks)
         }
-    }
-}
-
-/// Short summary for logging without dumping entire blocks.
-fn response_summary(resp: &SyncResponse) -> String {
-    match resp {
-        SyncResponse::Height(h) => format!("Height({h})"),
-        SyncResponse::Blocks(blocks) => format!("Blocks(count={})", blocks.len()),
-        SyncResponse::Error(e) => format!("Error({e})"),
     }
 }

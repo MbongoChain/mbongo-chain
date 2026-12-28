@@ -203,6 +203,7 @@ How to read the result:
 | C14 and C35 | The probe task never reaches the worker: registration refuses it, because no job spec matches. Stricter than the reference, and it means the worker's own check is not exercised on this path |
 | Faults | Crashes are injected in process, through the worker. Real process crashes are `provider_durability`'s and `provider_harness`'s |
 | Chain and clock | A chain double and a manual clock. A real node is `provider_harness`'s |
+| Wall-time limit | The job spec is the vector's with `max_wall_ms` raised from 5 s to 30 s: the limit also bounds the start of Node, which can take seconds the first time on a CI runner. The deadline itself is `provider_contract`'s (`s2_4`) |
 | Runner | Not contained. The suite says nothing about isolation, which `provider_harness --contained` tests |
 
 ## Versioning

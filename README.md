@@ -115,8 +115,14 @@ cargo run --bin mbongo-node -- --dev --no-mdns --producer --block-time 5 --rpc-p
 **Terminal 2 — Follower:**
 
 ```powershell
-cargo run --bin mbongo-node -- --dev --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30333 --rpc-port 9945 --rest-port 8081 --p2p-port 30334 --data-dir data_follower
+cargo run --bin mbongo-node -- --dev --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30333 --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9945 --rest-port 8081 --p2p-port 30334 --data-dir data_follower
 ```
+
+A follower holds no transaction. It sends each one it is given to the producer at
+`--producer-rpc-url`, and answers with the hash only once the producer has admitted it.
+Without that flag it refuses them. The address must be on the same host (loopback): the
+producer's RPC has no authentication. For a producer on another host, both sides need
+certificates: see [`docs/runbooks/AUTHENTICATED_FORWARDING.md`](docs/runbooks/AUTHENTICATED_FORWARDING.md).
 
 Every node needs exactly one of `--dev` (the built-in dev genesis, public test
 keys) and `--genesis <file>` (a network defined by its genesis file, RFC 0006
@@ -308,7 +314,8 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md).
 | **v0.2** | Devnet stable | Multi-node devnet, single producer, block sync. **SUPERSEDED by v0.3.** |
 | **v0.3** | Receipt anchoring devnet | RFC 0002 implemented: typed transaction payloads, `AnchorReceipt` consensus rules, receipts column family, protocol string bump. Network-incompatible with v0.2; fresh genesis. **SUPERSEDED by v0.4** (see [PROTOCOL_LOCK_v0.3.md](./docs/specs/PROTOCOL_LOCK_v0.3.md)). |
 | **v0.4** | Compute task commitment devnet | RFC 0005 implemented: `ComputeTask` payload, `task_id`, rules (k)–(s), tasks column family (schema 3), receipts bound to committed tasks, rpc_v0.3, reference worker and conformance suite off-chain. Fresh genesis. **FROZEN** (see [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md)). |
-| **MVP v0.1** | First product (frozen scope) | One client (Kaayu), one workload (CV text → JSON profile), one Mbongo-operated CPU worker on llama.cpp with a pinned open model, data off-chain on the PUBLIC profile, anchored receipt verified by the client. No protocol change. See [docs/product/MVP_v0.1.md](./docs/product/MVP_v0.1.md). **RELEASED** as `mvp-v0.1.0` (controlled launch; see [MVP_v0.1.0_RELEASE.md](./docs/product/MVP_v0.1.0_RELEASE.md)); next: observation only ([POST_MVP_KAAYU_OBSERVATION.md](./docs/product/POST_MVP_KAAYU_OBSERVATION.md)). |
+| **MVP v0.1** | First product (frozen scope) | One client (Kaayu), one workload (CV text → JSON profile), one Mbongo-operated CPU worker on llama.cpp with a pinned open model, data off-chain on the PUBLIC profile, anchored receipt verified by the client. No protocol change. See [docs/product/MVP_v0.1.md](./docs/product/MVP_v0.1.md). **RELEASED** as `mvp-v0.1.0` (controlled launch; see [MVP_v0.1.0_RELEASE.md](./docs/product/MVP_v0.1.0_RELEASE.md)); **superseded, do not deploy it**: build from a verified `dev` commit as [PRIVATE_NETWORK_DEPLOYMENT.md](./docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md) describes, until the next release; next: observation only ([POST_MVP_KAAYU_OBSERVATION.md](./docs/product/POST_MVP_KAAYU_OBSERVATION.md)). |
+| **Private alpha** | Compute on a private network | Running since 2026-12-15 on three machines, with a producer run by one operator. Since 2026-12-17: an isolated Linux provider with a real model (Qwen3-4B, CPU), accepted accounts with limits, signed declarations, an operator's console, and [Mbongo Chat](./mbongo-chat/README.md) for invited people, with several providers, fallback and a verified receipt for each answer. Synthetic, non-sensitive text only. Protocol unchanged. **Next: a first external provider** ([what it takes](./docs/integration/FIRST_EXTERNAL_PROVIDER.md)), then GPU and streaming, each with its own decision. No public access, no payment. |
 | **v0.5+** | Compute verification expansion | Receipt RPC activation, challenge mechanism, PoS minimal, SDK release. |
 | **v1.0** | Verified inference primitive | Receipt verification live. No on-chain AI execution. |
 | **v2+** | Optional PoUW | On-chain execution as opt-in extension. PoUW, TEE, ZK-ML are **future** — not current. |

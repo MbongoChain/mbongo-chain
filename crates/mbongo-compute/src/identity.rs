@@ -11,7 +11,7 @@
 //! Only the executor identity is cryptographic. Everything else is an
 //! opaque, off-chain identifier that never touches consensus.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use mbongo_core::Address;
 
 /// A 32-byte opaque identifier, hex on display.
@@ -158,12 +158,11 @@ pub fn possession_message(domain: &str, context: &[u8], challenge: &Challenge) -
     m
 }
 
-/// Verifies an Ed25519 signature by `address` over `message`.
+/// Verifies an Ed25519 signature by `address` over `message`, under the
+/// strict definition of RFC 0006 §3 that transactions, blocks and receipts
+/// already use ([`mbongo_core::crypto::verify_ed25519_strict`]).
 pub fn verify_signature(address: &Address, message: &[u8], signature: &[u8; 64]) -> bool {
-    let Ok(pk) = VerifyingKey::from_bytes(&address.0) else {
-        return false;
-    };
-    pk.verify(message, &Signature::from_bytes(signature)).is_ok()
+    mbongo_core::crypto::verify_ed25519_strict(&address.0, message, signature)
 }
 
 /// Verifies a possession proof by `executor` over `(domain, context, challenge)`.
@@ -227,5 +226,50 @@ mod tests {
         assert_ne!(x, a.next("lease"));
         let mut c = IdSource::new([3u8; 32]);
         assert_ne!(x, c.next("attempt"));
+    }
+
+    /// Every case of the shared strict Ed25519 vectors gets the strict
+    /// verdict through `verify_signature`, which the HTTP authentication
+    /// layers, capabilities and possession proofs use. Keys of small order
+    /// are refused.
+    #[test]
+    fn signatures_follow_the_strict_definition() {
+        const STRICT: &str = include_str!("../../../test-vectors/signature/ed25519-strict-v2.json");
+        let v: serde_json::Value = serde_json::from_str(STRICT).expect("valid JSON");
+        assert_eq!(
+            v["fixture_version"].as_u64(),
+            Some(2),
+            "unsupported fixture version"
+        );
+        let field = |c: &serde_json::Value, k: &str| -> Vec<u8> {
+            hex::decode(c[k].as_str().expect("hex string")).expect("hex")
+        };
+        let cases = v["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 19, "case count");
+        let (mut valid, mut invalid, mut small_order_keys) = (0, 0, 0);
+        for c in cases {
+            let name = c["name"].as_str().expect("name");
+            let key: [u8; 32] = field(c, "public_key").try_into().expect("32-byte key");
+            let signature: [u8; 64] = field(c, "signature").try_into().expect("64-byte signature");
+            let expected = match c["expected"].as_str() {
+                Some("valid") => true,
+                Some("invalid") => false,
+                other => panic!("{name}: unknown verdict {other:?}"),
+            };
+            assert_eq!(
+                verify_signature(&Address(key), &field(c, "message"), &signature),
+                expected,
+                "{name}"
+            );
+            if expected {
+                valid += 1;
+            } else {
+                invalid += 1;
+            }
+            if c["rule"] == "key-small-order" {
+                small_order_keys += 1;
+            }
+        }
+        assert_eq!((valid, invalid, small_order_keys), (4, 15, 3));
     }
 }

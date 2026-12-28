@@ -20,6 +20,8 @@ pub mod capacity_log;
 pub mod frame_budget;
 /// Admission limits, quotas and counters for inbound P2P work (S3 A1).
 pub mod limits;
+/// Text and answers from peers, made safe for a log line.
+pub mod log_text;
 /// A stable P2P identity read from a file.
 pub mod node_key;
 /// Minimal libp2p networking node (ping, identify, mDNS, block-sync).
@@ -53,8 +55,12 @@ pub use crate::p2p_protocol::{
 pub use crate::resource_guard::{GuardMode, GuardSnapshot, P2pResourceGuard};
 pub use crate::rpc::{
     BackendError, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcError, RpcErrorCode,
+    SubmitFailure, FORWARDED_HEADER,
 };
-pub use crate::server::{router, serve_on_addr};
+pub use crate::server::{
+    forward_router, router, serve_on_addr, ForwardAccess, FORWARD_METHODS,
+    MAX_FORWARD_REQUEST_BYTES,
+};
 
 #[cfg(test)]
 mod tests {

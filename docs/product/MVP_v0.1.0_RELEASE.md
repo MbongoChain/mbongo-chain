@@ -1,6 +1,11 @@
 # Mbongo MVP v0.1.0 — release record
 
-**Status:** CURRENT (release record, non-consensus). Records what was released and what it does and does not provide. It decides nothing new: scope is decided by [`MVP_v0.1.md`](MVP_v0.1.md), operation by [`MVP_LAUNCH_RUNBOOK.md`](MVP_LAUNCH_RUNBOOK.md), the client surface by [`MVP_HTTP_CLI.md`](MVP_HTTP_CLI.md), security by [`MVP_LAUNCH_SECURITY_REVIEW.md`](../security/MVP_LAUNCH_SECURITY_REVIEW.md). Where this record and one of those disagree, that document wins and this one is wrong.
+> **Superseded (2026-12-14). Do not deploy `mvp-v0.1.0`.** This record is kept as history. Build any new network
+> from a `dev` commit whose push CI passed, as the deployment runbook
+> [`PRIVATE_NETWORK_DEPLOYMENT.md`](../runbooks/PRIVATE_NETWORK_DEPLOYMENT.md) describes, until the next release
+> replaces it. The tag is not moved or removed.
+
+**Status:** SUPERSEDED (release record, non-consensus; history). Records what was released and what it does and does not provide. It decides nothing new: scope is decided by [`MVP_v0.1.md`](MVP_v0.1.md), operation by [`MVP_LAUNCH_RUNBOOK.md`](MVP_LAUNCH_RUNBOOK.md), the client surface by [`MVP_HTTP_CLI.md`](MVP_HTTP_CLI.md), security by [`MVP_LAUNCH_SECURITY_REVIEW.md`](../security/MVP_LAUNCH_SECURITY_REVIEW.md). Where this record and one of those disagree, that document wins and this one is wrong.
 **Next phase:** observation only — [`POST_MVP_KAAYU_OBSERVATION.md`](POST_MVP_KAAYU_OBSERVATION.md) (O1).
 
 ## 1. Identity

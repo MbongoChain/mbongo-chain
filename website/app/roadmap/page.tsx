@@ -27,14 +27,17 @@ const phases = [
     description:
       "Active development targeting the dev branch. Open for contributions.",
     items: [
-      "CLI tooling for node management and wallet operations",
+      "CLI tooling for node management",
       "Testing framework and QA pipeline",
       "CI/CD and infrastructure automation",
-      "Testnet deployment and orchestration",
+      "Private network on separate machines: first run on December 15, 2026",
       "Verification receipts for off-chain compute",
+      "Private alpha of Mbongo Compute, December 17, 2026: an isolated provider runs a real open model on a processor",
+      "Mbongo Chat for invited testers: every answer comes with a verified receipt",
       "Deterministic replay harness",
-      "Explorer for verification inspection",
-      "SDK scaffolding (TypeScript, Python)",
+      "Read-only Explorer for blocks, transactions, compute tasks and receipts",
+      "TypeScript SDK",
+      "Block sync between nodes, and read and submit endpoints for operators",
     ],
   },
   {
@@ -42,11 +45,11 @@ const phases = [
     name: "Phase 3 — Consensus & Security",
     status: "planned" as const,
     description:
-      "Consensus mechanism implementation and security hardening.",
+      "Directions under research. Each needs its own approval, and protocol changes need an accepted RFC.",
     items: [
-      "Receipt verification protocol",
-      "Validator verification incentives",
-      "Fraud detection for compute claims",
+      "Post-quantum signatures and keys",
+      "Block production by more than one operator",
+      "Independent human security audit",
     ],
   },
   {
@@ -54,13 +57,12 @@ const phases = [
     name: "Phase 4 — Network & Testnet",
     status: "planned" as const,
     description:
-      "Node infrastructure, syncing, and public testnet launch.",
+      "Opening the network beyond its first operators. There is no public testnet today, and no date for one.",
     items: [
-      "Full node and guardian node implementation",
-      "Block sync and state sync protocols",
-      "Public devnet with explorer and faucet",
-      "Telemetry and monitoring infrastructure",
-      "RPC and API endpoints",
+      "Full acceptance of the private network",
+      "Published node binaries, with instructions",
+      "A first compute provider run by someone else. Nobody is admitted yet",
+      "A public test network, if and when these are done",
     ],
   },
 ];
@@ -108,7 +110,7 @@ export default function RoadmapPage() {
           Roadmap
         </h1>
         <p className="text-lg text-slate-600 dark:text-slate-400 max-w-2xl">
-          Development phases for Mbongo Chain. No fixed dates beyond completed
+          Development phases for MbongoChain. No fixed dates beyond completed
           milestones. Scope is defined by the repository.
         </p>
       </header>
@@ -200,12 +202,12 @@ export default function RoadmapPage() {
           Phase 3+ will be published when scope is finalized. For details, see
           the{" "}
           <a
-            href={`${GITHUB.repo}/blob/main/docs/roadmap.md`}
+            href={`${GITHUB.repo}/blob/dev/docs/product/MVP_v0.2_NETWORK_READINESS.md`}
             target="_blank"
             rel="noopener noreferrer"
             className="text-mbongo-600 dark:text-mbongo-400 hover:underline"
           >
-            full roadmap document
+            specification of the current stage
           </a>{" "}
           in the repository.
         </p>

@@ -36,9 +36,10 @@ const MEMORY_CEILING_MIB: u64 = 512;
 /// Processes and threads in one job, in the contained run.
 const MAX_PIDS: u64 = 256;
 /// Every way a contained start must be refused.
-const REFUSALS: usize = 23;
-/// Two key files, two directories, the journal, the lock, two `/proc` entries.
-const PROBED_PATHS: u64 = 8;
+const REFUSALS: usize = 32;
+/// Two key files, two directories, the journal, the lock, the accounts file, two
+/// `/proc` entries.
+const PROBED_PATHS: u64 = 9;
 const NO_CAPABILITIES: &str = "0000000000000000";
 /// The launcher's table.
 const NFT_TABLE: &str = "inet mbongo_runner";
@@ -98,6 +99,9 @@ struct Contained {
     runner_uid: u32,
     runner_gid: u32,
     provider_uid: u32,
+    provider_gid: u32,
+    model_uid: u32,
+    model_dir: PathBuf,
 }
 
 fn shell(script: &str) -> Result<(), String> {
@@ -138,6 +142,11 @@ impl Contained {
             bin.join("mbongo-runner-fixture.mjs"),
         )
         .map_err(|e| e.to_string())?;
+        std::fs::copy(
+            repo_root().join("scripts/fixtures/mbongo-model-server-fixture.mjs"),
+            bin.join("mbongo-model-server-fixture.mjs"),
+        )
+        .map_err(|e| e.to_string())?;
         let mut contained = Self {
             launcher: repo_root().join("scripts/provider-containment-linux.sh"),
             service,
@@ -147,6 +156,9 @@ impl Contained {
             runner_uid: 0,
             runner_gid: 0,
             provider_uid: 0,
+            provider_gid: 0,
+            model_uid: 0,
+            model_dir: PathBuf::new(),
         };
         let printed = contained.prepare()?;
         let value = |name: &str| {
@@ -159,6 +171,9 @@ impl Contained {
         contained.runner_uid = id("RUNNER_UID")?;
         contained.runner_gid = id("RUNNER_GID")?;
         contained.provider_uid = id("PROVIDER_UID")?;
+        contained.provider_gid = id("PROVIDER_GID")?;
+        contained.model_uid = id("MODEL_UID")?;
+        contained.model_dir = PathBuf::from(value("MODEL_DIR")?);
         contained.cgroup = PathBuf::from(value("CGROUP_ROOT")?);
         std::fs::create_dir_all(&contained.scratch).map_err(|e| e.to_string())?;
         shell(&format!(
@@ -169,6 +184,27 @@ impl Contained {
             base = base.display(),
         ))?;
         Ok(contained)
+    }
+
+    fn model_socket(&self) -> PathBuf {
+        self.model_dir.join("fixture.sock")
+    }
+
+    /// The stand-in for a model server, under the model servers' account.
+    async fn start_model(&self) -> Result<Process, String> {
+        let socket = self.model_socket();
+        let _ = std::fs::remove_file(&socket);
+        let model = self.model_uid.to_string();
+        let mut command = Command::new("setpriv");
+        command
+            .args(["--reuid", &model, "--regid", &model, "--clear-groups"])
+            .arg(on_path("node")?)
+            .arg(self.base.join("bin/mbongo-model-server-fixture.mjs"))
+            .arg(&socket)
+            .arg(self.model_dir.join("connections"));
+        let process = spawn_logged(command, &self.base.join("model.log"))?;
+        appears(&socket).await?;
+        Ok(process)
     }
 
     fn oom_kills(&self) -> Result<u64, String> {
@@ -229,6 +265,19 @@ fn service_command(contained: Option<&Contained>, config_file: &Path) -> Command
     // The node of this harness runs the dev genesis (RFC 0006 §2).
     command.arg("--config").arg(config_file).arg("--dev");
     command
+}
+
+async fn appears(path: &Path) -> Result<(), String> {
+    let started = Instant::now();
+    while !path.exists() {
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err(format!("{} did not appear", path.display()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Between bind and listen, a connection would be refused.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
 }
 
 async fn gone(pid: &str) -> Result<(), String> {
@@ -317,6 +366,16 @@ impl Stack {
     }
 
     fn client_command(&self, name: &str, spec: &[u8], input: &[u8]) -> Result<Command, String> {
+        self.client_command_as("client.key", name, spec, input)
+    }
+
+    fn client_command_as(
+        &self,
+        key: &str,
+        name: &str,
+        spec: &[u8],
+        input: &[u8],
+    ) -> Result<Command, String> {
         let spec_file = self.base.join(format!("{name}.job.json"));
         let input_file = self.base.join(format!("{name}.input"));
         std::fs::write(&spec_file, spec).map_err(|e| e.to_string())?;
@@ -329,7 +388,7 @@ impl Stack {
             .arg("--input")
             .arg(&input_file)
             .arg("--key-file")
-            .arg(self.base.join("client.key"))
+            .arg(self.base.join(key))
             .args(["--rpc-url", &format!("http://127.0.0.1:{RPC_PORT}/rpc")])
             .args(["--rest-url", &format!("http://127.0.0.1:{REST_PORT}")])
             .args(["--timeout-secs", "90"])
@@ -390,6 +449,57 @@ async fn prove_vectors(stack: &Stack, chain: &RpcChainClient) -> Result<(), Stri
 }
 
 /// A failing runner: a named code, three attempts, no receipt.
+fn list_consumers(file: &Path, accounts: &[Address]) -> Result<(), String> {
+    let entries: Vec<Value> = accounts
+        .iter()
+        .map(|a| json!({"name": "harness", "account": hex::encode(a.0), "max_open_tasks": 8}))
+        .collect();
+    std::fs::write(file, json!({ "consumers": entries }).to_string()).map_err(|e| e.to_string())
+}
+
+/// An account that is not listed is refused, and so is one that was removed
+/// while the service runs. Listed again, it is served.
+fn prove_access(stack: &Stack, client: Address) -> Result<(), String> {
+    let file = stack.base.join("consumers.json");
+    std::fs::write(stack.base.join("stranger.key"), hex::encode([0x5Eu8; 32]))
+        .map_err(|e| e.to_string())?;
+    let spec = fixture_spec(
+        json!({}),
+        64,
+        json!({"max_wall_ms": 30_000, "max_memory_mib": 256}),
+    )?;
+    let run = |key: &str, name: &str| {
+        let out = stack
+            .client_command_as(key, name, &spec, b"[1]")?
+            .output()
+            .map_err(|e| format!("job_client: {e}"))?;
+        Ok::<_, String>((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    };
+    let refused = |(code, err): (Option<i32>, String), who: &str| {
+        if code == Some(3) && err.contains("CONSUMER_NOT_AUTHORIZED") {
+            Ok(())
+        } else {
+            Err(format!("{who}: {code:?} {}", err.trim()))
+        }
+    };
+    refused(
+        run("stranger.key", "stranger")?,
+        "an account that is not listed",
+    )?;
+    list_consumers(&file, &[])?;
+    refused(run("client.key", "revoked")?, "a revoked account")?;
+    list_consumers(&file, &[client])?;
+    let (code, err) = run("client.key", "listed-again")?;
+    if code != Some(0) {
+        return Err(format!("a listed account: {code:?} {}", err.trim()));
+    }
+    println!("  access: an unlisted account and a revoked one are refused, without a restart");
+    Ok(())
+}
+
 fn prove_failure(stack: &Stack) -> Result<(), String> {
     let path = repo_root().join("test-vectors/job/job-contract-v1.json");
     let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
@@ -601,8 +711,14 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
     let base = c.base.display();
     let root = c.cgroup.display();
     let (provider, runner) = (c.provider_uid, c.runner_gid);
-    let runner_uid = c.runner_uid;
+    let (runner_uid, provider_gid) = (c.runner_uid, c.provider_gid);
     let repair = format!("bash {} prepare {base} > /dev/null", c.launcher.display());
+    let (model, models) = (c.model_uid, c.model_dir.display());
+    let socket = c.model_socket().display().to_string();
+    let impostor = format!(
+        "{} {base}/bin/mbongo-model-server-fixture.mjs {socket} /dev/null",
+        on_path("node")?.display()
+    );
     let cases: Vec<(&str, &str, String, String, Value, Start)> = vec![
         (
             "executor key world-readable",
@@ -625,6 +741,14 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             "PROTECTED_PATH",
             format!("chmod 0777 {base}/keys"),
             format!("chmod 0700 {base}/keys"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "consumers file readable by a runner",
+            "PROBE_READABLE",
+            format!("chmod 0644 {base}/consumers.json"),
+            format!("chmod 0640 {base}/consumers.json"),
             json!({}),
             Start::Launcher,
         ),
@@ -794,6 +918,78 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             json!({"denied_paths": ["/nonexistent/mbongo"]}),
             Start::Launcher,
         ),
+        (
+            "started without the private view of the host",
+            "HOST_VIEW",
+            "true".to_owned(),
+            "true".to_owned(),
+            json!({}),
+            Start::Direct,
+        ),
+        (
+            "model socket open to every account",
+            "MODEL_SOCKET",
+            format!("chmod 0666 {socket}"),
+            format!("chmod 0660 {socket}"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "model socket in a directory others can write",
+            "MODEL_SOCKET",
+            format!("chmod 0777 {models}"),
+            format!("chmod 2710 {models}"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "model socket of another account",
+            "MODEL_SOCKET",
+            format!("chown {runner_uid} {socket}"),
+            format!("chown {model} {socket}"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "model server under the runner's account",
+            "MODEL_SOCKET",
+            "true".to_owned(),
+            "true".to_owned(),
+            json!({"model_uid": runner_uid}),
+            Start::Launcher,
+        ),
+        (
+            "model socket with the network open",
+            "MODEL_SOCKET",
+            "true".to_owned(),
+            "true".to_owned(),
+            json!({"network": "open"}),
+            Start::Launcher,
+        ),
+        (
+            "model socket that is a plain file",
+            "MODEL_SOCKET",
+            format!(
+                "mv {socket} {socket}.real && touch {socket} && chown {model} {socket} && \
+                 chmod 0660 {socket}"
+            ),
+            format!("rm {socket} && mv {socket}.real {socket}"),
+            json!({}),
+            Start::Launcher,
+        ),
+        (
+            "another account answering on the model socket",
+            "MODEL_SOCKET",
+            format!(
+                "mv {socket} {socket}.real && {{ {impostor} > /dev/null 2>&1 & \
+                 echo $! > {base}/impostor.pid; }} && sleep 1 && chown {model} {socket}"
+            ),
+            format!(
+                "kill -KILL $(cat {base}/impostor.pid); rm {socket} && mv {socket}.real {socket}"
+            ),
+            json!({}),
+            Start::Launcher,
+        ),
     ];
     if cases.len() != REFUSALS {
         return Err(format!(
@@ -812,7 +1008,7 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
         let enter = format!("echo $$ > {root}/service/cgroup.procs; umask 027");
         let (service, shown) = (c.service.display(), file.display());
         let direct = format!(
-            "{enter}; exec setpriv --reuid={provider} --regid={provider} --clear-groups \
+            "{enter}; exec setpriv --reuid={provider} --regid={provider_gid} --clear-groups \
              --bounding-set=-all,+setuid,+setgid --inh-caps=-all,+setuid,+setgid \
              --ambient-caps=-all,+setuid,+setgid --no-new-privs {service} --config {shown} --dev"
         );
@@ -821,7 +1017,7 @@ fn prove_refusals(c: &Contained, config: &Value) -> Result<(), String> {
             Start::NoCapabilities => {
                 let mut command = Command::new("sh");
                 command.arg("-c").arg(format!(
-                    "{enter}; exec setpriv --reuid={provider} --regid={provider} --clear-groups \
+                    "{enter}; exec setpriv --reuid={provider} --regid={provider_gid} --clear-groups \
                      {service} --config {shown} --dev"
                 ));
                 command
@@ -911,6 +1107,8 @@ async fn prove_service_identity(
     let text = std::fs::read_to_string(log).unwrap_or_default();
     for line in [
         "RUNNER_NETWORK=DENIED".to_owned(),
+        "RUNNER_SOCKETS=DENIED".to_owned(),
+        "MODEL_SERVERS=1".to_owned(),
         format!("ISOLATION_PROBE_PATHS={PROBED_PATHS}"),
         "KEY_ISOLATION_ENFORCED=YES".to_owned(),
         "MEMORY_LIMIT_ENFORCED=YES".to_owned(),
@@ -1024,6 +1222,49 @@ fn prove_attack(c: &Contained, stack: &Stack, service_pid: u32) -> Result<(), St
         "  descriptors: none of the service's {} sockets and files reached the runner",
         held.len()
     );
+    Ok(())
+}
+
+/// A runner with a model server talks to it over the one connection it was
+/// given, and reaches it no other way. The server can restart meanwhile.
+async fn prove_model(c: &Contained, stack: &Stack, model: &mut Process) -> Result<(), String> {
+    let mut spec: Value = serde_json::from_slice(&fixture_spec(
+        json!({"mode": "model", "socket": c.model_socket()}),
+        1_024,
+        json!({"max_wall_ms": 30_000, "max_memory_mib": 256}),
+    )?)
+    .map_err(|e| e.to_string())?;
+    spec["runtime"]["family"] = json!("model-fixture");
+    let spec = mbongo_compute::inference::canonical::canonicalize(&spec.to_string(), 1 << 16)
+        .map_err(|e| e.to_string())?;
+    let expected = b"{\"again\":\"EACCES\",\"answer\":\"model fixture\",\"sockets_held\":1}";
+    let check = |name: &str| -> Result<(), String> {
+        let output = verified_output(stack, name, &spec)?;
+        if output == expected {
+            Ok(())
+        } else {
+            Err(format!("{name}: {}", String::from_utf8_lossy(&output)))
+        }
+    };
+    check("model")?;
+    println!("  model server: answered over one connection, a second one refused");
+
+    let _ = model.0.kill();
+    let _ = model.0.wait();
+    let client = stack
+        .client_command("model-restart", &spec, b"[1]")?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    *model = c.start_model().await?;
+    let run = client.wait_with_output().map_err(|e| e.to_string())?;
+    let report = t1_report(&run, "model restarted")?;
+    if report["attempts"] != 1 {
+        return Err(format!("the job did not wait: {report}"));
+    }
+    println!("  model server away for 6 s: the job waited for it, verified at T1");
     Ok(())
 }
 
@@ -1167,6 +1408,10 @@ async fn start_service(
     let mut config = config.clone();
     config["bind"] = json!(stack.provider.trim_start_matches("http://"));
     config["isolation"]["network"] = json!(network);
+    if network == "open" {
+        // A model server is refused without the denied network.
+        config["runtimes"].as_array_mut().ok_or("runtimes")?.truncate(1);
+    }
     std::fs::write(config_file, config.to_string()).map_err(|e| e.to_string())?;
     let mut command = service_command(stack.contained.as_ref(), config_file);
     command.env("MBONGO_RUNNER_NETWORK", network);
@@ -1229,6 +1474,60 @@ async fn prove_network(
         serde_json::from_slice(&output).map_err(|e| e.to_string())
     };
 
+    // Local services: one whose socket anyone may use, where the runner sees
+    // it, and one in the abstract namespace, where permissions do not exist.
+    let local = [
+        ("open", stack.base.join("open.sock").display().to_string()),
+        ("abstract", "@mbongo-harness".to_owned()),
+    ];
+    let mut services = Vec::new();
+    for (name, address) in &local {
+        let mut command = Command::new(on_path("node")?);
+        command
+            .arg(stack.base.join("bin/mbongo-model-server-fixture.mjs"))
+            .arg(address)
+            .arg(stack.base.join(format!("{name}.connections")));
+        services.push(spawn_logged(
+            command,
+            &stack.base.join(format!("{name}.log")),
+        )?);
+    }
+    appears(&stack.base.join("open.sock")).await?;
+    shell(&format!("chmod 0666 {}/open.sock", stack.base.display()))?;
+    let unix_targets: Vec<Value> =
+        local.iter().map(|(name, path)| json!({"name": name, "path": path})).collect();
+    let unix_spec = fixture_spec(
+        json!({"mode": "unix", "targets": unix_targets}),
+        4_096,
+        json!({"max_wall_ms": 20_000, "max_memory_mib": 256}),
+    )?;
+    let unix = |name: &str, outcome: &str, connected: bool| -> Result<(), String> {
+        let output = verified_output(stack, name, &unix_spec)?;
+        let seen: Value = serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+        for (service, _) in &local {
+            let log = stack.base.join(format!("{service}.connections"));
+            if seen[service] != outcome || log.exists() != connected {
+                return Err(format!(
+                    "{name}: {service}: {seen}, reached {}",
+                    log.exists()
+                ));
+            }
+        }
+        // The model servers' directory is there for a service that has one.
+        let models = c.model_dir.file_name().unwrap_or_default().to_string_lossy();
+        let visible = if connected {
+            json!([])
+        } else {
+            json!([models])
+        };
+        if seen["run"] != visible {
+            return Err(format!("{name}: the runner sees /run as {}", seen["run"]));
+        }
+        Ok(())
+    };
+    unix("unix-denied", "EACCES", false)?;
+    println!("  local services: an open Unix socket and an abstract one refused, /run is private");
+
     let denied = run("network-denied")?;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let attempts = denied.as_object().ok_or("results")?;
@@ -1275,6 +1574,9 @@ async fn prove_network(
         }
     }
     println!("  the same job without the rule: every endpoint reached");
+    unix("unix-open", "OK", true)?;
+    println!("  the same job without the seal: both local services reached");
+    drop(services);
     stop_service(provider).await?;
     c.prepare()?;
     start_service(stack, provider, log, config_file, config, "denied").await
@@ -1804,7 +2106,7 @@ async fn prove_transport(
             .map_err(|e| e.to_string())?;
         Ok((child, marker))
     };
-    let try_it = |name: &'static str| async move {
+    let try_it = |name: &'static str, sealed: bool| async move {
         let (child, marker) = listening(name)?;
         let started = Instant::now();
         while !marker.exists() {
@@ -1819,26 +2121,24 @@ async fn prove_transport(
         let bytes =
             hex::decode(report["output"].as_str().ok_or("output")?).map_err(|e| e.to_string())?;
         let output: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let refused = output["refused"] == "EACCES";
+        if refused != sealed {
+            return Err(format!("{name}: {output}"));
+        }
         Ok((reached, output["connections"].as_u64().unwrap_or(0)))
     };
-    let (reached, connections) = try_it("listen-denied").await?;
+    let (reached, connections) = try_it("listen-denied", true).await?;
     if reached || connections != 0 {
         return Err(format!("runner listener: {reached} {connections}"));
     }
-    println!("  a port the runner listens on: not reachable from the remote namespace");
-    shell(&format!("nft delete chain {NFT_TABLE} input"))?;
-    let (reached, connections) = try_it("listen-output-only").await?;
-    println!(
-        "  observed, with only the output rule: reachable {reached}, {connections} connection(s)"
-    );
-    c.prepare()?;
+    println!("  with the network denied, the runner cannot listen at all");
 
     // The inbound policy alone, then the same with both ports listed: the list
     // is the only difference, so the list is what decides.
     stop_service(provider).await?;
     shell(&format!("nft delete chain {NFT_TABLE} output"))?;
     start_service(stack, provider, log, config_file, config, "open").await?;
-    let (reached, connections) = try_it("listen-input-only").await?;
+    let (reached, connections) = try_it("listen-input-only", false).await?;
     if reached || connections != 0 {
         return Err(format!("inbound policy alone: {reached} {connections}"));
     }
@@ -1856,7 +2156,7 @@ async fn prove_transport(
         return Err("control: a listed port was not reachable".to_owned());
     }
     drop(listed);
-    let (reached, connections) = try_it("listen-open").await?;
+    let (reached, connections) = try_it("listen-open", false).await?;
     if !reached || connections == 0 {
         return Err(format!("control: {reached} {connections}"));
     }
@@ -2105,6 +2405,8 @@ async fn wait_for_bind(log: &Path, provider: &mut Process) -> Result<String, Str
 async fn run(base: &Path, contain: bool) -> Result<(), String> {
     if contain {
         std::env::set_var("MBONGO_INBOUND_ALLOW", "none");
+        // The runner's interpreter may be outside /usr.
+        std::env::set_var("MBONGO_PROGRAMS", on_path("node")?);
     }
     std::fs::create_dir_all(base.join("artifacts")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(base.join("keys")).map_err(|e| e.to_string())?;
@@ -2164,6 +2466,14 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             }
             None => repo_root().join("scripts/fixtures/mbongo-runner-fixture.mjs"),
         };
+        // The operator's file: the provider reads it, and a runner must not.
+        let consumers = base.join("consumers.json");
+        list_consumers(&consumers, &[client.address()])?;
+        if let Some(c) = &contained {
+            let gid = c.provider_gid;
+            let file = consumers.display();
+            shell(&format!("chown root:{gid} {file} && chmod 0640 {file}"))?;
+        }
         let isolation = match &contained {
             Some(c) => json!({
                 "mode": "required",
@@ -2173,10 +2483,11 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
                 "max_memory_mib": MEMORY_CEILING_MIB,
                 "max_pids": MAX_PIDS,
                 "network": "denied",
+                "model_uid": c.model_uid,
             }),
             None => json!({"mode": "none"}),
         };
-        let config = json!({
+        let mut config = json!({
             "bind": "127.0.0.1:0",
             "rpc_url": format!("http://127.0.0.1:{RPC_PORT}/rpc"),
             "rest_url": format!("http://127.0.0.1:{REST_PORT}"),
@@ -2186,6 +2497,7 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             "artifact_dir": base.join("artifacts"),
             "work_dir": base.join("work"),
             "isolation": isolation,
+            "consumers_file": consumers,
             "runtimes": [{
                 "family": "test-fixture",
                 "revision": "1",
@@ -2195,6 +2507,14 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
                 "pass_env": ["SystemRoot"],
             }],
         });
+        let mut model = None;
+        if let Some(c) = &contained {
+            let mut runtime = config["runtimes"][0].clone();
+            runtime["family"] = json!("model-fixture");
+            runtime["model_socket"] = json!(c.model_socket());
+            config["runtimes"].as_array_mut().ok_or("runtimes")?.push(runtime);
+            model = Some(c.start_model().await?);
+        }
         let config_file = base.join("provider.json");
         std::fs::write(&config_file, config.to_string()).map_err(|e| e.to_string())?;
         if let Some(c) = &contained {
@@ -2214,6 +2534,9 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             let pid = provider.0.id();
             prove_service_identity(c, &stack, pid, &provider_log).await?;
             prove_attack(c, &stack, pid)?;
+            if let Some(model) = &mut model {
+                prove_model(c, &stack, model).await?;
+            }
             prove_descendants(c, &stack).await?;
             prove_memory(c, &stack, &provider_log)?;
             prove_process_limit(c, &stack).await?;
@@ -2222,6 +2545,7 @@ async fn run(base: &Path, contain: bool) -> Result<(), String> {
             prove_transport(&stack, &mut provider, &provider_log, &config_file, &config).await?;
         }
         prove_vectors(&stack, &chain).await?;
+        prove_access(&stack, client.address())?;
         prove_failure(&stack)?;
         prove_exclusive_state(&stack, &config_file)?;
         if stack.contained.is_some() {

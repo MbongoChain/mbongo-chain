@@ -1033,7 +1033,10 @@ impl P2PNode {
                         response,
                     },
             })) => {
-                debug!("Sync response from {peer}: {response:?}");
+                debug!(
+                    "Sync response from {peer}: {}",
+                    crate::log_text::Summary(&response)
+                );
                 let kind = self.outbound_sync_requests.remove(&request_id);
                 // An answer of the wrong kind leaves the request unanswered.
                 let event = match kind {
