@@ -1,5 +1,5 @@
-//! A5's trace: when each connection of the withdrawn follower opened and
-//! closed, on one time axis with the bench's own readings (#360).
+//! A5's trace: the packets that begin and end each connection of the withdrawn
+//! follower, on one time axis with the bench's own readings (#360).
 //!
 //! **It only observes.** The bench judges A5 as it did, and prints that
 //! verdict first. Nothing here can change it or stop the run: a capture that
@@ -43,10 +43,29 @@
 //!
 //! A connection is a client port and the initial sequence number of its SYN. A
 //! SYN with the same number is a retransmission; with another, a new
-//! connection that reuses the port. It is open from the packet that completes
-//! the handshake to the first FIN or RST, from either side. These are the
-//! limits of the state `ESTABLISHED` on the producer, which is what the bench
-//! reads.
+//! connection that reuses the port.
+//!
+//! # From packets to the producer's socket
+//!
+//! The bench reads which of the producer's sockets are `ESTABLISHED`. A first
+//! FIN is not the end of a connection: the other side can go on sending. Nor
+//! does it date the moment the producer's socket left `ESTABLISHED`. So the
+//! trace gives the packets as packets, and says of the socket only this:
+//!
+//! - **not yet**, before the packet that ends the handshake;
+//! - **no longer**, after a packet that the producer sends only once out of
+//!   `ESTABLISHED`: its own FIN or RST, its acknowledgement of the follower's
+//!   FIN, or its SYN-ACK to a new connection on the port. It had left by then,
+//!   perhaps earlier: a FIN waits behind the data still to be sent. The
+//!   follower's FIN or RST alone shows nothing of the producer's socket. A
+//!   reading that began after the handshake and does not list the port shows
+//!   it too, from its end on: a socket enters `ESTABLISHED` once;
+//! - **`ESTABLISHED`**, from the handshake to the start of a reading that
+//!   listed it, for the same reason;
+//! - **`UNCERTAIN`** otherwise, even if no FIN was seen yet.
+//!
+//! A reading that lists nothing says so of one moment, not of all the time it
+//! ran.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -155,6 +174,7 @@ enum Side {
 }
 
 /// The headers of one packet. `at` is the wall clock, in nanoseconds.
+#[derive(Clone, Copy)]
 struct Packet {
     at: i128,
     side: Side,
@@ -238,9 +258,9 @@ fn headers(frame: &[u8], at: i128, forward: u16) -> Option<Packet> {
 
 // ── the connections ──────────────────────────────────────────────────
 
-/// How a connection was seen to end.
+/// The first FIN or RST of a connection, from either side.
 #[derive(Clone, Copy)]
-struct Close {
+struct Ending {
     at: i64,
     by: Side,
     reset: bool,
@@ -251,17 +271,25 @@ struct Connection {
     port: u16,
     /// 1 for the port's first connection in the capture, 2 for the next.
     nth: usize,
-    /// Its first packet in the capture.
+    /// Its first packet in the capture: its SYN, if `syn` is known.
     first: i64,
     /// The number of its SYN, and of the producer's SYN-ACK.
     syn: Option<u32>,
     answered: Option<u32>,
-    opened: Option<i64>,
-    closed: Option<Close>,
-    /// When the port was seen to begin another connection.
-    replaced: Option<i64>,
+    /// The packet that ended the handshake.
+    handshake: Option<i64>,
+    ending: Option<Ending>,
+    /// The first packet that shows the producer's socket out of `ESTABLISHED`.
+    /// It had left by then; since when is not known.
+    left: Option<i64>,
+    /// The start of each reading that listed it, and could mean no other.
+    held: Vec<i64>,
+    /// The end of the first reading that began after the handshake and did not
+    /// list its port: it had left `ESTABLISHED` by then.
+    unlisted: Option<i64>,
     fins: Vec<(Side, u32)>,
     retransmitted: usize,
+    seen: Vec<(i64, Packet)>,
 }
 
 impl Connection {
@@ -272,6 +300,10 @@ impl Connection {
 
     fn name(&self) -> String {
         format!("{}#{}", self.port, self.nth)
+    }
+
+    fn seen_between(&self, start: i64, end: i64) -> usize {
+        self.seen.iter().filter(|(at, _)| (start..=end).contains(at)).count()
     }
 }
 
@@ -295,25 +327,33 @@ fn connections(packets: &[Packet], clock: &Clock) -> Vec<Connection> {
                 None => c.syn.is_some(),
             },
         };
-        let Some(index) = earlier.or(last).filter(|i| belongs(&all[*i])) else {
-            let nth = all.iter().filter(|c| c.port == p.port).count() + 1;
-            if let Some(last) = last {
-                all[last].replaced = Some(at);
+        let known = earlier.or(last).filter(|i| belongs(&all[*i]));
+        if has(SYN) && p.side == Side::Producer {
+            // It accepts a new connection on this port: whatever it held there
+            // before is over.
+            let older = known.unwrap_or(all.len());
+            for c in all[..older].iter_mut().filter(|c| c.port == p.port) {
+                c.left.get_or_insert(at);
             }
+        }
+        let Some(index) = known else {
             let from = |side: Side| (has(SYN) && p.side == side).then_some(p.seq);
             let mut c = Connection {
                 port: p.port,
-                nth,
+                nth: all.iter().filter(|c| c.port == p.port).count() + 1,
                 first: at,
                 syn: from(Side::Follower),
                 answered: from(Side::Producer),
-                opened: None,
-                closed: None,
-                replaced: None,
+                handshake: None,
+                ending: None,
+                left: None,
+                held: Vec::new(),
+                unlisted: None,
                 fins: Vec::new(),
                 retransmitted: 0,
+                seen: Vec::new(),
             };
-            end(&mut c, p, at, fin);
+            note(&mut c, p, at, fin);
             all.push(c);
             continue;
         };
@@ -321,11 +361,11 @@ fn connections(packets: &[Packet], clock: &Clock) -> Vec<Connection> {
         match (has(SYN), p.side) {
             (true, Side::Follower) => c.retransmitted += 1,
             (true, Side::Producer) => {
-                // While the producer still sends SYN-ACKs, the connection is
-                // not open on its side, whatever it received before.
+                // While the producer still sends SYN-ACKs, the handshake has
+                // not ended on its side, whatever it received before.
                 if c.answered.replace(p.seq).is_some() {
                     c.retransmitted += 1;
-                    c.opened = None;
+                    c.handshake = None;
                 }
             }
             (false, side) => {
@@ -333,20 +373,26 @@ fn connections(packets: &[Packet], clock: &Clock) -> Vec<Connection> {
                     && has(ACK)
                     && !has(RST)
                     && !c.under_way()
-                    && c.syn.is_none_or(|n| p.seq.wrapping_sub(n.wrapping_add(1)) < 1 << 31)
+                    && c.syn.is_none_or(|n| reaches(p.seq, n.wrapping_add(1)))
                     && c.answered.is_none_or(|n| p.ack == n.wrapping_add(1));
-                if completes && c.opened.is_none() && c.closed.is_none() {
-                    c.opened = Some(at);
+                if completes && c.handshake.is_none() && c.ending.is_none() {
+                    c.handshake = Some(at);
                 }
-                end(c, p, at, fin);
             }
         }
+        note(c, p, at, fin);
     }
     all
 }
 
-/// Notes the end of a connection, if this packet says it.
-fn end(c: &mut Connection, p: &Packet, at: i64, fin: (Side, u32)) {
+/// Whether a sequence number is at or after another, around the wrap.
+fn reaches(number: u32, other: u32) -> bool {
+    number.wrapping_sub(other) < 1 << 31
+}
+
+/// Notes a packet of a connection, and what it says of its end.
+fn note(c: &mut Connection, p: &Packet, at: i64, fin: (Side, u32)) {
+    c.seen.push((at, *p));
     let (finished, reset) = (p.flags & FIN != 0, p.flags & RST != 0);
     if finished {
         if c.fins.contains(&fin) {
@@ -355,12 +401,21 @@ fn end(c: &mut Connection, p: &Packet, at: i64, fin: (Side, u32)) {
             c.fins.push(fin);
         }
     }
-    if (finished || reset) && c.closed.is_none() {
-        c.closed = Some(Close {
+    if finished || reset {
+        c.ending.get_or_insert(Ending {
             at,
             by: p.side,
             reset,
         });
+    }
+    // The follower's FIN or RST only says what the follower did. The producer
+    // has taken a FIN into account once it acknowledges it.
+    let acknowledges = p.flags & ACK != 0
+        && c.fins
+            .iter()
+            .any(|(side, n)| *side == Side::Follower && reaches(p.ack, n.wrapping_add(1)));
+    if p.side == Side::Producer && (finished || reset || acknowledges) {
+        c.left.get_or_insert(at);
     }
 }
 
@@ -384,16 +439,17 @@ impl Limits {
         (apart.abs() > i128::from(self.margin)).then_some(apart > 0)
     }
 
-    fn opened_by(&self, c: &Connection, instant: i64) -> Known {
+    /// Whether the handshake had ended.
+    fn begun_by(&self, c: &Connection, instant: i64) -> Known {
         if c.under_way() {
             let known = if self.complete { self.from } else { c.first };
             return self.order(known, instant).filter(|before| *before);
         }
         // Not before its first packet, whatever was missed since.
         let not_yet = || self.order(c.first, instant).filter(|before| !before);
-        match c.opened {
+        match c.handshake {
             Some(at) => match self.order(at, instant) {
-                // The packet that opened it may be one that was missed.
+                // The packet that ended it may be one that was missed.
                 Some(false) if !self.complete => not_yet(),
                 known => known,
             },
@@ -402,52 +458,77 @@ impl Limits {
         }
     }
 
-    fn closed_by(&self, c: &Connection, instant: i64) -> Known {
-        if let Some(close) = c.closed {
-            return match self.order(close.at, instant) {
-                // A FIN or RST before this one may have been missed.
-                Some(false) if !self.complete => None,
-                known => known,
-            };
-        }
-        match c.replaced {
-            Some(at) => self.order(at, instant).filter(|before| *before),
-            None => (self.complete && instant < self.to).then_some(false),
-        }
+    /// Whether a packet or a reading shows the producer's socket out of
+    /// `ESTABLISHED` by then. If not, it may have left all the same.
+    fn left_by(&self, c: &Connection, instant: i64) -> bool {
+        c.left.is_some_and(|at| self.order(at, instant) == Some(true))
+            || c.unlisted.is_some_and(|end| end <= instant)
     }
 
+    /// The state of the producer's socket at an instant.
     fn at(&self, c: &Connection, instant: i64) -> &'static str {
-        match (self.opened_by(c, instant), self.closed_by(c, instant)) {
-            (Some(false), _) => NOT_YET,
-            (_, Some(true)) => CLOSED,
-            (Some(true), Some(false)) => "open",
+        match self.begun_by(c, instant) {
+            Some(false) => NOT_YET,
+            _ if self.left_by(c, instant) => LEFT,
+            // It enters ESTABLISHED once: listed later, it was there already.
+            Some(true) if c.held.iter().any(|start| *start >= instant) => "ESTABLISHED",
             _ => UNCERTAIN,
         }
     }
 
-    fn during(&self, c: &Connection, start: i64, end: i64) -> &'static str {
-        let opened = (self.opened_by(c, start), self.opened_by(c, end));
-        let closed = (self.closed_by(c, start), self.closed_by(c, end));
-        match (opened, closed) {
-            ((_, Some(false)), _) => NOT_YET,
-            (_, (Some(true), _)) => CLOSED,
-            ((Some(true), _), (_, Some(false))) => THROUGHOUT,
-            ((Some(false), Some(true)), (_, Some(false))) => "opened during it",
-            ((Some(true), _), (Some(false), Some(true))) => "closed during it",
-            ((Some(false), Some(true)), (_, Some(true))) => "opened and closed during it",
-            _ => UNCERTAIN,
+    /// The same during `reading`.
+    fn during(&self, c: &Connection, reading: &Reading) -> &'static str {
+        if self.begun_by(c, reading.end) == Some(false) {
+            return NOT_YET;
+        }
+        if self.left_by(c, reading.start) {
+            return LEFT;
+        }
+        let begun = self.begun_by(c, reading.start) == Some(true);
+        if begun && c.held.iter().any(|start| *start >= reading.end) {
+            THROUGHOUT
+        } else if c.held.contains(&reading.start) {
+            "ESTABLISHED at some moment of it"
+        } else {
+            UNCERTAIN
         }
     }
 
-    /// Whether it can have been open at some moment from `start` to `end`.
+    /// Whether it can have been `ESTABLISHED` at a moment from `start` to `end`.
     fn possible(&self, c: &Connection, start: i64, end: i64) -> bool {
-        ![NOT_YET, CLOSED].contains(&self.during(c, start, end))
+        self.begun_by(c, end) != Some(false) && !self.left_by(c, start)
+    }
+
+    /// The connections that `reading` can mean by `port`.
+    fn candidates(&self, all: &[Connection], reading: &Reading, port: u16) -> Vec<usize> {
+        let meant = |c: &Connection| c.port == port && self.possible(c, reading.start, reading.end);
+        (0..all.len()).filter(|i| meant(&all[*i])).collect()
+    }
+
+    /// Notes what the readings show of each connection: those that listed it
+    /// and could mean no other, and the first that would have listed it had it
+    /// still been `ESTABLISHED`.
+    fn compare(&self, all: &mut [Connection], readings: &[Reading]) {
+        // A connection that was missed could be the one that was listed.
+        for reading in readings.iter().filter(|_| self.complete) {
+            for port in &reading.ports {
+                if let [one] = self.candidates(all, reading, *port)[..] {
+                    all[one].held.push(reading.start);
+                }
+            }
+        }
+        for c in all {
+            let absent = |r: &&Reading| {
+                !r.ports.contains(&c.port) && self.begun_by(c, r.start) == Some(true)
+            };
+            c.unlisted = readings.iter().find(absent).map(|r| r.end);
+        }
     }
 }
 
-const NOT_YET: &str = "not open yet";
-const CLOSED: &str = "already closed";
-const THROUGHOUT: &str = "open throughout";
+const NOT_YET: &str = "not ESTABLISHED yet";
+const LEFT: &str = "no longer ESTABLISHED";
+const THROUGHOUT: &str = "ESTABLISHED throughout";
 const UNCERTAIN: &str = "UNCERTAIN";
 
 /// One reading of the producer's established connections from the follower.
@@ -479,44 +560,69 @@ fn ms(at: i64) -> String {
     format!("{:+.3} ms", at as f64 / 1e6)
 }
 
+fn who(side: Side) -> &'static str {
+    match side {
+        Side::Producer => "the producer",
+        Side::Follower => "the follower",
+    }
+}
+
+/// What was seen of a connection on the wire, and nothing else.
 fn describe(c: &Connection, limits: &Limits) -> String {
-    let opened = match c.opened {
-        _ if c.under_way() && limits.complete => "opened before the capture".to_string(),
-        _ if c.under_way() => format!("opening not captured, first packet {}", ms(c.first)),
-        Some(at) => format!("opened {}", ms(at)),
-        None => format!("first packet {}, handshake not seen to end", ms(c.first)),
-    };
-    let closed = match c.closed {
-        Some(close) => {
-            let by = match close.by {
-                Side::Producer => "the producer",
-                Side::Follower => "the follower",
-            };
-            let how = if close.reset { "RST" } else { "FIN" };
-            format!("closed {} by {by} ({how})", ms(close.at))
+    let mut said = vec![if c.syn.is_some() {
+        format!("SYN {}", ms(c.first))
+    } else if c.under_way() && limits.complete {
+        "began before the capture".to_string()
+    } else {
+        format!("SYN not captured, first packet {}", ms(c.first))
+    }];
+    match c.handshake {
+        Some(at) => said.push(format!("handshake ended {}", ms(at))),
+        None if c.under_way() => {}
+        None => said.push("handshake not seen to end".to_string()),
+    }
+    match c.ending {
+        Some(Ending {
+            at,
+            by,
+            reset: false,
+        }) => {
+            said.push(format!("first FIN {} by {}", ms(at), who(by)));
+            if c.syn.is_some() {
+                said.push(format!(
+                    "SYN to first FIN {:.3} ms",
+                    (at - c.first) as f64 / 1e6
+                ));
+            }
         }
-        None => "not seen to close".to_string(),
-    };
-    let open_for = match (c.opened, c.closed) {
-        (Some(opened), Some(close)) => {
-            format!(", open for {:.3} ms", (close.at - opened) as f64 / 1e6)
+        Some(Ending { at, by, .. }) => {
+            said.push(format!("RST {} by {}, no FIN before it", ms(at), who(by)));
         }
-        _ => String::new(),
-    };
-    let again = match c.retransmitted {
-        0 => String::new(),
-        n => format!(", {n} retransmitted"),
-    };
-    format!("{opened}, {closed}{open_for}{again}")
+        None => said.push("no FIN or RST seen".to_string()),
+    }
+    if let Some((at, p)) = c.seen.last() {
+        said.push(format!("last packet {} by {}", ms(*at), who(p.side)));
+    }
+    if c.retransmitted > 0 {
+        said.push(format!("{} retransmitted", c.retransmitted));
+    }
+    said.join(", ")
+}
+
+/// By when the producer's socket had left `ESTABLISHED`, and what shows it.
+fn shown_out(c: &Connection) -> String {
+    let packet = c.left.map(|at| (at, "a packet of the producer"));
+    let reading = c.unlisted.map(|at| (at, "a reading without its port"));
+    match packet.into_iter().chain(reading).min() {
+        Some((at, how)) => format!("out of ESTABLISHED by {}, from {how}", ms(at)),
+        None => "never shown out of ESTABLISHED".to_string(),
+    }
 }
 
 /// Which connection of the capture is the one read on `port`.
 fn matched(all: &[Connection], limits: &Limits, reading: &Reading, port: u16) -> String {
-    let candidates: Vec<String> = all
-        .iter()
-        .filter(|c| c.port == port && limits.possible(c, reading.start, reading.end))
-        .map(Connection::name)
-        .collect();
+    let candidates: Vec<String> =
+        limits.candidates(all, reading, port).iter().map(|i| all[*i].name()).collect();
     match (candidates.as_slice(), limits.complete) {
         ([], true) => "NOT EXPLAINED, the capture holds no such connection then".to_string(),
         ([], false) => "not found in the capture, which is INCOMPLETE".to_string(),
@@ -528,6 +634,25 @@ fn matched(all: &[Connection], limits: &Limits, reading: &Reading, port: u16) ->
             "AMBIGUOUS, the port was reused: one of {}",
             several.join(", ")
         ),
+    }
+}
+
+/// What the reading says of one connection's port, beside the wire.
+fn port_read(c: &Connection, all: &[Connection], limits: &Limits, r: &Reading) -> &'static str {
+    let candidates = limits.candidates(all, r, c.port);
+    let this = candidates.iter().any(|i| all[*i].nth == c.nth);
+    let ended = c.ending.is_some_and(|e| limits.order(e.at, r.end) != Some(false));
+    match (r.ports.contains(&c.port), this) {
+        (true, true) if candidates.len() > 1 => "port read, for this connection or another",
+        (true, true) => "port read",
+        (true, false) => "port read, but not for this connection",
+        (false, _) if limits.during(c, r) == THROUGHOUT => {
+            "port NOT READ, the readings and the capture DISAGREE"
+        }
+        (false, true) if limits.complete && !ended && limits.begun_by(c, r.start) == Some(true) => {
+            "port NOT READ, and NOT EXPLAINED: no FIN or RST before the reading ended"
+        }
+        (false, _) => "port not read",
     }
 }
 
@@ -559,7 +684,7 @@ impl Evidence<'_> {
         match (&self.packets, Clock::new(&self.anchors)) {
             (Ok(packets), Some(clock)) => self.follow(packets, &clock, decisive, &mut out),
             (Err(why), _) => out.push(format!(
-                "capture: NONE, {why}; when the connections opened and closed is unknown"
+                "capture: NONE, {why}; what the connections did is unknown"
             )),
             (_, None) => out.push("clocks: NOT PLACED, no anchor was taken".to_string()),
         }
@@ -580,7 +705,8 @@ impl Evidence<'_> {
             complete: self.problems.is_empty(),
             margin: clock.error().saturating_add(GUARD),
         };
-        let all = connections(packets, clock);
+        let mut all = connections(packets, clock);
+        limits.compare(&mut all, &self.readings);
         let state = if limits.complete {
             "complete".to_string()
         } else {
@@ -603,43 +729,75 @@ impl Evidence<'_> {
             self.anchors.len(),
             limits.margin as f64 / 1e6
         ));
+        // Every connection that the deadline or that reading may concern: its
+        // socket may have been ESTABLISHED then, or it has packets there.
+        let (start, end) = decisive.map_or((DEADLINE, DEADLINE), |r| {
+            (r.start.min(DEADLINE), r.end.max(DEADLINE))
+        });
+        let near = |c: &&Connection| {
+            limits.possible(c, start, end)
+                || c.seen_between(start - limits.margin, end + limits.margin) > 0
+        };
+        let concerned: Vec<&Connection> = all.iter().filter(near).collect();
+        out.push(self.at_the_deadline(&all, &limits));
         if let Some(reading) = decisive {
+            out.push(during_the_reading(&all, reading, clock.error()));
             for port in &reading.ports {
                 let which = matched(&all, &limits, reading, *port);
                 out.push(format!("port {port}, as read: {which}"));
             }
-            // Every connection that the deadline or that reading may concern.
-            let (start, end) = (reading.start.min(DEADLINE), reading.end.max(DEADLINE));
-            for c in all.iter().filter(|c| limits.possible(c, start, end)) {
-                let during = limits.during(c, reading.start, reading.end);
-                let read = match (reading.ports.contains(&c.port), during) {
-                    (true, _) => "port read",
-                    (false, THROUGHOUT) => "port NOT READ, the capture and the reading DISAGREE",
-                    (false, _) => "port not read",
-                };
+            for c in &concerned {
                 out.push(format!(
-                    "connection {}: {} | at the deadline: {} | during the reading: {during} | {read}",
+                    "connection {}: {} | {} | producer's socket at the deadline: {} | during the reading: {} | {}",
                     c.name(),
                     describe(c, &limits),
-                    limits.at(c, DEADLINE)
+                    shown_out(c),
+                    limits.at(c, DEADLINE),
+                    limits.during(c, reading),
+                    port_read(c, &all, &limits, reading)
                 ));
             }
         }
-        out.push(lifetimes(&all));
-        out.push(format!("DATA {}", self.data(&all, clock)));
+        out.push(intervals(&all));
+        out.push(format!("DATA {}", self.data(&all, &concerned, clock)));
     }
 
-    /// The whole axis in one line of JSON, in microseconds from `t0`.
-    fn data(&self, all: &[Connection], clock: &Clock) -> String {
+    /// Whose socket can have been `ESTABLISHED` at the deadline.
+    fn at_the_deadline(&self, all: &[Connection], limits: &Limits) -> String {
+        let named: Vec<String> = all
+            .iter()
+            .filter(|c| limits.possible(c, DEADLINE, DEADLINE))
+            .map(|c| format!("{} ({})", c.name(), limits.at(c, DEADLINE)))
+            .collect();
+        let named = if named.is_empty() {
+            "none".to_string()
+        } else {
+            named.join(", ")
+        };
+        let missed = if self.problems.is_empty() {
+            ""
+        } else {
+            ", and any the INCOMPLETE capture missed"
+        };
+        format!("at the deadline, sockets that can have been ESTABLISHED: {named}{missed}")
+    }
+
+    /// The whole axis in one line of JSON, in microseconds from `t0`. Of the
+    /// connections concerned, every packet: enough to judge them again.
+    fn data(&self, all: &[Connection], concerned: &[&Connection], clock: &Clock) -> String {
         let us = |at: i64| format!("{:.1}", at as f64 / 1e3);
         let maybe = |at: Option<i64>| at.map_or_else(|| "null".to_string(), us);
         let mut out = format!(
             "{{\"unit\":\"us from t0\",\"t0_wall_ns\":{},\"clock_error\":{},\"deadline\":{},\"decisive\":{},\
+             \"capture\":{{\"from\":{},\"to\":{},\"problems\":{:?}}},\
              \"readings\":[[\"start\",\"end\",\"ports\"]",
             clock.origin(),
             us(clock.error()),
             us(DEADLINE),
-            self.decisive.map_or_else(|| "null".to_string(), |i| i.to_string())
+            self.decisive.map_or_else(|| "null".to_string(), |i| i.to_string()),
+            us(self.from),
+            us(self.to),
+            self.problems
         );
         for r in &self.readings {
             let ports: Vec<String> = r.ports.iter().map(u16::to_string).collect();
@@ -652,26 +810,44 @@ impl Evidence<'_> {
             );
         }
         out.push_str(
-            "],\"connections\":[[\"port\",\"nth\",\"first\",\"syn\",\"opened\",\"closed\",\"by\",\"retransmitted\"]",
+            "],\"connections\":[[\"port\",\"nth\",\"first\",\"syn\",\"handshake\",\"first_end\",\"by\",\"left_established_by\",\"retransmitted\"]",
         );
         for c in all {
-            let by = c.closed.map_or_else(
+            let by = c.ending.map_or_else(
                 || "null".to_string(),
-                |close| {
-                    let how = if close.reset { "RST" } else { "FIN" };
-                    format!("\"{:?} {how}\"", close.by)
+                |e| {
+                    let how = if e.reset { "RST" } else { "FIN" };
+                    format!("\"{:?} {how}\"", e.by)
                 },
             );
             let _ = write!(
                 out,
-                ",[{},{},{},{},{},{},{by},{}]",
+                ",[{},{},{},{},{},{},{by},{},{}]",
                 c.port,
                 c.nth,
                 us(c.first),
                 c.syn.is_some(),
-                maybe(c.opened),
-                maybe(c.closed.map(|close| close.at)),
+                maybe(c.handshake),
+                maybe(c.ending.map(|e| e.at)),
+                maybe(c.left),
                 c.retransmitted
+            );
+        }
+        out.push_str(
+            "],\"packets\":[[\"port\",\"nth\",\"at\",\"by\",\"flags\",\"seq\",\"ack\",\"carried\"]",
+        );
+        for (c, (at, p)) in concerned.iter().flat_map(|c| c.seen.iter().map(move |s| (c, s))) {
+            let _ = write!(
+                out,
+                ",[{},{},{},\"{:?}\",{},{},{},{}]",
+                c.port,
+                c.nth,
+                us(*at),
+                p.side,
+                p.flags,
+                p.seq,
+                p.ack,
+                p.carried
             );
         }
         out.push_str("]}");
@@ -679,26 +855,53 @@ impl Evidence<'_> {
     }
 }
 
-/// How long the connections opened after the withdrawal stayed open.
-fn lifetimes(all: &[Connection]) -> String {
-    let after: Vec<&Connection> =
-        all.iter().filter(|c| c.opened.is_some_and(|at| at > 0)).collect();
-    let mut open_for: Vec<i64> =
-        after.iter().filter_map(|c| Some(c.closed?.at - c.opened?)).collect();
-    open_for.sort_unstable();
-    let spread = match (open_for.first(), open_for.last()) {
+/// What was seen while the reading ran, and what the reading saw: two things.
+fn during_the_reading(all: &[Connection], reading: &Reading, error: i64) -> String {
+    let within = |c: &Connection| c.seen_between(reading.start + error, reading.end - error);
+    let around = |c: &Connection| c.seen_between(reading.start - error, reading.end + error);
+    let sum = |count: &dyn Fn(&Connection) -> usize| all.iter().map(count).sum::<usize>();
+    let on: BTreeSet<u16> = all.iter().filter(|c| around(c) > 0).map(|c| c.port).collect();
+    let edge = match sum(&around) - sum(&within) {
+        0 => String::new(),
+        n => format!(" and {n} at its very ends"),
+    };
+    let empty = if reading.ports.is_empty() {
+        "; ss looked at one moment between the two, so this does NOT show that no port was there throughout"
+    } else {
+        ""
+    };
+    format!(
+        "during the reading: {} packets seen{edge}, on ports {on:?}; ports read: {:?}{empty}",
+        sum(&within),
+        reading.ports
+    )
+}
+
+/// From SYN to first FIN, for the connections begun after the withdrawal. This
+/// is not how long a socket stayed in a state.
+fn intervals(all: &[Connection]) -> String {
+    let after: Vec<&Connection> = all.iter().filter(|c| c.syn.is_some() && c.first > 0).collect();
+    let ended = |reset: bool| {
+        after
+            .iter()
+            .filter_map(|c| c.ending.filter(|e| e.reset == reset).map(|e| e.at - c.first))
+            .collect::<Vec<i64>>()
+    };
+    let (mut finished, reset) = (ended(false), ended(true).len());
+    finished.sort_unstable();
+    let spread = match (finished.first(), finished.last()) {
         (Some(least), Some(most)) => format!(
-            ", open for {:.3} ms at least, {:.3} median, {:.3} at most",
+            "; SYN to first FIN: {:.3} ms at least, {:.3} median, {:.3} at most",
             *least as f64 / 1e6,
-            open_for[open_for.len() / 2] as f64 / 1e6,
+            finished[finished.len() / 2] as f64 / 1e6,
             *most as f64 / 1e6
         ),
         _ => String::new(),
     };
     format!(
-        "opened after t0: {} connections, {} seen to close{spread}",
+        "SYN after t0: {} connections, {} with a first FIN, {reset} with a RST and no FIN before it{spread}",
         after.len(),
-        open_for.len()
+        finished.len()
     )
 }
 

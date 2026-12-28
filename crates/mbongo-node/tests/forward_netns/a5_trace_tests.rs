@@ -130,9 +130,12 @@ fn a5_trace_a_connection_that_spans_the_deadline() {
         &report,
         "38474#1",
         &[
-            "opened +980.000 ms, closed +1050.000 ms by the producer (FIN), open for 70.000 ms",
-            "| at the deadline: open |",
-            "| during the reading: closed during it |",
+            "SYN +979.940 ms, handshake ended +980.000 ms, first FIN +1050.000 ms by the producer, \
+             SYN to first FIN 70.060 ms, last packet +1050.050 ms by the follower |",
+            "| out of ESTABLISHED by +1050.000 ms, from a packet of the producer |",
+            // The reading listed it after the deadline: that is what shows it.
+            "| producer's socket at the deadline: ESTABLISHED |",
+            "| during the reading: ESTABLISHED at some moment of it |",
             "| port read",
         ],
     );
@@ -141,15 +144,33 @@ fn a5_trace_a_connection_that_spans_the_deadline() {
         ["A5 TRACE port 38474, as read: connection 38474#1"]
     );
 
-    // Still open when the reading ends.
-    let mut file = File::new();
-    file.open(980 * MS, CLIENT, 7_000);
-    file.close(1_500 * MS, CLIENT, 7_000);
-    let report = evidence(&file, reading(1_035 * MS, 1_067 * MS, &[CLIENT])).report();
+    // The same packets and an empty reading: the socket can have left
+    // ESTABLISHED well before the FIN was sent.
+    let empty = evidence(&file, reading(1_035 * MS, 1_045 * MS, &[])).report();
     says(
-        &report,
+        &empty,
         "38474#1",
-        &["deadline: open |", "reading: open throughout |"],
+        &[
+            "deadline: UNCERTAIN |",
+            "reading: UNCERTAIN |",
+            "NOT EXPLAINED: no FIN or RST before the reading ended",
+        ],
+    );
+
+    // A later reading listed it too: it was there all along.
+    let mut run = evidence(&file, reading(1_010 * MS, 1_020 * MS, &[CLIENT]));
+    run.readings.push(reading(1_030 * MS, 1_040 * MS, &[CLIENT]));
+    says(
+        &run.report(),
+        "38474#1",
+        &["reading: ESTABLISHED throughout |"],
+    );
+    // Then the decisive one should have listed it.
+    run.readings[1].ports.clear();
+    says(
+        &run.report(),
+        "38474#1",
+        &["NOT READ, the readings and the capture DISAGREE"],
     );
 }
 
@@ -168,10 +189,12 @@ fn a5_trace_a_connection_that_begins_during_the_reading() {
 A5 TRACE deadline +1000.000 ms; the reading that decided ran from +1035.000 ms to +1067.000 ms; ports read: {38474}
 A5 TRACE capture: complete; 10 packets, headers only, from -8000.000 ms to +12000.000 ms
 A5 TRACE clocks: packets placed to within 0.001 ms by 2 anchors; the order of events less than 1.001 ms apart is UNCERTAIN
+A5 TRACE at the deadline, sockets that can have been ESTABLISHED: none
+A5 TRACE during the reading: 5 packets seen, on ports {38474}; ports read: {38474}
 A5 TRACE port 38474, as read: connection 38474#1
-A5 TRACE connection 38474#1: opened +1050.000 ms, closed +1054.000 ms by the producer (FIN), open for 4.000 ms | at the deadline: not open yet | during the reading: opened and closed during it | port read
-A5 TRACE opened after t0: 2 connections, 2 seen to close, open for 4.000 ms at least, 4.000 median, 4.000 at most
-A5 TRACE DATA {"unit":"us from t0","t0_wall_ns":1800000000000000000,"clock_error":1.0,"deadline":1000000.0,"decisive":1,"readings":[["start","end","ports"],[-40000.0,-10000.0,[47352]],[1035000.0,1067000.0,[38474]]],"connections":[["port","nth","first","syn","opened","closed","by","retransmitted"],[38470,1,899940.0,true,900000.0,904000.0,"Producer FIN",0],[38474,1,1049940.0,true,1050000.0,1054000.0,"Producer FIN",0]]}"#
+A5 TRACE connection 38474#1: SYN +1049.940 ms, handshake ended +1050.000 ms, first FIN +1054.000 ms by the producer, SYN to first FIN 4.060 ms, last packet +1054.050 ms by the follower | out of ESTABLISHED by +1054.000 ms, from a packet of the producer | producer's socket at the deadline: not ESTABLISHED yet | during the reading: ESTABLISHED at some moment of it | port read
+A5 TRACE SYN after t0: 2 connections, 2 with a first FIN, 0 with a RST and no FIN before it; SYN to first FIN: 4.060 ms at least, 4.060 median, 4.060 at most
+A5 TRACE DATA {"unit":"us from t0","t0_wall_ns":1800000000000000000,"clock_error":1.0,"deadline":1000000.0,"decisive":1,"capture":{"from":-8000000.0,"to":12000000.0,"problems":[]},"readings":[["start","end","ports"],[-40000.0,-10000.0,[47352]],[1035000.0,1067000.0,[38474]]],"connections":[["port","nth","first","syn","handshake","first_end","by","left_established_by","retransmitted"],[38470,1,899940.0,true,900000.0,904000.0,"Producer FIN",904000.0,0],[38474,1,1049940.0,true,1050000.0,1054000.0,"Producer FIN",1054000.0,0]],"packets":[["port","nth","at","by","flags","seq","ack","carried"],[38474,1,1049940.0,"Follower",2,7000,0,0],[38474,1,1049960.0,"Producer",18,7500,7001,0],[38474,1,1050000.0,"Follower",16,7001,7501,0],[38474,1,1054000.0,"Producer",17,7501,7001,90],[38474,1,1054050.0,"Follower",17,7001,7592,0]]}"#
     );
 
     // The same, but it outlives the reading.
@@ -182,7 +205,10 @@ A5 TRACE DATA {"unit":"us from t0","t0_wall_ns":1800000000000000000,"clock_error
     says(
         &report,
         "38474#1",
-        &["deadline: not open yet |", "reading: opened during it |"],
+        &[
+            "deadline: not ESTABLISHED yet |",
+            "reading: ESTABLISHED at some moment of it |",
+        ],
     );
 }
 
@@ -204,7 +230,7 @@ fn a5_trace_an_incomplete_capture_claims_only_what_it_holds() {
         &report,
         "38474#1",
         &[
-            "opened +980.000 ms, not seen to close",
+            "handshake ended +980.000 ms, no FIN or RST seen",
             "deadline: UNCERTAIN |",
             "reading: UNCERTAIN |",
         ],
@@ -216,7 +242,11 @@ fn a5_trace_an_incomplete_capture_claims_only_what_it_holds() {
     says(
         &report,
         "38474#1",
-        &["deadline: open |", "reading: open throughout |"],
+        &[
+            "| never shown out of ESTABLISHED |",
+            "deadline: ESTABLISHED |",
+            "reading: ESTABLISHED at some moment of it |",
+        ],
     );
 
     // Its SYN came after the deadline: that holds, whatever was missed.
@@ -224,7 +254,11 @@ fn a5_trace_an_incomplete_capture_claims_only_what_it_holds() {
     file.open(1_050 * MS, CLIENT, 7_000);
     let mut run = evidence(&file, reading(1_035 * MS, 1_067 * MS, &[CLIENT]));
     run.problems.push("the kernel dropped 3 packets".to_string());
-    says(&run.report(), "38474#1", &["deadline: not open yet |"]);
+    says(
+        &run.report(),
+        "38474#1",
+        &["deadline: not ESTABLISHED yet |"],
+    );
 }
 
 /// The first packet seen to open or close a connection may follow one that was
@@ -237,7 +271,7 @@ fn a5_trace_an_incomplete_capture_does_not_date_an_event_by_what_it_saw_first() 
             run.problems.push("the kernel dropped 3 packets".to_string());
         }
         let line = lines(&run.report(), "connection 38474#1").remove(0);
-        line.split(" | ").nth(1).unwrap().to_string()
+        line.split(" | ").nth(2).unwrap().replace("producer's socket ", "")
     };
     // The handshake may have ended before the first answer that was kept.
     let mut file = File::new();
@@ -245,14 +279,17 @@ fn a5_trace_an_incomplete_capture_does_not_date_an_event_by_what_it_saw_first() 
     file.packet(980 * MS, follower, CLIENT, SYN, [7_000, 0, 0]);
     file.packet(981 * MS, producer, CLIENT, SYN | ACK, [9_000, 7_001, 0]);
     file.packet(1_040 * MS, follower, CLIENT, ACK, [7_301, 9_001, 0]);
-    assert_eq!(deadline(&file, true), "at the deadline: not open yet");
+    assert_eq!(
+        deadline(&file, true),
+        "at the deadline: not ESTABLISHED yet"
+    );
     assert_eq!(deadline(&file, false), "at the deadline: UNCERTAIN");
 
-    // The follower may have closed it before the producer did.
+    // A second connection may be the one that was read.
     let mut file = File::new();
     file.open(900 * MS, CLIENT, 7_000);
     file.close(1_040 * MS, CLIENT, 7_000);
-    assert_eq!(deadline(&file, true), "at the deadline: open");
+    assert_eq!(deadline(&file, true), "at the deadline: ESTABLISHED");
     assert_eq!(deadline(&file, false), "at the deadline: UNCERTAIN");
 }
 
@@ -266,16 +303,16 @@ fn a5_trace_a_capture_that_misses_the_connection_or_ends_early() {
     run.problems.push("the kernel dropped 3 packets".to_string());
     assert!(port(&run).contains("not found in the capture, which is INCOMPLETE"));
 
-    // It stopped before the reading: a connection open until then is not
-    // known to be open after.
+    // It stopped before the reading, which listed the port all the same.
     let mut file = File::new();
     file.open(980 * MS, CLIENT, 7_000);
     let mut run = evidence(&file, reading(1_035 * MS, 1_067 * MS, &[CLIENT]));
     run.to = 1_010 * MS;
+    run.problems.push("tcpdump had stopped by itself".to_string());
     says(
         &run.report(),
         "38474#1",
-        &["deadline: open |", "reading: UNCERTAIN |"],
+        &["deadline: UNCERTAIN |", "reading: UNCERTAIN |"],
     );
 
     // Cut inside its last packet.
@@ -294,6 +331,185 @@ fn a5_trace_a_capture_that_misses_the_connection_or_ends_early() {
         assert!(lines(&report, "capture: NONE,")[0].contains(why));
         assert_eq!(lines(&report, "connection ").len(), 0);
     }
+}
+
+// ── what a first FIN shows, and what it does not ─────────────────────
+
+/// The end of a line about a connection: the two states and the port.
+fn states(report: &str, name: &str) -> String {
+    let line = lines(report, &format!("connection {name}:")).remove(0);
+    let at = line.find("producer's socket at").unwrap();
+    line[at..].to_string()
+}
+
+#[test]
+fn a5_trace_a_first_fin_before_the_deadline_with_traffic_the_other_way_after_it() {
+    let (follower, producer) = (Side::Follower, Side::Producer);
+    let empty = || reading(1_035 * MS, 1_041 * MS, &[]);
+
+    // The producer ends its side; the follower goes on, and ends 30 ms later.
+    // The connection is not over at the deadline, but the producer's socket
+    // has left ESTABLISHED: it sends a FIN only then.
+    let mut file = File::new();
+    file.open(980 * MS, CLIENT, 7_000);
+    file.packet(990 * MS, producer, CLIENT, FIN | ACK, [7_501, 7_001, 0]);
+    file.packet(1_010 * MS, follower, CLIENT, ACK, [7_001, 7_502, 400]);
+    file.packet(1_020 * MS, follower, CLIENT, FIN | ACK, [7_401, 7_502, 0]);
+    let report = evidence(&file, empty()).report();
+    says(
+        &report,
+        "38474#1",
+        &[
+            "first FIN +990.000 ms by the producer",
+            "last packet +1020.000 ms by the follower",
+        ],
+    );
+    assert_eq!(
+        states(&report, "38474#1"),
+        "producer's socket at the deadline: no longer ESTABLISHED | \
+         during the reading: no longer ESTABLISHED | port not read"
+    );
+    assert!(!report.contains("closed"), "{report}");
+
+    // The follower ends its side; the producer still sends, and only
+    // acknowledges that FIN after the deadline. Until it does, nothing
+    // shows that it has taken the FIN into account.
+    let mut file = File::new();
+    file.open(980 * MS, CLIENT, 7_000);
+    file.packet(990 * MS, follower, CLIENT, FIN | ACK, [7_001, 7_501, 0]);
+    file.packet(995 * MS, producer, CLIENT, ACK, [7_501, 7_001, 90]);
+    file.packet(1_010 * MS, producer, CLIENT, ACK, [7_591, 7_002, 90]);
+    let report = evidence(&file, empty()).report();
+    says(
+        &report,
+        "38474#1",
+        &["first FIN +990.000 ms by the follower"],
+    );
+    assert_eq!(
+        states(&report, "38474#1"),
+        "producer's socket at the deadline: UNCERTAIN | \
+         during the reading: no longer ESTABLISHED | port not read"
+    );
+
+    // Acknowledged before the deadline: it had left by then.
+    let mut file = File::new();
+    file.open(980 * MS, CLIENT, 7_000);
+    file.packet(990 * MS, follower, CLIENT, FIN | ACK, [7_001, 7_501, 0]);
+    file.packet(991 * MS, producer, CLIENT, ACK, [7_501, 7_002, 0]);
+    file.packet(1_010 * MS, producer, CLIENT, ACK, [7_501, 7_002, 90]);
+    let report = evidence(&file, empty()).report();
+    assert!(states(&report, "38474#1").contains("deadline: no longer ESTABLISHED |"));
+
+    // The follower's RST, that nothing answers, shows no more than its FIN.
+    let mut file = File::new();
+    file.open(980 * MS, CLIENT, 7_000);
+    file.packet(990 * MS, follower, CLIENT, RST, [7_001, 0, 0]);
+    let report = evidence(&file, empty()).report();
+    says(
+        &report,
+        "38474#1",
+        &["RST +990.000 ms by the follower, no FIN before it"],
+    );
+    assert!(states(&report, "38474#1").contains("deadline: UNCERTAIN |"));
+    assert!(states(&report, "38474#1").contains("reading: UNCERTAIN |"));
+}
+
+/// Run 3 at 0 sources of the first CI of this trace: SYN, handshake, the
+/// producer's FIN less than 1 ms before the deadline, then an empty reading.
+#[test]
+fn a5_trace_a_first_fin_within_the_margin_of_the_deadline() {
+    let trace = |fin: i64| {
+        let mut file = File::new();
+        file.open(998_220_700, 56_672, 7_000);
+        file.packet(fin, Side::Producer, 56_672, FIN | ACK, [7_501, 7_001, 90]);
+        evidence(&file, reading(1_033_309_300, 1_041_257_100, &[])).report()
+    };
+    let report = trace(999_008_100);
+    says(
+        &report,
+        "56672#1",
+        &["handshake ended +998.221 ms, first FIN +999.008 ms by the producer"],
+    );
+    assert_eq!(
+        states(&report, "56672#1"),
+        "producer's socket at the deadline: UNCERTAIN | \
+         during the reading: no longer ESTABLISHED | port not read"
+    );
+    let summary = "at the deadline, sockets that can have been ESTABLISHED:";
+    assert!(lines(&report, summary)[0].ends_with("56672#1 (UNCERTAIN)"));
+
+    // The margin is 1.001 ms. Just before it the socket had left; after the
+    // deadline the FIN says nothing of the moment before it.
+    let margin = GUARD + 1_000;
+    let before = trace(DEADLINE - margin - 1);
+    assert!(lines(&before, summary)[0].ends_with(": none"));
+    for (fin, said) in [
+        (DEADLINE - margin, UNCERTAIN),
+        (DEADLINE + margin, UNCERTAIN),
+        (DEADLINE + margin + 1, UNCERTAIN),
+    ] {
+        let said = format!("deadline: {said} |");
+        assert!(
+            states(&trace(fin), "56672#1").contains(&said),
+            "FIN at {fin}"
+        );
+    }
+}
+
+/// An empty reading that began after the deadline: neither the state at the
+/// deadline nor the absence of the port all along follows from it.
+#[test]
+fn a5_trace_an_empty_reading_shows_one_moment_only() {
+    let mut file = File::new();
+    file.open(1_036 * MS, CLIENT, 7_000);
+    file.close(1_039 * MS, CLIENT, 7_000);
+    let report = evidence(&file, reading(1_035 * MS, 1_041 * MS, &[])).report();
+    assert_eq!(
+        lines(&report, "during the reading:"),
+        ["A5 TRACE during the reading: 5 packets seen, on ports {38474}; ports read: {}; ss looked \
+          at one moment between the two, so this does NOT show that no port was there throughout"]
+    );
+    assert_eq!(
+        states(&report, "38474#1"),
+        "producer's socket at the deadline: not ESTABLISHED yet | \
+         during the reading: UNCERTAIN | port not read"
+    );
+
+    // Begun before the deadline, no FIN by the end of the reading: the empty
+    // reading does not say what the state was at the deadline.
+    let mut file = File::new();
+    file.open(990 * MS, CLIENT, 7_000);
+    let report = evidence(&file, reading(1_035 * MS, 1_041 * MS, &[])).report();
+    assert!(states(&report, "38474#1").starts_with("producer's socket at the deadline: UNCERTAIN"));
+    assert!(lines(&report, "during the reading: 0 packets seen, on ports {}").len() == 1);
+
+    // It does show the socket out by its end, not before: a socket enters
+    // ESTABLISHED once. An earlier reading like it settles the deadline.
+    let shown = "out of ESTABLISHED by +1041.000 ms, from a reading without its port";
+    says(&report, "38474#1", &[shown, "reading: UNCERTAIN |"]);
+    let mut run = evidence(&file, reading(1_035 * MS, 1_041 * MS, &[]));
+    run.readings.insert(1, reading(992 * MS, 1_000 * MS, &[]));
+    run.decisive = Some(2);
+    let summary = "at the deadline, sockets that can have been ESTABLISHED: none";
+    assert_eq!(lines(&run.report(), summary).len(), 1);
+    // Not if it began before the handshake was known to have ended.
+    run.readings[1].start = 990 * MS;
+    assert_eq!(lines(&run.report(), summary).len(), 0);
+
+    // Nothing near the deadline nor the reading: no connection is concerned.
+    let mut file = File::new();
+    file.open(900 * MS, CLIENT, 7_000);
+    file.close(904 * MS, CLIENT, 7_000);
+    let report = evidence(&file, reading(1_035 * MS, 1_041 * MS, &[])).report();
+    assert!(
+        lines(
+            &report,
+            "at the deadline, sockets that can have been ESTABLISHED: none"
+        )
+        .len()
+            == 1
+    );
+    assert_eq!(lines(&report, "connection ").len(), 0);
 }
 
 // ── following a connection ───────────────────────────────────────────
@@ -317,8 +533,8 @@ fn a5_trace_retransmissions_are_not_new_connections() {
     assert_eq!((packets.len(), wrong.len()), (8, 0));
     let all = connections(&packets, &clock);
     assert_eq!(all.len(), 1);
-    assert_eq!(all[0].opened, Some(831 * MS));
-    assert_eq!(all[0].closed.map(|c| c.at), Some(850 * MS));
+    assert_eq!(all[0].handshake, Some(831 * MS));
+    assert_eq!(all[0].ending.map(|e| e.at), Some(850 * MS));
     assert_eq!(all[0].retransmitted, 3);
 }
 
@@ -336,7 +552,7 @@ fn a5_trace_a_reused_port_is_another_connection() {
     let read = || reading(1_035 * MS, 1_055 * MS, &[CLIENT]);
     let report = evidence(&file, read()).report();
     assert!(lines(&report, "port ")[0].ends_with("connection 38474#2"));
-    says(&report, "38474#2", &["closed +1060.000 ms"]);
+    says(&report, "38474#2", &["first FIN +1060.000 ms"]);
     let clock = Clock::new(&[(0, WALL, 0)]).unwrap();
     let all = connections(&packets(&file.0, PORT).unwrap().0, &clock);
     let begun: Vec<_> = all.iter().map(|c| (c.nth, c.syn, c.first)).collect();
@@ -347,7 +563,19 @@ fn a5_trace_a_reused_port_is_another_connection() {
             (2, Some(80_000), 1_040 * MS - 60_000)
         ]
     );
-    assert_eq!(lines(&report, "connection 38474#1").len(), 0);
+    // Its packet during the reading is shown, and does not bring it back.
+    assert!(states(&report, "38474#1").ends_with(
+        "during the reading: no longer ESTABLISHED | port read, but not for this connection"
+    ));
+
+    // No FIN was seen of the first, but the producer accepted another on the
+    // port: it was over by then.
+    let mut file = File::new();
+    file.open(900 * MS, CLIENT, 7_000);
+    file.open(950 * MS, CLIENT, 80_000);
+    let report = evidence(&file, read()).report();
+    let summary = "at the deadline, sockets that can have been ESTABLISHED:";
+    assert!(lines(&report, summary)[0].ends_with(": 38474#2 (ESTABLISHED)"));
 
     // Both can be the one that was read: it does not choose.
     let mut file = File::new();
@@ -358,8 +586,17 @@ fn a5_trace_a_reused_port_is_another_connection() {
     let report = evidence(&file, read()).report();
     assert!(lines(&report, "port ")[0].contains("AMBIGUOUS"));
     assert!(lines(&report, "port ")[0].ends_with("one of 38474#1, 38474#2"));
-    says(&report, "38474#1", &["deadline: open |"]);
-    says(&report, "38474#2", &["deadline: not open yet |"]);
+    // Nor does it then say which one was ESTABLISHED.
+    says(
+        &report,
+        "38474#1",
+        &["deadline: UNCERTAIN |", "for this connection or another"],
+    );
+    says(
+        &report,
+        "38474#2",
+        &["deadline: not ESTABLISHED yet |", "reading: UNCERTAIN |"],
+    );
 }
 
 #[test]
@@ -377,12 +614,17 @@ fn a5_trace_a_connection_older_than_the_capture() {
         complete: true,
         margin: GUARD,
     };
-    assert_eq!(limits.at(&all[0], -4_000 * MS), "open");
-    assert_eq!(limits.at(&all[0], DEADLINE), CLOSED);
+    assert_eq!(limits.at(&all[0], DEADLINE), LEFT);
+    // Listed before the withdrawal, it was ESTABLISHED until then at least.
+    let mut all = all;
+    assert_eq!(limits.at(&all[0], -4_000 * MS), UNCERTAIN);
+    limits.compare(&mut all, &[reading(-40 * MS, -10 * MS, &[47_352])]);
+    assert_eq!(limits.at(&all[0], -4_000 * MS), "ESTABLISHED");
+    assert_eq!(limits.at(&all[0], -20 * MS), UNCERTAIN);
     let said = describe(&all[0], &limits);
     assert_eq!(
         said,
-        "opened before the capture, closed +9.000 ms by the producer (FIN)"
+        "began before the capture, first FIN +9.000 ms by the producer, last packet +9.000 ms by the follower"
     );
 }
 
@@ -412,12 +654,12 @@ fn a5_trace_events_too_close_to_order_are_uncertain() {
         file.close(1_050 * MS, CLIENT, 7_000);
         let report = evidence(&file, reading(1_035 * MS, 1_067 * MS, &[CLIENT])).report();
         let line = lines(&report, "connection 38474#1").remove(0);
-        line.split(" | ").nth(1).unwrap().to_string()
+        line.split(" | ").nth(2).unwrap().replace("producer's socket ", "")
     };
     // The clocks are placed to 1 us here, and the margin is 1.001 ms.
     let margin = GUARD + 1_000;
     for (opened, said) in [
-        (DEADLINE - margin - 1, "open"),
+        (DEADLINE - margin - 1, "ESTABLISHED"),
         (DEADLINE - margin, UNCERTAIN),
         (DEADLINE, UNCERTAIN),
         (DEADLINE + margin, UNCERTAIN),
@@ -438,7 +680,7 @@ fn a5_trace_events_too_close_to_order_are_uncertain() {
     says(
         &report,
         "38474#1",
-        &["deadline: not open yet |", "reading: UNCERTAIN |"],
+        &["deadline: not ESTABLISHED yet |", "reading: ESTABLISHED at"],
     );
 }
 
@@ -461,7 +703,11 @@ fn a5_trace_the_clocks_bound_the_place_of_a_packet() {
     let mut file = File::new();
     file.open(1_002 * MS, CLIENT, 7_000);
     let mut run = evidence(&file, reading(1_035 * MS, 1_067 * MS, &[CLIENT]));
-    says(&run.report(), "38474#1", &["deadline: not open yet |"]);
+    says(
+        &run.report(),
+        "38474#1",
+        &["deadline: not ESTABLISHED yet |"],
+    );
     run.anchors.push((MS, WALL + i128::from(6 * MS), MS));
     let report = run.report();
     assert!(lines(&report, "clocks:")[0].contains("THE WALL CLOCK WAS SET"));
@@ -519,7 +765,7 @@ fn a5_trace_an_open_connection_that_was_not_read_is_pointed_out() {
     says(
         &report,
         "38474#1",
-        &["NOT READ, the capture and the reading DISAGREE"],
+        &["port NOT READ, and NOT EXPLAINED", "deadline: UNCERTAIN |"],
     );
 }
 
@@ -532,6 +778,49 @@ fn a5_trace_a_reading_that_began_before_the_deadline_is_pointed_out() {
     let early = "it began BEFORE the deadline";
     assert!(lines(&report(996 * MS), "deadline")[0].contains(early));
     assert!(!lines(&report(1_000 * MS), "deadline")[0].contains(early));
+}
+
+/// The bench counts the ports of the reading that `read` gives back. Without a
+/// capture, or with one that decides nothing, that count is the reading's own.
+#[test]
+fn a5_trace_the_reading_the_bench_counts_does_not_depend_on_the_capture() {
+    let dir = std::env::temp_dir();
+    for ports in [&[][..], &[CLIENT], &[CLIENT, 40_000]] {
+        let taken: BTreeSet<u16> = ports.iter().copied().collect();
+        // As the bench judges it.
+        let verdict = |left: &BTreeSet<u16>| if left.is_empty() { "PASS" } else { "FAIL" };
+
+        // No tcpdump at all: a namespace that does not exist.
+        let mut trace = Trace {
+            file: dir.join("a5-no-such-capture.pcap"),
+            notes: dir.join("a5-no-such-capture.txt"),
+            tcpdump: Err("tcpdump did not start in 5 s".to_string()),
+            forward: PORT,
+            from: Instant::now(),
+            anchors: Anchor::many(),
+            readings: Vec::new(),
+            decisive: None,
+        };
+        let t0 = Instant::now();
+        let given = trace.read(|| taken.clone());
+        trace.decided();
+        assert_eq!(given, taken);
+        let report = trace.finish("no capture", verdict(&given), t0);
+        let said = format!("the bench's verdict is {},", verdict(&taken));
+        assert!(report.contains(&said), "{report}");
+        assert_eq!(lines(&report, "capture: NONE,").len(), 1);
+
+        // Two connections on the port, and an end in the margin.
+        let mut file = File::new();
+        file.open(900 * MS, CLIENT, 7_000);
+        file.close(DEADLINE, CLIENT, 7_000);
+        file.open(1_045 * MS, CLIENT, 80_000);
+        let mut run = evidence(&file, reading(1_000 * MS, 1_055 * MS, ports));
+        run.verdict = verdict(&taken);
+        let report = run.report();
+        assert!(report.contains("deadline: UNCERTAIN"), "{report}");
+        assert!(report.contains(&said), "{report}");
+    }
 }
 
 // ── the file ─────────────────────────────────────────────────────────
