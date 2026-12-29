@@ -13,7 +13,7 @@
 
 use super::tests::dev_producer;
 use super::*;
-use mbongo_storage::{ChainIdentity, Durability, InMemoryStorage, StorageError};
+use mbongo_storage::{ChainIdentity, Durability, InMemoryStorage, StorageError, StoredBlock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -126,6 +126,9 @@ impl Storage for Recording {
     }
     fn get_tx_location(&self, h: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
         self.inner.get_tx_location(h)
+    }
+    fn get_stored_block(&self, height: u64) -> Result<Option<StoredBlock>, StorageError> {
+        self.inner.get_stored_block(height)
     }
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         self.inner.chain_identity()

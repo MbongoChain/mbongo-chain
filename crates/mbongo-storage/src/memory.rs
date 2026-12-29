@@ -11,8 +11,8 @@ use mbongo_core::{Account, Address, Block, Hash, Transaction};
 
 use crate::storage::{
     check_identity_write, decode_hash, decode_tx_location, encode_tx_location, identity_from,
-    u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError, CHAIN_ID_KEY,
-    GENESIS_HASH_KEY,
+    u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError, StoredBlock,
+    CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// `meta` key of the highest indexed block height, as in RocksDB.
@@ -79,8 +79,8 @@ impl InMemoryStorage {
         Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
-    /// The bytes stored for the block `hash`, undecoded. The production read
-    /// of stored block bytes belongs to EXP-4B2 (RFC 0007 §4.2, step 5).
+    /// The bytes stored for the block `hash`, undecoded, by hash alone. The
+    /// production read goes by height: [`Storage::get_stored_block`].
     ///
     /// # Errors
     ///
@@ -271,6 +271,18 @@ impl Storage for InMemoryStorage {
             .map(Vec::as_slice)
             .map(decode_tx_location)
             .transpose()
+    }
+
+    fn get_stored_block(&self, height: u64) -> Result<Option<StoredBlock>, StorageError> {
+        let idx = self.height_index.read().map_err(|_| StorageError::Database)?;
+        let Some(hash_bytes) = idx.get(height.to_be_bytes().as_slice()) else {
+            return Ok(None);
+        };
+        let hash = decode_hash(hash_bytes)?;
+        drop(idx);
+        let blocks = self.blocks.read().map_err(|_| StorageError::Database)?;
+        let bytes = blocks.get(hash.0.as_slice()).cloned();
+        Ok(Some(StoredBlock { hash, bytes }))
     }
 
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {

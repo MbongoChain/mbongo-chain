@@ -96,6 +96,17 @@ pub(crate) fn u64_or_zero(bytes: Option<&[u8]>) -> Result<u64, StorageError> {
     bytes.map_or(Ok(0), decode_u64)
 }
 
+/// The block indexed at one height, as stored and undecoded (RFC 0007 §4.2,
+/// steps 4 and 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredBlock {
+    /// The hash stored in the height index. It is never computed from
+    /// `bytes`: a caller compares the two.
+    pub hash: Hash,
+    /// The bytes stored under `hash`, or `None` if no block is stored there.
+    pub bytes: Option<Vec<u8>>,
+}
+
 /// The chain a store belongs to (RFC 0006, storage schema 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainIdentity {
@@ -342,6 +353,20 @@ pub trait Storage {
     /// bytes: a malformed location is never `None`.
     /// [`StorageError::Database`] on database failure.
     fn get_tx_location(&self, hash: &Hash) -> Result<Option<(u64, u32)>, StorageError>;
+
+    /// The hash the height index holds for `height`, with the bytes stored
+    /// for that block, or `None` if the index has no entry (RFC 0007 §4.2,
+    /// steps 4 and 5).
+    ///
+    /// Nothing is decoded or checked: not that the bytes hash to that hash,
+    /// nor that they are a block of that height. A missing block is not a
+    /// missing index entry: it is a [`StoredBlock`] without bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Serialization`] if the indexed value is not a 32-byte
+    /// hash; [`StorageError::Database`] on database failure.
+    fn get_stored_block(&self, height: u64) -> Result<Option<StoredBlock>, StorageError>;
 
     /// Apply a list of operations atomically, [`Durability::Buffered`].
     ///

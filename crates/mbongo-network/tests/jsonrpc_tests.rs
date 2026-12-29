@@ -1,8 +1,11 @@
 use axum::body::to_bytes;
 use axum::http::StatusCode;
-use mbongo_core::Transaction;
-use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend, SubmitFailure, FORWARDED_HEADER};
-use mbongo_network::server::router;
+use mbongo_core::{Hash, Transaction};
+use mbongo_network::rpc::{
+    BackendError, ChainInfo, LocationError, RpcBackend, SubmitFailure, TransactionLocation,
+    FORWARDED_HEADER,
+};
+use mbongo_network::server::{forward_router, router, ForwardAccess};
 use serde_json::{json, Value};
 use tower::ServiceExt; // for oneshot()
 
@@ -41,6 +44,13 @@ impl RpcBackend for MockBackend {
 
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         Err(BackendError::Internal("no chain in this mock".to_string()))
+    }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
     }
 }
 
@@ -348,6 +358,13 @@ impl RpcBackend for RecordingBackend {
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         Err(BackendError::Internal("no chain in this mock".to_string()))
     }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
+    }
 }
 
 /// The canonical signed transaction used by these tests, as the node
@@ -574,6 +591,13 @@ impl RpcBackend for BlockBackend {
 
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         Err(BackendError::Internal("no chain in this mock".to_string()))
+    }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
     }
 }
 
@@ -956,6 +980,13 @@ impl RpcBackend for ChainBackend {
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         self.info.clone().map_err(BackendError::Internal)
     }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
+    }
 }
 
 fn serving(name: &str) -> ChainBackend {
@@ -1238,6 +1269,13 @@ impl RpcBackend for RefusingBackend {
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         MockBackend.get_chain_info().await
     }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
+    }
 }
 
 fn submission(id: u64) -> Value {
@@ -1329,4 +1367,265 @@ async fn the_forwarding_header_selects_the_one_hop_path() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(*backend.forwarded.lock().unwrap(), [false, true, true]);
+}
+
+// ── get_transaction_location (rpc_v0.4 draft; RFC 0007 §5, EXP-4B2) ─────
+//
+// The router's half, against test-vectors/rpc/transaction-location-v1.json:
+// which requests reach the backend, and how each answer is written. The
+// lookup itself is tested in mbongo-node, over this same router.
+
+fn location_doc() -> Value {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/rpc/transaction-location-v1.json"
+    ))
+    .expect("transaction-location fixture parses");
+    assert_eq!(doc["fixture_version"].as_u64(), Some(1));
+    doc
+}
+
+/// Answers every lookup with `answer`, and records the hashes asked for. The
+/// other methods answer as `MockBackend` does.
+#[derive(Clone)]
+struct LocatingBackend {
+    answer: Result<TransactionLocation, LocationError>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<Hash>>>,
+}
+
+impl LocatingBackend {
+    fn new(answer: Result<TransactionLocation, LocationError>) -> Self {
+        Self {
+            answer,
+            asked: std::sync::Arc::default(),
+        }
+    }
+
+    fn asked(&self) -> Vec<Hash> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl RpcBackend for LocatingBackend {
+    async fn get_block_height(&self) -> Result<u64, BackendError> {
+        MockBackend.get_block_height().await
+    }
+
+    async fn submit_transaction(&self, tx: Transaction) -> Result<String, BackendError> {
+        MockBackend.submit_transaction(tx).await
+    }
+
+    async fn produce_block(&self) -> Result<String, BackendError> {
+        MockBackend.produce_block().await
+    }
+
+    async fn get_latest_block_hash(&self) -> Result<String, BackendError> {
+        MockBackend.get_latest_block_hash().await
+    }
+
+    async fn get_block_by_height(&self, height: u64) -> Result<Value, BackendError> {
+        MockBackend.get_block_by_height(height).await
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        MockBackend.get_chain_info().await
+    }
+
+    async fn get_transaction_location(
+        &self,
+        hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        self.asked.lock().unwrap().push(hash);
+        self.answer
+    }
+}
+
+/// The answer a pinned `result` stands for.
+fn location_of(result: &Value) -> TransactionLocation {
+    let chain_id = mbongo_core::ChainId(wire_32(&result["chain_id"]));
+    match result["status"].as_str().unwrap() {
+        "INCLUDED" => TransactionLocation::Included {
+            chain_id,
+            block_height: result["block_height"].as_u64().unwrap(),
+            block_hash: Hash(wire_32(&result["block_hash"])),
+            position: u32::try_from(result["position"].as_u64().unwrap()).unwrap(),
+        },
+        "UNKNOWN" => TransactionLocation::Unknown { chain_id },
+        other => panic!("status {other}"),
+    }
+}
+
+#[tokio::test]
+async fn get_transaction_location_writes_the_pinned_answers() {
+    let doc = location_doc();
+    let mut exchanges: Vec<&Value> = doc["included"].as_array().unwrap().iter().collect();
+    exchanges.push(&doc["unknown"]);
+    assert_eq!(exchanges.len(), 4);
+    for exchange in exchanges {
+        let (request, expected) = (&exchange["request"], &exchange["response"]);
+        let backend = LocatingBackend::new(Ok(location_of(&expected["result"])));
+        let (status, v) = post_rpc(backend.clone(), request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{request}");
+        assert_eq!(&v, expected, "{request}");
+        // The backend was asked once, for exactly that hash.
+        assert_eq!(
+            backend.asked(),
+            [Hash(wire_32(&request["params"]["hash"]))],
+            "{request}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_location_request_never_reaches_the_backend() {
+    // T-R3: every defect is -32602, decided before the backend, and so the
+    // store, is asked anything.
+    let doc = location_doc();
+    let malformed = doc["malformed_params"].as_array().unwrap();
+    assert_eq!(malformed.len(), 22);
+    let backend = LocatingBackend::new(Err(LocationError::NotReady));
+    for (i, case) in malformed.iter().enumerate() {
+        let name = &case["name"];
+        let mut request = json!({"jsonrpc": "2.0", "id": i, "method": "get_transaction_location"});
+        if let Some(params) = case.get("params") {
+            request["params"] = params.clone();
+        }
+        let (status, v) = post_rpc(backend.clone(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(v["error"]["code"], doc["malformed_code"], "{name}");
+        assert!(v["error"].get("data").is_none(), "{name}: no reason");
+        assert!(v.get("result").is_none(), "{name}");
+        assert_eq!(v["id"], json!(i), "{name}");
+        assert!(backend.asked().is_empty(), "{name}: the backend was asked");
+    }
+    // The same backend is asked as soon as the request is valid.
+    post_rpc(backend.clone(), doc["unknown"]["request"].clone()).await;
+    assert_eq!(backend.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_location_lookup_names_its_reason() {
+    let doc = location_doc();
+    let errors = [
+        LocationError::NotReady,
+        LocationError::StorageUnavailable,
+        LocationError::IndexCorrupt,
+        LocationError::IndexInconsistent,
+    ];
+    let pinned = doc["errors"].as_array().unwrap();
+    assert_eq!(pinned.len(), errors.len());
+    for (error, expected) in errors.into_iter().zip(pinned) {
+        let request = doc["unknown"]["request"].clone();
+        let (status, v) = post_rpc(LocatingBackend::new(Err(error)), request).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error:?}");
+        assert_eq!(v["error"]["code"], expected["code"], "{error:?}");
+        assert_eq!(
+            v["error"]["data"],
+            json!({"reason": expected["reason"]}),
+            "{error:?}"
+        );
+        assert!(
+            v.get("result").is_none(),
+            "{error:?}: no result next to an error"
+        );
+    }
+}
+
+#[test]
+fn a_location_result_is_at_most_329_bytes() {
+    // T-R8, with the largest height and position the types hold.
+    let largest = TransactionLocation::Included {
+        chain_id: mbongo_core::ChainId([0xFF; 32]),
+        block_height: u64::MAX,
+        block_hash: Hash([0xFF; 32]),
+        position: u32::MAX,
+    };
+    let result = largest.to_json(&Hash([0xFF; 32]));
+    assert_eq!(result.to_string().len(), 329);
+}
+
+#[tokio::test]
+async fn adding_get_transaction_location_changes_no_other_method() {
+    // T-R8: the seven other methods answer as before, in one batch with it.
+    let doc = location_doc();
+    let known = &doc["included"][0];
+    let backend = LocatingBackend::new(Ok(location_of(&known["response"]["result"])));
+    let body = json!([
+        {"jsonrpc": "2.0", "method": "ping", "id": 0},
+        {"jsonrpc": "2.0", "method": "get_block_height", "id": 1},
+        {"jsonrpc": "2.0", "method": "get_transaction_location", "params": known["request"]["params"], "id": 2},
+        {"jsonrpc": "2.0", "method": "get_latest_block_hash", "id": 3},
+        {"jsonrpc": "2.0", "method": "get_block_by_height", "params": {"height": 5}, "id": 4},
+        {"jsonrpc": "2.0", "method": "submit_transaction", "params": signed_transaction_params(), "id": 5},
+        {"jsonrpc": "2.0", "method": "produce_block", "id": 6},
+        {"jsonrpc": "2.0", "method": "get_chain_info", "id": 7},
+        {"jsonrpc": "2.0", "method": "get_transaction_location", "id": 8},
+    ]);
+    let (status, v) = post_rpc(backend.clone(), body).await;
+    assert_eq!(status, StatusCode::OK);
+    let answers = v.as_array().unwrap();
+    assert_eq!(answers.len(), 9);
+    for (i, answer) in answers.iter().enumerate() {
+        assert_eq!(answer["id"], json!(i), "answers stay in request order");
+    }
+    assert_eq!(answers[0]["result"], json!("pong"));
+    assert_eq!(answers[1]["result"], json!(1234));
+    assert_eq!(answers[2]["result"], known["response"]["result"]);
+    assert_eq!(answers[3]["result"], json!("0xmocktiphash"));
+    assert_eq!(answers[4]["result"]["header"]["height"], json!(5));
+    assert_eq!(answers[5]["result"], json!("0xmockhash"));
+    assert_eq!(answers[6]["result"], json!("0xmockblockhash"));
+    assert_eq!(answers[7]["error"]["code"], json!(-32603));
+    assert_eq!(answers[8]["error"]["code"], json!(-32602));
+    assert_eq!(backend.asked().len(), 1);
+
+    // Names near it are not it.
+    let near = [
+        "get_transaction",
+        "get_tx_location",
+        "getTransactionLocation",
+        "get_transaction_location ",
+        "GET_TRANSACTION_LOCATION",
+    ];
+    for method in near {
+        let mut request = known["request"].clone();
+        request["method"] = json!(method);
+        let (status, v) = post_rpc(backend.clone(), request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(v["error"]["code"], doc["unsupported"]["code"], "{method}");
+    }
+    assert_eq!(backend.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_listener_without_the_method_answers_method_not_found() {
+    // T-R8. The listener a producer opens to its followers serves two
+    // methods, and this is not one of them: the backend is not asked.
+    let doc = location_doc();
+    let backend = LocatingBackend::new(Err(LocationError::NotReady));
+    let app = forward_router(
+        ForwardAccess::Granted(backend.clone()),
+        || async { true },
+        std::future::pending::<()>,
+        std::time::Duration::from_secs(10),
+        std::sync::Arc::default(),
+        std::sync::Arc::default(),
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/rpc")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    doc["included"][0]["request"].to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["error"]["code"], doc["unsupported"]["code"]);
+    assert!(backend.asked().is_empty());
 }

@@ -36,6 +36,114 @@ impl ChainInfo {
     }
 }
 
+/// What `get_transaction_location` answers (RFC 0007 §5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionLocation {
+    /// A block of this node's chain holds the transaction, and the node has
+    /// checked it there (RFC 0007 §4.2). Not finality, and not a claim about
+    /// any other node (§4.1).
+    Included {
+        /// The chain the node is bound to.
+        chain_id: ChainId,
+        /// The height of the block.
+        block_height: u64,
+        /// The hash the height index holds, which the stored bytes match.
+        block_hash: Hash,
+        /// The position of the transaction in the block body, from 0.
+        position: u32,
+    },
+    /// This node's store holds no location for the hash.
+    Unknown {
+        /// The chain the node is bound to.
+        chain_id: ChainId,
+    },
+}
+
+impl TransactionLocation {
+    /// The `get_transaction_location` result for `transaction_hash`, the hash
+    /// that was asked for.
+    #[must_use]
+    pub fn to_json(self, transaction_hash: &Hash) -> serde_json::Value {
+        match self {
+            Self::Included {
+                chain_id,
+                block_height,
+                block_hash,
+                position,
+            } => serde_json::json!({
+                "status": "INCLUDED",
+                "transaction_hash": transaction_hash.to_string(),
+                "chain_id": format!("0x{chain_id}"),
+                "block_height": block_height,
+                "block_hash": block_hash.to_string(),
+                "position": position,
+            }),
+            Self::Unknown { chain_id } => serde_json::json!({
+                "status": "UNKNOWN",
+                "transaction_hash": transaction_hash.to_string(),
+                "chain_id": format!("0x{chain_id}"),
+            }),
+        }
+    }
+}
+
+/// Why `get_transaction_location` could not answer (RFC 0007 §5.4). A closed
+/// set: [`Self::as_str`] is the contract, carried in the JSON-RPC
+/// `error.data` as `{"reason": "..."}`. The messages are not contract, and
+/// name no key, path or value of the store.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum LocationError {
+    /// The node is bound to no chain yet.
+    #[error("the node is not ready: no chain is bound")]
+    NotReady,
+    /// A read of the store failed.
+    #[error("the store could not be read")]
+    StorageUnavailable,
+    /// A stored value has the wrong length, or does not decode.
+    #[error("a stored value is malformed")]
+    IndexCorrupt,
+    /// The stored values decode, and disagree with each other.
+    #[error("the location index does not match the stored chain")]
+    IndexInconsistent,
+}
+
+impl LocationError {
+    /// The `reason` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotReady => "NOT_READY",
+            Self::StorageUnavailable => "STORAGE_UNAVAILABLE",
+            Self::IndexCorrupt => "INDEX_CORRUPT",
+            Self::IndexInconsistent => "INDEX_INCONSISTENT",
+        }
+    }
+}
+
+/// The hash a `get_transaction_location` request asks for (RFC 0007 §5.2):
+/// `params` is an object with one member, `hash`, which is `0x` and exactly 64
+/// characters of `0-9a-f`. `None` for anything else.
+///
+/// Not `Hash`'s own parser, which also takes uppercase and no `0x`.
+pub(crate) fn location_request(params: Option<&serde_json::Value>) -> Option<Hash> {
+    let members = params?.as_object()?;
+    if members.len() != 1 {
+        return None;
+    }
+    let digits = members.get("hash")?.as_str()?.strip_prefix("0x")?;
+    let digits: &[u8; 64] = digits.as_bytes().try_into().ok()?;
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut hash = [0u8; 32];
+    for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(Hash(hash))
+}
+
 /// Trait for the RPC server backend. Implementors supply chain data.
 pub trait RpcBackend: Clone + Send + Sync + 'static {
     /// Returns the current block height.
@@ -80,6 +188,15 @@ pub trait RpcBackend: Clone + Send + Sync + 'static {
     /// (RFC 0006 §7). Read-only. An error if the identity is unavailable or
     /// inconsistent: never a default network.
     fn get_chain_info(&self) -> impl Future<Output = Result<ChainInfo, BackendError>> + Send;
+
+    /// Where the transaction with this canonical hash was applied, checked
+    /// against the stored block (RFC 0007 §4.2). Read-only. A location that
+    /// cannot be checked is an error: never a location, and never
+    /// [`TransactionLocation::Unknown`].
+    fn get_transaction_location(
+        &self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<TransactionLocation, LocationError>> + Send;
 }
 
 /// The HTTP header a node sets on a transaction it forwards to the producer.
