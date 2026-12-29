@@ -97,6 +97,23 @@ const opts = (node, extra = {}) => ({
   ...extra,
 });
 
+/**
+ * A referenced deadline, as in data.test.mjs and ui.test.mjs. A call that waits
+ * only on `AbortSignal.timeout` holds nothing open: before Node 24 the test
+ * runner lets the event loop drain, and cancels this test and every later one.
+ */
+async function within(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test("INCLUDED: one lookup, then only the named block and its successor, gives the checked location", async () => {
   for (const [i, hash] of HASHES.entries()) {
     const node = stubNode({ location: included(i) });
@@ -245,7 +262,7 @@ test("the lookup goes through the Explorer's own transport: same request rules, 
     throw new TypeError("fetch failed");
   };
   assert.equal(await kind(refused), "unavailable");
-  assert.equal(await kind(hang, { timeoutMs: 50 }), "timeout");
+  assert.equal(await within(kind(hang, { timeoutMs: 50 }), 2000, "the hanging lookup"), "timeout");
   assert.equal(await kind(text(() => "<html>", 502)), "unavailable");
   assert.equal(await kind(text(() => "<html>")), "malformed");
   assert.equal(await kind(text((id) => ok(id + 1n, unknown()))), "malformed", "the answer to another request");
