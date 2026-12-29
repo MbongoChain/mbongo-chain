@@ -14,7 +14,7 @@
 
 use super::*;
 use mbongo_core::genesis::DEV_GENESIS_FILE;
-use mbongo_storage::{InMemoryStorage, RocksDbStorage};
+use mbongo_storage::{InMemoryStorage, RocksDbStorage, StoredBlock};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -123,6 +123,9 @@ impl Storage for Identity {
     }
     fn get_tx_location(&self, h: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
         self.inner.get_tx_location(h)
+    }
+    fn get_stored_block(&self, height: u64) -> Result<Option<StoredBlock>, StorageError> {
+        self.inner.get_stored_block(height)
     }
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         match *self.answer.lock().unwrap() {

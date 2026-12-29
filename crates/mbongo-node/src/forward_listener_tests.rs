@@ -13,7 +13,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use mbongo_core::{
     Account, Address, ChainId, Genesis, Hash, Transaction, TransactionPayload, TransactionType,
 };
-use mbongo_network::rpc::{BackendError, ChainInfo, SubmitFailure, FORWARDED_HEADER};
+use mbongo_network::rpc::{
+    BackendError, ChainInfo, LocationError, SubmitFailure, TransactionLocation, FORWARDED_HEADER,
+};
 use mbongo_network::{RpcBackend, MAX_FORWARD_REQUEST_BYTES};
 use mbongo_storage::{InMemoryStorage, Storage};
 use rustls::crypto::ring::default_provider;
@@ -71,6 +73,12 @@ impl RpcBackend for Producer {
     }
     async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
         self.node.get_chain_info().await
+    }
+    async fn get_transaction_location(
+        &self,
+        hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        self.node.get_transaction_location(hash).await
     }
 }
 

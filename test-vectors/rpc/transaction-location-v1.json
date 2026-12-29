@@ -1,0 +1,261 @@
+{
+  "fixture_version": 1,
+  "purpose": "Neutral public-wire fixture for get_transaction_location (rpc_v0.4 draft): the exact answers for the transactions of one stored block, for an unknown hash, and the refusals.",
+  "authority": {
+    "rpc_contract": "docs/specs/rpc_v0.4.md (draft)",
+    "semantics": "docs/rfcs/0007-transaction-location-index.md section 4.1 (what a result means), 4.2 (how the node checks it), 5.2 (request), 5.3 (results), 5.4 (errors)",
+    "block": "test-vectors/rpc/compute-task-rpc-v3.json, block.object"
+  },
+  "conventions": {
+    "messages": "error messages are not contract, and this file holds none",
+    "key_order": "not significant"
+  },
+  "derivation": "No value comes from the node. sdk/typescript/test/transaction-location-vector.test.mjs derives each one again from compute-task-rpc-v3.json; crates/mbongo-network and crates/mbongo-node compare what they serve with it.",
+  "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+  "block": {
+    "height": 1,
+    "encoded_length": 995,
+    "block_hash": "0xff9e24625a4cba938922121cbf07a55daa957a72692405d2e429992d7186458b"
+  },
+  "included": [
+    {
+      "name": "transfer",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "get_transaction_location",
+        "params": {
+          "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "status": "INCLUDED",
+          "transaction_hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58",
+          "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+          "block_height": 1,
+          "block_hash": "0xff9e24625a4cba938922121cbf07a55daa957a72692405d2e429992d7186458b",
+          "position": 0
+        }
+      }
+    },
+    {
+      "name": "compute-task",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "get_transaction_location",
+        "params": {
+          "hash": "0xa5f9630508a3f6cf74d98a56cbdb3abf37e9c5f88d8f3eb7ded4f9541edbaa68"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "status": "INCLUDED",
+          "transaction_hash": "0xa5f9630508a3f6cf74d98a56cbdb3abf37e9c5f88d8f3eb7ded4f9541edbaa68",
+          "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+          "block_height": 1,
+          "block_hash": "0xff9e24625a4cba938922121cbf07a55daa957a72692405d2e429992d7186458b",
+          "position": 1
+        }
+      }
+    },
+    {
+      "name": "anchor-receipt",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "get_transaction_location",
+        "params": {
+          "hash": "0xb85e639c256a32e2d17e4cf54b4e4d19e87c67d036cf5dfb5f1a8cf47425ae88"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "status": "INCLUDED",
+          "transaction_hash": "0xb85e639c256a32e2d17e4cf54b4e4d19e87c67d036cf5dfb5f1a8cf47425ae88",
+          "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+          "block_height": 1,
+          "block_hash": "0xff9e24625a4cba938922121cbf07a55daa957a72692405d2e429992d7186458b",
+          "position": 2
+        }
+      }
+    }
+  ],
+  "unknown": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "get_transaction_location",
+      "params": {
+        "hash": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "status": "UNKNOWN",
+        "transaction_hash": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+        "chain_id": "0x2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4"
+      }
+    }
+  },
+  "malformed_code": -32602,
+  "malformed_params": [
+    {
+      "name": "params absent"
+    },
+    {
+      "name": "params null",
+      "params": null
+    },
+    {
+      "name": "positional array",
+      "params": [
+        "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+      ]
+    },
+    {
+      "name": "bare string",
+      "params": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+    },
+    {
+      "name": "number",
+      "params": 1
+    },
+    {
+      "name": "empty object",
+      "params": {}
+    },
+    {
+      "name": "extra member",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58",
+        "height": 1
+      }
+    },
+    {
+      "name": "another member name",
+      "params": {
+        "transaction_hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+      }
+    },
+    {
+      "name": "member name in another case",
+      "params": {
+        "Hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+      }
+    },
+    {
+      "name": "hash null",
+      "params": {
+        "hash": null
+      }
+    },
+    {
+      "name": "hash a number",
+      "params": {
+        "hash": 7
+      }
+    },
+    {
+      "name": "hash a byte array",
+      "params": {
+        "hash": [ 6, 237, 90, 251, 94, 13, 81, 149, 72, 127, 92, 160, 40, 219, 145, 158, 126, 179, 58, 182, 70, 73, 79, 199, 120, 136, 98, 56, 126, 128, 59, 88 ]
+      }
+    },
+    {
+      "name": "no 0x",
+      "params": {
+        "hash": "06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+      }
+    },
+    {
+      "name": "0X prefix",
+      "params": {
+        "hash": "0X06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b58"
+      }
+    },
+    {
+      "name": "uppercase digits",
+      "params": {
+        "hash": "0x06ED5AFB5E0D5195487F5CA028DB919E7EB33AB646494FC7788862387E803B58"
+      }
+    },
+    {
+      "name": "one uppercase digit",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803B58"
+      }
+    },
+    {
+      "name": "63 digits",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b5"
+      }
+    },
+    {
+      "name": "65 digits",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b580"
+      }
+    },
+    {
+      "name": "no digit",
+      "params": {
+        "hash": "0x"
+      }
+    },
+    {
+      "name": "a digit that is not hexadecimal",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b5g"
+      }
+    },
+    {
+      "name": "a space after 63 digits",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b5 "
+      }
+    },
+    {
+      "name": "62 digits and one two-byte character",
+      "params": {
+        "hash": "0x06ed5afb5e0d5195487f5ca028db919e7eb33ab646494fc7788862387e803b\u00e9"
+      }
+    }
+  ],
+  "errors": [
+    {
+      "code": -32603,
+      "reason": "NOT_READY",
+      "condition": "the node is bound to no chain"
+    },
+    {
+      "code": -32603,
+      "reason": "STORAGE_UNAVAILABLE",
+      "condition": "a read of the store failed"
+    },
+    {
+      "code": -32603,
+      "reason": "INDEX_CORRUPT",
+      "condition": "a stored value has the wrong length, or does not decode"
+    },
+    {
+      "code": -32603,
+      "reason": "INDEX_INCONSISTENT",
+      "condition": "the stored values decode, and disagree"
+    }
+  ],
+  "unsupported": {
+    "code": -32601,
+    "note": "what a node without the method answers, as for any unknown method"
+  }
+}

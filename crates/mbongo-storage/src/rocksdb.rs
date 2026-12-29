@@ -69,7 +69,7 @@ use mbongo_core::{Account, Address, Block, Hash, Transaction};
 use crate::storage::{
     check_identity_write, decode_hash, decode_tx_location, encode_tx_location, hex_of,
     identity_from, u64_or_zero, BatchOp, ChainIdentity, Durability, Storage, StorageError,
-    CHAIN_ID_KEY, GENESIS_HASH_KEY,
+    StoredBlock, CHAIN_ID_KEY, GENESIS_HASH_KEY,
 };
 
 /// Column family name for account state.
@@ -324,8 +324,8 @@ impl RocksDbStorage {
             .collect()
     }
 
-    /// The bytes stored for the block `hash`, undecoded. The production read
-    /// of stored block bytes belongs to EXP-4B2 (RFC 0007 §4.2, step 5).
+    /// The bytes stored for the block `hash`, undecoded, by hash alone. The
+    /// production read goes by height: [`Storage::get_stored_block`].
     ///
     /// # Errors
     ///
@@ -704,6 +704,21 @@ impl Storage for RocksDbStorage {
             .map_err(|_| StorageError::Database)?
             .map(|bytes| decode_tx_location(&bytes))
             .transpose()
+    }
+
+    fn get_stored_block(&self, height: u64) -> Result<Option<StoredBlock>, StorageError> {
+        let cf_index = self.db.cf_handle(CF_HEIGHT_INDEX).ok_or(StorageError::Database)?;
+        let cf_blocks = self.db.cf_handle(CF_BLOCKS).ok_or(StorageError::Database)?;
+        let Some(hash_bytes) = self
+            .db
+            .get_pinned_cf(&cf_index, height.to_be_bytes())
+            .map_err(|_| StorageError::Database)?
+        else {
+            return Ok(None);
+        };
+        let hash = decode_hash(&hash_bytes)?;
+        let bytes = self.db.get_cf(&cf_blocks, hash.0).map_err(|_| StorageError::Database)?;
+        Ok(Some(StoredBlock { hash, bytes }))
     }
 
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {

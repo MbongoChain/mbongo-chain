@@ -53,7 +53,7 @@ This document defines invariants that must hold for the Phase 1 storage layer.
 ## Transaction Location Invariants (RFC 0007 §3, storage schema 5)
 
 [RFC 0007](../rfcs/0007-transaction-location-index.md) is the authority for
-this section; it summarizes what EXP-4B1 implements.
+this section; it summarizes what EXP-4B1 and EXP-4B2 implement.
 
 - **layout:** the `tx_locations` column family maps a canonical transaction
   hash (`BLAKE3(SCALE(Transaction))`, signature included; 32 raw bytes) to
@@ -103,6 +103,16 @@ this section; it summarizes what EXP-4B1 implements.
   depends on atomic batch visibility with the RocksDB options in use, on one
   writer, and on L3. A change that makes any of these keys mutable must move
   lookups to a snapshot in the same RFC (RFC 0007 §4.3, §9).
+- **checked before it is served:** `get_tx_location` returns what is stored
+  and checks nothing. Its only caller that answers anyone is the lookup of
+  `get_transaction_location`, which applies every check of RFC 0007 §4.2
+  first. A new interface that returns a location goes through that lookup.
+- **raw stored-block read:** `get_stored_block(height)` returns the hash held
+  by the height index with the bytes stored under it, undecoded. The hash is
+  the stored one, never one computed from the bytes, so that comparing the two
+  means something. A missing index entry, an entry without its block, a value
+  that is not 32 bytes (`StorageError::Serialization`) and a failed read
+  (`StorageError::Database`) are four different answers.
 - **evidence:** the full index is compared with one derived from the stored
   chain, entry for entry, by test-only diagnostics on the concrete stores
   (the `test-diagnostics` feature of `mbongo-storage`, enabled only by

@@ -13,7 +13,7 @@ pub mod storage;
 pub use memory::InMemoryStorage;
 pub use rocksdb::Opened;
 pub use rocksdb::RocksDbStorage;
-pub use storage::{BatchOp, ChainIdentity, Durability, Storage, StorageError};
+pub use storage::{BatchOp, ChainIdentity, Durability, Storage, StorageError, StoredBlock};
 
 #[cfg(test)]
 mod tests {
@@ -1713,6 +1713,121 @@ mod tests {
             Err(StorageError::Database)
         ));
         assert_eq!(store.get_latest_height().unwrap(), 0);
+    }
+
+    // ── The raw stored-block read (RFC 0007 §4.2, steps 4 and 5; EXP-4B2) ─
+
+    #[test]
+    fn a_stored_block_is_its_index_hash_and_its_exact_bytes() {
+        use parity_scale_codec::Encode;
+        let memory = InMemoryStorage::new();
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDbStorage::open(dir.path()).unwrap();
+        // The hash it is stored under is not the hash of its bytes: what is
+        // returned is the stored one, never one computed from the block.
+        let (hash, block) = sample_block();
+        for store in [&memory as &dyn Storage, &rocks] {
+            write_genesis(store, 1);
+            assert_eq!(store.get_stored_block(1).unwrap(), None, "no index entry");
+            store.write_batch(vec![BatchOp::PutBlockHeightIndex(1, hash)]).unwrap();
+            assert_eq!(
+                store.get_stored_block(1).unwrap(),
+                Some(StoredBlock { hash, bytes: None }),
+                "an index entry without its block"
+            );
+            store.write_batch(vec![BatchOp::PutBlock(hash, block.clone())]).unwrap();
+            assert_eq!(
+                store.get_stored_block(1).unwrap(),
+                Some(StoredBlock {
+                    hash,
+                    bytes: Some(block.encode())
+                })
+            );
+            assert_eq!(store.get_stored_block(2).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_stored_block_is_returned_undecoded() {
+        // Bytes that are no block are the caller's to judge.
+        let hash = Hash([5u8; 32]);
+        for bytes in [vec![], vec![0xFF; 3]] {
+            let (memory, rocks, _dir) = corrupted("blocks", &hash.0, &bytes);
+            for store in [&memory as &dyn Storage, &rocks] {
+                store.write_batch(vec![BatchOp::PutBlockHeightIndex(1, hash)]).unwrap();
+                let stored = store.get_stored_block(1).unwrap().unwrap();
+                assert_eq!(stored.bytes.as_deref(), Some(bytes.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_height_index_is_an_error_of_the_stored_block_read() {
+        for len in [0usize, 31, 33] {
+            let (memory, rocks, _dir) =
+                corrupted("height_index", &1u64.to_be_bytes(), &vec![7; len]);
+            for store in [&memory as &dyn Storage, &rocks] {
+                assert!(
+                    matches!(store.get_stored_block(1), Err(StorageError::Serialization)),
+                    "{len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_block_rocksdb_cannot_read_is_a_database_failure() {
+        // Each of its two reads, on a file whose checksum fails.
+        let (hash, block) = sample_block();
+        for (family, key) in [
+            ("height_index", 1u64.to_be_bytes().to_vec()),
+            ("blocks", hash.0.to_vec()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_genesis(&RocksDbStorage::open(dir.path()).unwrap(), 1);
+            let flush = |db: &DB| db.flush_cf(&db.cf_handle(family).unwrap()).unwrap();
+            // The genesis entry in a file of its own, which stays intact.
+            flush(&raw(dir.path()));
+            RocksDbStorage::open(dir.path())
+                .unwrap()
+                .write_batch(vec![
+                    BatchOp::PutBlock(hash, block.clone()),
+                    BatchOp::PutBlockHeightIndex(1, hash),
+                ])
+                .unwrap();
+            let file = {
+                let db = raw(dir.path());
+                flush(&db);
+                let files: Vec<String> = db
+                    .live_files()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|f| {
+                        f.column_family_name == family && f.start_key.as_ref() == Some(&key)
+                    })
+                    .map(|f| f.name)
+                    .collect();
+                assert_eq!(files.len(), 1, "{family}: {files:?}");
+                dir.path().join(files[0].trim_start_matches('/'))
+            };
+            {
+                let store = RocksDbStorage::open(dir.path()).unwrap();
+                assert!(store.get_stored_block(1).unwrap().unwrap().bytes.is_some());
+            }
+            // The first data block starts the file.
+            let mut bytes = std::fs::read(&file).unwrap();
+            bytes[8] ^= 0xFF;
+            std::fs::write(&file, bytes).unwrap();
+            let store = RocksDbStorage::open(dir.path()).unwrap();
+            assert!(
+                matches!(store.get_stored_block(1), Err(StorageError::Database)),
+                "{family}"
+            );
+            assert!(
+                store.get_stored_block(0).unwrap().is_some(),
+                "{family}: genesis"
+            );
+        }
     }
 
     #[test]

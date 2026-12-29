@@ -191,3 +191,36 @@ and the invalid cases that are each one defect away from the dev result.
 
 Each consumer also checks that the values agree with
 `../block/block-signature-v1.json`.
+
+## `transaction-location-v1.json`: where a transaction is (RFC 0007 section 5, EXP-4B2)
+
+Authority: RFC 0007 §4.1, §4.2 and §5, and the draft
+[`rpc_v0.4.md`](../../docs/specs/rpc_v0.4.md) §1.
+
+It pins, for the block of `compute-task-rpc-v3.json`:
+
+- **`included`**: the exact request and response for each of its three
+  transactions (`Transfer`, `ComputeTask`, `AnchorReceipt`);
+- **`unknown`**: the exact request and response for a hash it does not hold;
+- **`malformed_params`**: 22 requests refused with `-32602`, before the store
+  is read. The first has no `params` at all;
+- **`errors`**: the closed set of `data.reason` values;
+- **`unsupported`**: what a node without the method answers.
+
+Error messages are not contract, so none is pinned.
+
+**Derivation.** No value comes from the node.
+`sdk/typescript/test/transaction-location-vector.test.mjs` derives each one from
+the source block: transactions encoded by the SDK, the header and the block laid
+out by hand, and BLAKE3 from `@noble/hashes`. It runs with the SDK tests, so a
+drift fails there.
+
+**Consumers.**
+
+- `crates/mbongo-network/tests/jsonrpc_tests.rs`: the router, on each request
+  and each reason.
+- `crates/mbongo-node/src/backend_tx_lookup_tests.rs`: a real backend holding
+  that block, over HTTP, and the malformed requests against a store that
+  records every call.
+- `sdk/typescript/test/transaction-location-vector.test.mjs`: the derivation.
+  The SDK has no method for it yet (EXP-4B3).
