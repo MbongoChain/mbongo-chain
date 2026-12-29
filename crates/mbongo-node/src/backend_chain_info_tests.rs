@@ -121,6 +121,9 @@ impl Storage for Identity {
     fn get_task(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner.get_task(id)
     }
+    fn get_tx_location(&self, h: &Hash) -> Result<Option<(u64, u32)>, StorageError> {
+        self.inner.get_tx_location(h)
+    }
     fn chain_identity(&self) -> Result<Option<ChainIdentity>, StorageError> {
         match *self.answer.lock().unwrap() {
             Answer::Stored => self.inner.chain_identity(),

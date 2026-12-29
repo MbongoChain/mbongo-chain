@@ -15,7 +15,7 @@ This document defines invariants that must hold for the Phase 1 storage layer.
 
 - **hash includes signature:** Transaction hash is computed over the full SCALE-encoded transaction, including the signature field.
 - **tx_seq monotonic:** Within a block, transactions are ordered. Nonce ordering is enforced at validation time.
-- **included at most once:** A transaction hash appears in at most one block. Replay protection.
+- **applied at most once:** A transaction hash is applied in at most one block, its first occurrence. A later block may include a stored `Transfer` or `Stake` again; it is skipped and changes nothing (Lock §5). A stored `ComputeTask` or `AnchorReceipt` included again makes its block invalid.
 
 ---
 
@@ -29,7 +29,7 @@ This document defines invariants that must hold for the Phase 1 storage layer.
 
 ## Atomicity Guarantees
 
-- **write_batch usage:** All state changes for a block are applied in a single RocksDB `WriteBatch`. Commit or rollback as a unit.
+- **write_batch usage:** All state changes for a block are applied in a single RocksDB `WriteBatch`. Commit or rollback as a unit. The block's transaction locations are part of it (see below).
 - **no partial state writes:** If any write in the batch fails, the entire batch is aborted. No partial application of a block.
 
 ---
@@ -50,10 +50,89 @@ This document defines invariants that must hold for the Phase 1 storage layer.
 
 ---
 
-## Schema Versioning (RFC 0002 §5, RFC 0005 §4)
+## Transaction Location Invariants (RFC 0007 §3, storage schema 5)
 
-- **version key:** `meta` key `schema_version` (`u32`, big-endian). Absent means version 1 (the v0.2 layout). Version 2 added the `receipts` column family (v0.3). **Current version is 3**, which adds the `tasks` column family (v0.4, [PROTOCOL_LOCK_v0.4.md](../specs/PROTOCOL_LOCK_v0.4.md) §6).
-- **open sequence:** List existing column families → reject unknown ones → open exactly what is listed → reject `schema_version` greater than supported → create `receipts` (v1→v2) and `tasks` (v2→v3) if absent → stamp `schema_version = 3` only after successful creation.
-- **idempotent migration:** A crash between column-family creation and version stamping is recovered on next open: creation is skipped, the stamp is applied. No data transformation occurs in either migration; both column families are created empty.
-- **migration on open:** The v1→v3 and v2→v3 migrations run as a side effect of opening an existing v0.2 or v0.3 directory. The open itself changes the physical schema and crosses the downgrade boundary below. It is a storage-layer fact, **not a protocol activation path**: a v0.3 chain's blocks were validated under v0.3 rules, and v0.4 activation is a fresh genesis (PROTOCOL_LOCK_v0.4 §10).
-- **downgrade:** Not supported. A v0.2 binary cannot open a database containing the `receipts` column family; a v0.3 binary cannot open one containing `tasks`. Rollback requires wiping the data directory.
+[RFC 0007](../rfcs/0007-transaction-location-index.md) is the authority for
+this section; it summarizes what EXP-4B1 implements.
+
+- **layout:** the `tx_locations` column family maps a canonical transaction
+  hash (`BLAKE3(SCALE(Transaction))`, signature included; 32 raw bytes) to
+  where it was applied: `height` (`u64` big-endian) then `position` (`u32`
+  big-endian), 12 bytes. The memory store keeps the same keys and values.
+- **write rule:** `apply_locked`, which every commit path reaches, adds
+  `BatchOp::PutTxLocation(hash, height, position)` for each transaction whose
+  execution is `Applied`, at its height and its position in the block body.
+  A skipped re-inclusion of a `Transfer` or a `Stake` adds nothing, so the
+  first applied location is kept. Production's selection view writes
+  nothing. There is no single-key writer. A position that does not fit in
+  `u32` fails the batch (a node-local guard, not a validity rule).
+- **atomic with the block:** the locations are in the block's one batch,
+  with the block, its height index, its transactions, their sequences, tasks,
+  receipts and accounts. A committed block is never visible without its
+  locations, nor a location without its block. A refused block or a failed
+  batch leaves none.
+- **L1, count:** the index holds exactly `N = last_included_tx_seq`
+  entries.
+- **L2, coverage:** for every `s` in `1..=N`, the hash at `tx_seq_index[s]`
+  has a location.
+- **L3, write once:** every key of `tx_locations`, `height_index` and
+  `blocks` is written at most once and never deleted. `BatchOp` has no delete
+  operation, blocks are applied only at `tip + 1`, and there is no fork
+  choice.
+- **L4, location correctness:** every entry `(height, position)` names the
+  block indexed at `height`, whose header says `height`, whose stored bytes
+  hash to its index entry, and whose body holds, at `position`, the
+  transaction with that hash.
+- **L5, order:** in sequence order `1..=N`, locations strictly increase in
+  `(height, position)`.
+- **malformed values:** every reader the index and the commit path depend on
+  is length-checked: the height index and sequence index (32 bytes),
+  `latest_height`, `tx_seq` and `last_included_tx_seq` (8 bytes), and
+  locations (12 bytes). A stored value of the wrong length is
+  `StorageError::Serialization`, never a panic and never "absent". A database
+  failure is `StorageError::Database`. An absent counter is 0: after the
+  genesis, `latest_height` is absent and means height 0. A malformed
+  `latest_height` fails a batch before anything is written.
+- **one writer:** a batch indexing a height reads `latest_height` outside
+  the batch and raises it, never lowers it. That is sound only with one
+  writer at a time: every commit holds the node's single writer lock
+  (`Writer`) from its first read to the end of its batch.
+- **lookups without a snapshot:** the storage layer has no snapshot API. A
+  reader that sees a location also sees its block, because the batch that
+  wrote the location wrote the block, and L3 keeps both unchanged. This
+  depends on atomic batch visibility with the RocksDB options in use, on one
+  writer, and on L3. A change that makes any of these keys mutable must move
+  lookups to a snapshot in the same RFC (RFC 0007 §4.3, §9).
+- **evidence:** the full index is compared with one derived from the stored
+  chain, entry for entry, by test-only diagnostics on the concrete stores
+  (the `test-diagnostics` feature of `mbongo-storage`, enabled only by
+  `mbongo-node`'s dev-dependencies). They are not on the `Storage` trait and
+  are not served over RPC or REST. The replay harness checks the index key by
+  key.
+
+---
+
+## Schema Versioning (RFC 0002 §5, RFC 0006, RFC 0007 §6)
+
+- **version key:** `meta` key `schema_version` (`u32`, big-endian). **The
+  current version is 5**: the column families of schema 4 (`accounts`,
+  `blocks`, `transactions`, `meta`, `height_index`, `tx_seq_index`,
+  `receipts`, `tasks`) and `tx_locations`. Schema 4 (RFC 0006) added the chain
+  identity in `meta`.
+- **nothing is migrated:** a directory of any earlier schema is refused and
+  left unchanged: stamps 1 to 4, and the nine schema-4 column families
+  without a stamp (an interrupted creation by an earlier binary). It is never
+  given a column family or a stamp. Every decision is first taken on a
+  read-only view of the database.
+- **interrupted creation:** ten empty column families without a stamp are a
+  schema-5 creation interrupted before its stamp; they are stamped 5. Stamp 5
+  with nothing else is resumed at the genesis.
+- **activation:** a schema-5 binary must not be run against an existing
+  schema-4 directory whose data must be kept. Schema 5 is not activated in
+  any environment until the owner decides on external schema-4 data
+  (`SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`, RFC 0007 §6).
+- **downgrade:** not supported. A schema-4 binary refuses a schema-5
+  directory (unknown column family `tx_locations`). Rolling back the binary
+  means a new data directory.
+- **history:** schemas 1 (v0.2), 2 (v0.3, `receipts`) and 3 (v0.4, `tasks`)
+  were once migrated on open. Since schema 4 no version is migrated.
