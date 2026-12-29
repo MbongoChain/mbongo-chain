@@ -1786,8 +1786,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             write_genesis(&RocksDbStorage::open(dir.path()).unwrap(), 1);
             let flush = |db: &DB| db.flush_cf(&db.cf_handle(family).unwrap()).unwrap();
-            // The genesis entry in a file of its own, which stays intact.
-            flush(&raw(dir.path()));
+            // The genesis entry in a file of its own, which stays intact, and
+            // on a lower level: with files on level 0 only, RocksDB would look
+            // for it in the newer file first.
+            {
+                let db = raw(dir.path());
+                flush(&db);
+                db.compact_range_cf(&db.cf_handle(family).unwrap(), None::<&[u8]>, None::<&[u8]>);
+            }
             RocksDbStorage::open(dir.path())
                 .unwrap()
                 .write_batch(vec![

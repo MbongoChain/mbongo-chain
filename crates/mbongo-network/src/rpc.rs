@@ -63,7 +63,7 @@ impl TransactionLocation {
     /// The `get_transaction_location` result for `transaction_hash`, the hash
     /// that was asked for.
     #[must_use]
-    pub fn to_json(&self, transaction_hash: &Hash) -> serde_json::Value {
+    pub fn to_json(self, transaction_hash: &Hash) -> serde_json::Value {
         match self {
             Self::Included {
                 chain_id,
