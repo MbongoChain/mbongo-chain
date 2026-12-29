@@ -2,9 +2,9 @@ name: Mbongo CI
 
 on:
   pull_request:
-    branches: [dev]
+    branches: [dev, maintenance/mbongo-private-1-schema4]
   push:
-    branches: [dev]
+    branches: [dev, maintenance/mbongo-private-1-schema4]
 
 env:
   CARGO_TERM_COLOR: always
