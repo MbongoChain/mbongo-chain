@@ -306,3 +306,4 @@ AC2 and AC3 stay deferred, not met.
 - On the deployed commit, the forwarding acceptance job failed its latency criterion A1 in 2 of 3 runs, by
   milliseconds (p99 0.004 s; push CI run 49343845033). It is **unresolved** and kept for S4.
 - Forwarding has had no human security audit.
+The storage schema 4 line is maintained on the branch `maintenance/mbongo-private-1-schema4`.
