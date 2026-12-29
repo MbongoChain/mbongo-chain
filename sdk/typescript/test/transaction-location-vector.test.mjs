@@ -1,8 +1,8 @@
 // The TypeScript side of the shared `get_transaction_location` vector
 // (test-vectors/rpc/transaction-location-v1.json, RFC 0007 section 5, T-R9).
 //
-// The SDK has no method for it yet. This file checks the vector itself: every
-// hash, height and position in it is derived again here, from the block of
+// transaction-location.test.mjs holds the client to this vector. This file
+// checks the vector itself: every hash, height and position in it is derived again here, from the block of
 // compute-task-rpc-v3.json, without the node. The block is encoded by hand
 // around the SDK's transaction encoding, and hashed with @noble/hashes. The
 // Rust tests read the same file, so the two implementations must agree.

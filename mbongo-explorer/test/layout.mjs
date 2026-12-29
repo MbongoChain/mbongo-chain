@@ -43,7 +43,13 @@ const TX_PAGES = {
   "/block/2/tx/2": "0x" + RPC_V3.block.expected.transaction_hashes[2],
   "/block/1/tx/0": null,
 };
-const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/block/2/tx/2", "/block/1/tx/0", "/transactions"];
+// EXP-4B3: a lookup by hash, and the outcome each page must show.
+const LOOKUPS = {
+  ["/transactions?hash=0x" + RPC_V3.block.expected.transaction_hashes[2]]: "INCLUDED",
+  ["/transactions?hash=0x" + "5e".repeat(32)]: "UNKNOWN",
+  ["/transactions?hash=0x" + "e1".repeat(32)]: "INDEX_INCONSISTENT",
+};
+const PAGES = ["/", "/blocks", "/block/3", "/block/2", "/block/2/tx/1", "/block/2/tx/2", "/block/1/tx/0", "/transactions", ...Object.keys(LOOKUPS)];
 const TIP = 3n;
 // Once per run, /transactions is loaded with a slow identity that is no longer
 // in the Explorer's cache (2 s, lib/cache.ts). React then shows the header's
@@ -70,7 +76,14 @@ const stub = createServer((req, res) => {
     else if (m === "get_latest_block_hash") payload = `"result":"${HASH(TIP)}"`;
     else if (m === "get_chain_info") payload = `"result":{"chain_id":"${H("2f")}","genesis_hash":"${HASH(0n)}","authorities":["${H("33")}"]}`;
     else if (m === "get_block_by_height" && h !== undefined && BigInt(h) <= TIP) payload = `"result":${block(BigInt(h))}`;
-    else payload = `"error":{"code":-32603,"message":"not found"}`;
+    else if (m === "get_transaction_location") {
+      const hash = /"hash":"(0x[0-9a-f]{64})"/.exec(body)?.[1];
+      const head = `"transaction_hash":"${hash}","chain_id":"${H("2f")}"`;
+      const position = RPC_V3.block.expected.transaction_hashes.indexOf(hash.slice(2));
+      if (hash === H("e1")) payload = `"error":{"code":-32603,"message":"x","data":{"reason":"INDEX_INCONSISTENT"}}`;
+      else if (position < 0) payload = `"result":{"status":"UNKNOWN",${head}}`;
+      else payload = `"result":{"status":"INCLUDED",${head},"block_height":2,"block_hash":"${HASH(2n)}","position":${position}}`;
+    } else payload = `"error":{"code":-32603,"message":"not found"}`;
     const answer = () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(`{"jsonrpc":"2.0","id":${id},${payload}}`);
@@ -201,6 +214,8 @@ const MEASURE = `(async () => {
       copyFocusable: copy ? copy.tabIndex >= 0 && !copy.disabled : false,
     };
   }
+  const looked = document.querySelector("main [data-lookup]");
+  out.lookup = looked ? { state: looked.dataset.lookup, right: rect(looked).right, height: rect(looked).height } : null;
   // Detail rows: the label's text never reaches its value, and no label is
   // clipped. The text is measured, not the label's box, which is wider than
   // a short label. Side by side, the text must clear the value by 8px; stacked,
@@ -307,7 +322,7 @@ try {
       if (process.env.LAYOUT_SCREENSHOTS_DIR) {
         mkdirSync(process.env.LAYOUT_SCREENSHOTS_DIR, { recursive: true });
         const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }, sessionId);
-        const name = (p === "/" ? "overview" : p.slice(1).split("/").join("-")) + "-" + width + ".png";
+        const name = (p === "/" ? "overview" : p in LOOKUPS ? "lookup-" + LOOKUPS[p].toLowerCase() : p.slice(1).split("/").join("-")) + "-" + width + ".png";
         writeFileSync(path.join(process.env.LAYOUT_SCREENSHOTS_DIR, name), Buffer.from(shot.data, "base64"));
       }
       console.log(`  ${at}: document ${m.docScrollWidth}px in a ${m.vw}px viewport` + (m.tables.length ? `; table ${m.tables[0].contentWidth}px in a ${m.tables[0].regionWidth}px region` : ""));
@@ -323,9 +338,14 @@ try {
         JSON.stringify({ removed: m.srRemoved, notClipped: m.srNotClipped, escaping: m.srEscaping }),
       );
       // Pages that show hashes must have copy buttons; on any page, every copy button is labelled.
-      const needsCopy = p !== "/transactions";
+      const needsCopy = p !== "/transactions" && LOOKUPS[p] !== "INDEX_INCONSISTENT";
       check(`${at}: every copy button is labelled (${m.copyButtons})`, (!needsCopy || m.copyButtons > 0) && m.copyButtonsLabelled === m.copyButtons);
       if (m.tables.length) check(`${at}: the table has a caption`, m.captions === m.tables.length);
+      check(
+        `${at}: the lookup outcome is ${LOOKUPS[p] ?? "absent"}${p in LOOKUPS ? ", inside the viewport" : ""}`,
+        p in LOOKUPS ? m.lookup?.state === LOOKUPS[p] && m.lookup.height > 0 && m.lookup.right <= m.vw + 0.5 : m.lookup === null,
+        JSON.stringify(m.lookup),
+      );
       if (p in TX_PAGES) {
         const want = TX_PAGES[p];
         const h = m.txHash;

@@ -3,8 +3,9 @@
  *
  * Covers the six methods specified by `docs/specs/rpc_v0.3.md`, which are
  * the six of the frozen `rpc_v0.2.md` with the transaction payload union
- * widened by one variant, and `get_chain_info`, which RFC 0006 section 7 adds
- * for `rpc_v0.4`. Nothing else is exposed: reserved compute
+ * widened by one variant, and the two methods `rpc_v0.4` adds:
+ * `get_chain_info` (RFC 0006 section 7) and `get_transaction_location`
+ * (RFC 0007 section 5). Nothing else is exposed: reserved compute
  * methods are unavailable on the node and are not wrapped here. Receipt,
  * anchoring and compute-task helpers live in their own modules and compose
  * this client.
@@ -36,6 +37,8 @@ import type {
   JSONRPCRequest,
   Transaction,
   TransactionInput,
+  TransactionLocation,
+  TransactionLocationFailure,
   TransactionPayload,
   WireComputeTask,
   WireReceipt,
@@ -54,6 +57,7 @@ export const RPC_METHODS = {
   getLatestBlockHash: "get_latest_block_hash",
   getBlockByHeight: "get_block_by_height",
   getChainInfo: "get_chain_info",
+  getTransactionLocation: "get_transaction_location",
 } as const;
 
 /**
@@ -287,6 +291,87 @@ function normalizeChainInfo(path: string, value: unknown): ChainInfo {
   };
 }
 
+const U32_MAX = 0xffff_ffffn;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+const LOCATION_KEYS = {
+  INCLUDED: ["block_hash", "block_height", "chain_id", "position", "status", "transaction_hash"],
+  UNKNOWN: ["chain_id", "status", "transaction_hash"],
+} as const;
+
+/**
+ * The `get_transaction_location` result (RFC 0007 section 5.3) for the hash
+ * that was asked: exactly the keys of its status, and that same hash. Anything
+ * else is refused, so an answer about another transaction, or one with a
+ * status this package does not know, is never returned as a location.
+ */
+function normalizeTransactionLocation(
+  path: string,
+  value: unknown,
+  asked: string,
+): TransactionLocation {
+  const o = expectObject(path, value);
+  const status = o.status;
+  if (status !== "INCLUDED" && status !== "UNKNOWN") {
+    fail(`${path}.status`, `is neither INCLUDED nor UNKNOWN`);
+  }
+  const expected = LOCATION_KEYS[status];
+  const keys = Object.keys(o).sort();
+  if (keys.length !== expected.length || keys.some((k, i) => k !== expected[i])) {
+    fail(path, `(${status}) does not have exactly the keys ${expected.join(", ")}`);
+  }
+  const transaction_hash = expectHex32(`${path}.transaction_hash`, o.transaction_hash);
+  if (transaction_hash !== asked) {
+    fail(`${path}.transaction_hash`, `is not the hash that was asked for`);
+  }
+  const chain_id = expectHex32(`${path}.chain_id`, o.chain_id);
+  if (status === "UNKNOWN") return { status, transaction_hash, chain_id };
+  const block_height = expectBigint(`${path}.block_height`, o.block_height);
+  if (block_height < 0n || block_height > U64_MAX) {
+    fail(`${path}.block_height`, `is outside 0..${U64_MAX}`);
+  }
+  return {
+    status,
+    transaction_hash,
+    chain_id,
+    block_height,
+    block_hash: expectHex32(`${path}.block_hash`, o.block_hash),
+    position: expectBoundedNumber(`${path}.position`, o.position, U32_MAX),
+  };
+}
+
+const LOCATION_FAILURES: readonly TransactionLocationFailure[] = [
+  "NOT_READY",
+  "STORAGE_UNAVAILABLE",
+  "INDEX_CORRUPT",
+  "INDEX_INCONSISTENT",
+];
+
+/**
+ * Why {@link MbongoClient.getTransactionLocation} failed, when the node said
+ * so: `data.reason` of its `-32603` error. `undefined` for every other error,
+ * and for a reason outside the closed set of RFC 0007 section 5.4.
+ *
+ * No failure means that the transaction is unknown: `UNKNOWN` is a result,
+ * never an error.
+ */
+export function transactionLocationFailure(
+  error: unknown,
+): TransactionLocationFailure | undefined {
+  if (!(error instanceof MbongoRpcError) || error.code !== -32603) return undefined;
+  const data = error.data;
+  if (data === null || typeof data !== "object") return undefined;
+  const reason = (data as Record<string, unknown>).reason;
+  return LOCATION_FAILURES.find((r) => r === reason);
+}
+
+/** A caller's transaction hash as the wire carries it, checked before any request. */
+function requireTransactionHash(hash: unknown): string {
+  if (hash instanceof Uint8Array && hash.length === 32) return hex0x(hash);
+  if (typeof hash === "string" && HEX_32.test(hash)) return hash;
+  throw new RangeError("hash: expected 32 bytes, or 0x and 64 lowercase hex characters");
+}
+
 /** A caller's expected 32-byte value, checked before any request is sent. */
 function requireExpected32(name: string, value: unknown): Uint8Array {
   if (!(value instanceof Uint8Array) || value.length !== CHAIN_ID_BYTES) {
@@ -470,6 +555,36 @@ export class MbongoClient {
       throw new MbongoChainMismatchError("genesis_hash", hex0x(genesisHash), info.genesis_hash);
     }
     return info;
+  }
+
+  /**
+   * Where the node says a transaction is, from its hash (RFC 0007 section 5):
+   * `INCLUDED` with a block and a position, or `UNKNOWN`.
+   *
+   * `hash` is the canonical transaction hash: what {@link submitTransaction}
+   * resolves to, or the bytes `transactionHash` returns.
+   *
+   * **Re-verify an `INCLUDED` answer before acting on it** (RFC 0007 section
+   * 4.1). This method checks the shape of the answer, and that it is about the
+   * hash asked for; it does not read the block. It does not compare
+   * `chain_id` with your configuration either.
+   *
+   * @throws {RangeError} `hash` is not 32 bytes, nor `0x` and 64 lowercase
+   * hex characters. Checked before any request is sent.
+   * @throws {MbongoRpcError} the node answered with an error.
+   * {@link transactionLocationFailure} gives the reason of a `-32603`. `-32601`
+   * ({@link MbongoRpcError.isMethodUnavailable}) means the node does not serve
+   * the method; there is no fallback. Neither means `UNKNOWN`.
+   * @throws {MbongoTransportError} the result is malformed, or is about
+   * another hash.
+   */
+  async getTransactionLocation(hash: Hash | Uint8Array): Promise<TransactionLocation> {
+    const asked = requireTransactionHash(hash);
+    return normalizeTransactionLocation(
+      "get_transaction_location result",
+      await this.call(RPC_METHODS.getTransactionLocation, { hash: asked }),
+      asked,
+    );
   }
 
   /**

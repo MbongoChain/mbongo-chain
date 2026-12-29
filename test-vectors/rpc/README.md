@@ -223,4 +223,7 @@ drift fails there.
   that block, over HTTP, and the malformed requests against a store that
   records every call.
 - `sdk/typescript/test/transaction-location-vector.test.mjs`: the derivation.
-  The SDK has no method for it yet (EXP-4B3).
+- `sdk/typescript/test/transaction-location.test.mjs`: the SDK's
+  `getTransactionLocation`, on each request, answer and reason.
+- `mbongo-explorer/test/lookup.test.mjs`: the Explorer's lookup, on the same
+  hashes and reasons.
