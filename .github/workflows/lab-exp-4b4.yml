@@ -1,0 +1,56 @@
+# Throwaway lab workflow (EXP-4B4, RFC 0007 Rollout item 5). Never merged.
+# A real node, built from the merged commit, on loopback and in a disposable
+# directory of this runner. No secret, no deployment, no other network.
+name: Lab EXP-4B4
+on:
+  push:
+    branches: [lab/exp-4b4-real-node-2]
+permissions:
+  contents: read
+env:
+  UNDER_TEST: 54e1a73778cd7209ca39ccb3c7ff3517f83e7133
+jobs:
+  # The id of the job whose Rust cache (saved on dev) this one can read.
+  compute-vertical:
+    name: EXP-4B4 real node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: The sources are the merged commit's, plus this lab
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$UNDER_TEST"
+          git diff --name-only HEAD^ HEAD | tee changed.txt
+          printf '%s\n' .github/workflows/lab-exp-4b4.yml lab/exp-4b4/e2e.mjs | diff - changed.txt
+          rm changed.txt
+          grep -n 'SCHEMA_VERSION_CURRENT: u32' crates/mbongo-storage/src/rocksdb.rs
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the node
+        run: |
+          cargo build -p mbongo-node --bin mbongo-node --locked
+          sha256sum target/debug/mbongo-node
+      - name: Build the SDK, then the Explorer
+        run: |
+          set -euo pipefail
+          (cd sdk/typescript && npm ci && npm run build)
+          (cd mbongo-explorer && npm ci && npm run build)
+          git diff --exit-code
+      - name: EXP-4B4
+        env:
+          NODE_BIN: '["target/debug/mbongo-node"]'
+        run: node lab/exp-4b4/e2e.mjs "$RUNNER_TEMP/exp-4b4"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp-4b4-evidence
+          path: ${{ runner.temp }}/exp-4b4
+          retention-days: 14
