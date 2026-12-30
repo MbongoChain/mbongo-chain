@@ -62,13 +62,15 @@ and §4 written from the RFC text. Task and receipt bytes are inputs, from
 `compute-task-v1.json` and `anchor-binding-v2.json`, and are checked against
 each other.
 
+`test-vectors/derivation` holds a derivation anyone can run again. It derives
+the task and receipt bytes from their fields as well.
+
 ## Consumers
 
-- `crates/mbongo-core/src/state.rs`: recomputes every encoding and root from
-  the listed entries.
-- `crates/mbongo-node/src/backend/tests/state_commitment.rs`: signs the
-  transactions for the file's `chain_id`, produces each block on a real node,
-  checks the node's `state_root` and entries against the file, and has a
-  second node apply every block.
+| Consumer | Checks |
+|---|---|
+| `crates/mbongo-core/tests/state_root_vectors.rs` | every encoding and root, recomputed from the listed entries |
+| `crates/mbongo-node/src/backend_state_tests.rs` | signs the transactions for the file's `chain_id`, produces each block on a real node, checks the node's `state_root` and entries against the file, and has a second node apply every block |
+| `sdk/typescript/test/state-root.test.mjs` | every entry, encoding and root, recomputed in TypeScript from the listed entries. The SDK has no state-root function; its task and receipt encoders are used |
 
 The test keys are public. They are for these vectors only.
