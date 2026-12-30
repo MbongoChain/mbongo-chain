@@ -14,7 +14,7 @@
 
 ## A. Conditions before this can become a lock
 
-**State on 2026-12-30: not ready to lock.** K7, K8 and K9 are open, K3 lacks one confirmation, and K6 has gaps. K7 and K8
+**State on 2026-12-30: not ready to lock.** K7 to K10 are open, K3 lacks one confirmation, and K6 has gaps. K7 and K8
 need commits that do not exist yet, so the commit to lock is a later one than `54e1a737`. The evidence of K6 has to be
 taken again on it.
 
@@ -29,6 +29,7 @@ taken again on it.
 | K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | See *K7* below. `state-root-v1` has no TypeScript consumer |
 | K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | See *K8* below. The node still announces `PROTOCOL_LOCK_v0.4` and `rpc_v0.3` |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
+| K10 | The rule for `transactions_root` decided | Maintainer | **Open** | Text proposed in section 3.1. Evidence and decision: [section F](#f-decision-to-submit-transactions_root) |
 
 ### K6: what `54e1a737` shows
 
@@ -59,7 +60,7 @@ says nothing about several nodes, a machine crash, `mbongo-private-1`, or the ot
   `ed25519-strict-v1`, as they are at `54e1a737`: 651 comparisons, no mismatch. A changed digit was detected in each file.
   The script is not in the repository, so this cannot be repeated from it, and it does not replace the derivation at the
   commit to lock. Its rule for `transactions_root` comes from the code, since no RFC or lock states the format of the
-  length (section 3). It does not cover the refusal reasons of malformed genesis files, nor the `state_transition` cases
+  length (section F). It does not cover the refusal reasons of malformed genesis files, nor the `state_transition` cases
   of `nonce-boundary-v2`.
 - **Consumers.** Rust and TypeScript tests both read every file of section 11 except `state-root-v1`, which only Rust
   reads.
@@ -91,7 +92,8 @@ Everything frozen at v0.4 stays frozen unless a section below restates it.
 | P2P identifiers carry the version and the network | P2P | 8 |
 | `rpc_v0.4` | RPC | 9 |
 
-**Not changed:** the `Transaction` field order and hash; `TransactionType` and `TransactionPayload` indexes; `ComputeTask`,
+**Not changed:** how `transactions_root` is computed (section 3.1 proposes to correct how the locks describe it); the
+`Transaction` field order and hash; `TransactionType` and `TransactionPayload` indexes; `ComputeTask`,
 its encoding and `task_id`; `Receipt`, its encoding, hash and signed bytes; rules (a) to (s) and their order;
 `MAX_EXECUTION_SPEC_BYTES` (1,024); the receipt metadata bound (4,096); P2P message shapes, framing (16 MiB) and
 `MAX_RANGE` (256).
@@ -123,13 +125,32 @@ The encoding of a transaction and its hash do not change. Code: `TX_SIGNING_DOMA
 - `Block`, in this order: `header`, `body`, `producer_signature` (64 bytes).
 - `producer_signature` is Ed25519 over the 32 bytes of `BLAKE3("mbongo-block:v1" || chain_id || SCALE(header))`.
 - The block hash is BLAKE3 over the SCALE of the whole block, signature included.
-- `transactions_root` is BLAKE3 over the body's transactions in order, each written as the length of its SCALE encoding
-  (`u32`, little-endian) and then that encoding. An empty body gives the BLAKE3 of no bytes. The rule is not new, but no
-  earlier lock or RFC wrote it down.
+- `transactions_root`: section 3.1.
 
 Code: `BLOCK_SIGNING_DOMAIN` and `compute_transactions_root`, `primitives.rs`. Vectors:
 `test-vectors/block/block-signature-v1.json` (`8a33a29e`), and for a body that is not empty `compute-task-rpc-v3`
 (`81fdef50`).
+
+#### 3.1 `transactions_root` (PROPOSED: not adopted, see K10)
+
+> `transactions_root` is the 32-byte BLAKE3 hash of the concatenation, for each transaction of the body, of the length
+> of its encoding and then the encoding itself:
+>
+> ```text
+> transactions_root = BLAKE3( len(t1) || t1 || len(t2) || t2 || ... || len(tn) || tn )
+> ```
+>
+> - **Order.** `t1` to `tn` are the transactions in the order of `body.transactions`. They are not sorted.
+> - **Entry.** `ti` is the SCALE encoding of the whole `Transaction`, signature included: the bytes whose BLAKE3 is the
+>   transaction hash. The entry is the encoding, not that hash.
+> - **Length.** `len(ti)` is the number of bytes of `ti`, as a `u32` in 4 bytes, little-endian. It is not a SCALE compact
+>   integer. An encoding always fits: a block travels in a frame of at most 16 MiB.
+> - **Hash.** One unkeyed BLAKE3 over all these bytes, 32 bytes of output. No domain tag and no transaction count is added.
+> - **Empty body.** The input is empty, and the value is
+>   `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`. It is not zero. The genesis block has this value.
+>
+> It is **not a Merkle root**. It gives no proof that a transaction is in a block: checking it takes every transaction of
+> the body. This text replaces the line "Transactions root" of PROTOCOL_LOCK_v0.2 §2, which v0.3 and v0.4 carried forward.
 
 ### 4. Signature verification
 
@@ -254,3 +275,99 @@ eight characters of the Git blob at `54e1a737`.
 
 This document introduces no cryptography. It records Ed25519 and BLAKE3 as the code uses them. What ties the formats to
 one signature scheme, and what replacing it would take, is in sections 2 and 3 of the foundations document.
+
+## F. Decision to submit: `transactions_root`
+
+The locks and the code do not describe the same thing. The code has never computed a Merkle root here.
+
+### What the texts say
+
+- **[Lock v0.2](PROTOCOL_LOCK_v0.2.md) §2, *Hashing Rules*:** "Transactions root: `BLAKE3` Merkle commitment over
+  SCALE-encoded transactions." Its table of forbidden changes also speaks of "Merkle root verification".
+- **Still in force.** Lock v0.3 says "Everything frozen at v0.2 remains frozen unless explicitly restated below", v0.4
+  says the same of v0.3, and neither restates this line.
+- **Lock v0.2 also points to the code.** Its §3 takes the block validity rules from
+  [`PROTOCOL_DEFINITION_v0.1.md`](PROTOCOL_DEFINITION_v0.1.md), whose rule 4 is: "`block.header.transactions_root` equals
+  `compute_transactions_root(&block.body.transactions)`."
+- **RFC 0002** says the root "hashes whole SCALE-encoded transactions". **RFC 0005** §2.3 says it separates its inputs "by
+  length-prefixing". **RFC 0006** §1 says "as computed today for an empty list", and lists "Membership proofs or light
+  clients" among its non-goals. None of them gives the width or the byte order of the length.
+- [`block_structure.md`](../block_structure.md) gives the exact formula, "u32 LE", but it is not in the authority map.
+
+### What the code does, at `54e1a737`
+
+| Element | Where it was read |
+|---|---|
+| Order, entry, length, hash | `compute_transactions_root`, `crates/mbongo-core/src/primitives.rs:306`: a loop over the slice, `tx.encode()`, `(len as u32).to_le_bytes()`, one `blake3::Hasher` |
+| Order at production | `crates/mbongo-node/src/backend.rs:2060` and `:2071`: the root and the body are made from the same `txs` |
+| Check on every block | `backend.rs:667`: recomputed from the body, else `TransactionsRootMismatch` |
+| Empty body | `backend.rs:1468`, the genesis block. The loop does not run, so nothing is hashed |
+| Bound on the length | `MAX_FRAME_SIZE`, `crates/mbongo-network/src/p2p_protocol.rs:175` |
+
+The text of the function is the same, byte for byte, at `v0.2-devnet-stable`, `v0.3-devnet-stable`,
+`v0.4-devnet-stable`, `448df72b` (the schema-4 branch) and `54e1a737`.
+
+### A vector that shows it
+
+`block` in `test-vectors/rpc/compute-task-rpc-v3.json` (`81fdef50`), which the derivation of #373 recomputes
+(`4d2fe6ce`, not merged). Its body holds three transactions, in this order:
+
+| Transaction | Length | `len` in the input |
+|---|---|---|
+| `Transfer` | 154 | `9a000000` |
+| `ComputeTask` | 284 | `1c010000` |
+| `AnchorReceipt` | 348 | `5c010000` |
+
+```text
+transactions_root = 1dd596dd16bd7b318f59c86d5b0072f722f158263a17a6fa7318c16d734ab30d
+```
+
+A separate throwaway script gave this value again on 2026-12-30. It also tried nine other rules, and each gave another
+value: reversed order; big-endian, `u64`, compact or no length; a transaction count in front; entries without their
+signature; a hash of the transaction hashes; and the Merkle tree of `crypto.rs` over those hashes. This vector therefore
+separates the proposed text from those readings. The rule was read from the code, so this shows agreement with the code,
+and is not a second normative source. For an empty body, see `block-signature-v1.json`.
+
+### This is not the block hash
+
+| | `transactions_root` | Block hash |
+|---|---|---|
+| Input | The transactions of the body only | `SCALE(block)`: header, body and `producer_signature` |
+| Where it is | A field of the header | In no field of its own block. The next block holds it as `parent_hash` |
+| In this vector | `1dd596dd…` | `ff9e2462…` (`transaction-location-v1.json`) |
+| Lock v0.2 §2 | "Merkle commitment" | `BLAKE3(SCALE_encode(header))` |
+| Settled by | **Nothing yet: this decision** | RFC 0006 §3: "`compute_block_hash` keeps hashing the SCALE of the whole block" |
+
+The block hash covers the header, so it covers `transactions_root` too. Settling one did not settle the other.
+
+### Does anything depend on a Merkle proof?
+
+**None was found** in the repository at `54e1a737`.
+
+| Looked at | Result |
+|---|---|
+| JSON-RPC (eight methods) and REST | Whole blocks, or the location of a transaction. No method returns or accepts a proof |
+| P2P | `SyncResponse::Blocks` and `NewBlock` carry whole blocks. No message carries a proof |
+| Node, storage | The root is recomputed from the full body. It is never used as a tree |
+| TypeScript SDK | Copies the field. It has no function that computes or checks it |
+| Explorer | Shows the field |
+| `MerkleTree`, `verify_proof`, `compute_merkle_root` in `crates/mbongo-core/src/crypto.rs` | Public, but called only by their own tests and examples. For an empty list their root is 32 zero bytes, not the value above |
+| Documents of the authority map | Only the line of lock v0.2, carried forward. No accepted RFC asks for a proof |
+| Other documents | `sync_validation.md` lists a "Transactions merkle root" check, and `guardian_status.md` describes nodes that verify Merkle proofs. `docs/archive/` holds older Merkle designs. None is in the authority map, and no such code exists |
+
+This search says nothing about programs outside the repository. One that read lock v0.2 literally and computed a Merkle
+root would already disagree with every tagged version of the node.
+
+### Effect of each choice
+
+- **Adopt the text.** No node, vector, SDK or chain changes. The inputs of BLAKE3 stay as they are, so this draft reads
+  [`RFC_PROCESS.md`](../RFC_PROCESS.md) as asking for no new RFC. Adopting the text confirms that reading. A later version
+  that needs membership proofs would need its own RFC.
+- **Make the code follow the line of lock v0.2 instead.** That changes headers, so producer signatures, block hashes and
+  vectors, and makes existing chains invalid. It needs an RFC, which would also have to define the tree, since lock v0.2
+  does not.
+
+No incompatibility was found that has to be handled first. The draft recommends adopting the text.
+
+**Decision for the maintainer: adopt the text of section 3.1 as the rule for `transactions_root` in v0.5?**
+State: **open**. Until it is recorded here, section 3.1 is a proposal and K10 is not met.
