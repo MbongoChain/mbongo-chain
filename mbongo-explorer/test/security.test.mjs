@@ -34,13 +34,14 @@ function stubFetch(results) {
   return { fetch, calls };
 }
 
-test("the allow-list is exactly the five read methods", () => {
+test("the allow-list is exactly the six read methods", () => {
   assert.deepEqual([...rpc.READ_METHODS], [
     "ping",
     "get_block_height",
     "get_latest_block_hash",
     "get_block_by_height",
     "get_chain_info",
+    "get_transaction_location",
   ]);
   assert.ok(Object.isFrozen(rpc.READ_METHODS));
 });
@@ -52,6 +53,7 @@ test("every allowed method succeeds through its wrapper", async () => {
     get_latest_block_hash: `"result":"${H("ab")}"`,
     get_block_by_height: `"result":${block(7n)}`,
     get_chain_info: `"result":{"chain_id":"${H("2f")}","genesis_hash":"${H("7e")}","authorities":["${H("b1")}"]}`,
+    get_transaction_location: `"result":{"status":"UNKNOWN","transaction_hash":"${H("5e")}","chain_id":"${H("2f")}"}`,
   });
   const o = { url: URL, fetch };
   assert.equal(await rpc.ping(o), "pong");
@@ -59,9 +61,10 @@ test("every allowed method succeeds through its wrapper", async () => {
   assert.equal(await rpc.getLatestBlockHash(o), H("ab"));
   assert.equal((await rpc.getBlockByHeight(7n, o)).header.height, 7n);
   assert.equal((await rpc.getChainInfo(o)).authorities.length, 1);
+  assert.equal((await rpc.getTransactionLocation(H("5e"), o)).status, "UNKNOWN");
   assert.deepEqual(
     calls.map((c) => parseExact(c.body).method),
-    ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"],
+    ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info", "get_transaction_location"],
   );
   for (const c of calls) {
     assert.equal(c.url, `${URL}/rpc`);
@@ -116,6 +119,7 @@ test("no export passes an arbitrary method through", () => {
     "getBlockHeight",
     "getChainInfo",
     "getLatestBlockHash",
+    "getTransactionLocation",
     "ping",
     "rpcCall",
     "rpcEndpoint",

@@ -22,7 +22,9 @@ signer, and `0.2.0` signatures verify on no v0.5 node.
 `0.3.0` also adds, without changing anything that exists:
 
 - **`transactionHash(tx)`**: the canonical hash of any transaction read from
-  a block, of every type (see [Transaction hashes](#transaction-hashes)).
+  a block, of every type (see [Transaction hashes](#transaction-hashes));
+- **`getTransactionLocation(hash)`**: where a node says a transaction is, from
+  that hash (see [Finding a transaction](#finding-a-transaction)).
 
 **`0.2.0` is the published release**, on the public npm registry, for
 protocol v0.4 (`rpc_v0.3`) only. It was the first release with `ComputeTask`
@@ -45,9 +47,12 @@ six methods of
 [`docs/specs/rpc_v0.3.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.3.md)
 (the frozen `rpc_v0.2.md` methods, with the transaction payload union widened
 by the `ComputeTask` variant of RFC 0005), block results with the two
-producer fields, and the new `get_chain_info`. The normative `rpc_v0.4.md`
-document is written when the v0.5 protocol is locked (gate G4); until then
-RFC 0006 and the shared vectors under `test-vectors/rpc/` are the contract.
+producer fields, the new `get_chain_info`, and the new
+`get_transaction_location` (RFC 0007 section 5).
+[`rpc_v0.4.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.4.md)
+is a draft that becomes final with the v0.5 protocol lock (gate G4); until then
+RFC 0006, RFC 0007 and the shared vectors under `test-vectors/rpc/` are the
+contract.
 `rpc_v0.3.md` stays the record of the v0.4 surface.
 
 Earlier versions of this package targeted `docs/specs/jsonrpc_v0.1.md`, an
@@ -102,7 +107,8 @@ To work on the SDK itself rather than consume it, see
 
 ## Supported methods
 
-Seven methods, and only those: the six of `rpc_v0.3` and `get_chain_info`.
+Eight methods, and only those: the six of `rpc_v0.3`, `get_chain_info` and
+`get_transaction_location`.
 
 | Client method | RPC method | Params | Result |
 |---|---|---|---|
@@ -113,6 +119,7 @@ Seven methods, and only those: the six of `rpc_v0.3` and `get_chain_info`.
 | `getLatestBlockHash()` | `get_latest_block_hash` | none | hash string |
 | `getBlockByHeight(n)` | `get_block_by_height` | `{"height": n}` | `{header, body, producer_signature}` |
 | `getChainInfo()` | `get_chain_info` | none | `{chain_id, genesis_hash, authorities}` |
+| `getTransactionLocation(hash)` | `get_transaction_location` | `{"hash": "0x…"}` | `INCLUDED` with a block and a position, or `UNKNOWN` |
 
 `verifyChain(expectedChainId, options?)` calls `get_chain_info` and compares
 the answer with your own configuration; see
@@ -202,8 +209,50 @@ typed function give the same value. The typed functions read sender,
 receiver and amount from the task or receipt, never from a transaction, so
 do not use them on a transaction read from a block.
 
-There is no lookup by transaction hash: no JSON-RPC method takes one, so
-this package cannot find the block that holds a transaction from its hash.
+## Finding a transaction
+
+`getTransactionLocation(hash)` asks a node where a transaction is. `hash` is
+the string `submitTransaction` resolves to, or the bytes `transactionHash`
+returns:
+
+```typescript
+import { transactionHash, transactionLocationFailure } from "@mbongo/sdk";
+
+const where = await client.getTransactionLocation(hash); // hash: "0x…"
+if (where.status === "INCLUDED") {
+  // The node's statement. Check it against the block before acting on it.
+  const block = await client.getBlockByHeight(where.block_height);
+  const tx = block.body.transactions[where.position];
+  const found =
+    tx !== undefined &&
+    "0x" + Buffer.from(transactionHash(tx)).toString("hex") === where.transaction_hash;
+}
+```
+
+A complete check also establishes the block's hash, and compares it with
+`block_hash`. For a block below the tip, it is the `parent_hash` of the next
+block. Compare `chain_id` with your own configuration too; never adopt it.
+
+- **`INCLUDED`** carries `block_height` (a `bigint`), `block_hash` and
+  `position` (from 0). It is not finality, not success, and not agreement
+  between nodes.
+- **`UNKNOWN`** means only that this node holds no location for the hash. The
+  transaction may be pending, refused, in a block the node has not received,
+  or may never have existed.
+
+A failure is never `UNKNOWN`. It throws, and `transactionLocationFailure(error)`
+gives the reason the node stated, or `undefined`:
+
+| Reason | Meaning |
+|---|---|
+| `NOT_READY` | the node is bound to no chain |
+| `STORAGE_UNAVAILABLE` | a read of its store failed |
+| `INDEX_CORRUPT` | a stored value does not decode |
+| `INDEX_INCONSISTENT` | its stored values contradict each other |
+
+A node that does not serve the method answers `-32601`
+(`error.isMethodUnavailable`); there is no fallback. A malformed hash throws
+`RangeError` before any request.
 
 ## Checking the network
 

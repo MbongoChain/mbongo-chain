@@ -264,7 +264,7 @@ test("concurrent transaction reads stay within the limiter, read-only, and never
   assert.deepEqual(limiter.stats(), { active: 0, queued: 0 });
   for (const m of new Set(node.calls)) assert.ok(rpc.READ_METHODS.includes(m), m);
   assert.ok(!node.calls.includes("submit_transaction") && !node.calls.includes("produce_block"));
-  assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+  assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info", "get_transaction_location"]);
 });
 
 // ── EXP-4A2: canonical transaction hashes ────────────────────────────────

@@ -686,7 +686,7 @@ test("the in-flight registry is bounded by the cache's maxEntries; past it a cal
   assert.equal(rpc.RPC_LIMITER.maxActive, 2);
   assert.equal(rpc.RPC_LIMITER.maxQueued, 8);
   assert.equal(rpc.MAX_RPC_RESPONSE_BYTES, 64 * 1024 * 1024);
-  assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+  assert.deepEqual([...rpc.READ_METHODS], ["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info", "get_transaction_location"]);
 });
 
 // ── EXP-2-FIX-2B: shared recent-block and page reads ─────────────────────

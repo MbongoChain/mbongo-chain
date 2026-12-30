@@ -226,6 +226,58 @@ export interface ChainInfo {
   authorities: [Address];
 }
 
+/**
+ * Where a node says a transaction is: the `get_transaction_location` result
+ * (RFC 0007 section 5.3), told apart by `status`.
+ *
+ * It is one node's statement, not a proof. Before acting on an `INCLUDED`
+ * answer, a caller reads the block at `block_height`, establishes its hash,
+ * and checks that the transaction at `position` has this hash (RFC 0007
+ * section 4.1). The answer is not finality, not success, and not agreement
+ * between nodes. `UNKNOWN` says only that this node holds no location for the
+ * hash.
+ */
+export type TransactionLocation =
+  | {
+      status: "INCLUDED";
+      /** The hash asked for. */
+      transaction_hash: Hash;
+      /**
+       * The chain the node is bound to. Compare it with your own
+       * configuration; never adopt it.
+       */
+      chain_id: Hash;
+      /** The height of the block, the full `u64` exactly. */
+      block_height: bigint;
+      /** The hash of that block. */
+      block_hash: Hash;
+      /** The transaction's place in the block body, from 0: a `u32`. */
+      position: number;
+    }
+  | {
+      status: "UNKNOWN";
+      /** The hash asked for. */
+      transaction_hash: Hash;
+      /** As for `INCLUDED`. */
+      chain_id: Hash;
+    };
+
+/**
+ * Why a node could not answer a location lookup: `data.reason` of its
+ * `-32603` error, a closed set for this method (RFC 0007 section 5.4). None of
+ * them means that the transaction is unknown.
+ *
+ * - `NOT_READY`: the node is bound to no chain.
+ * - `STORAGE_UNAVAILABLE`: a read of its store failed.
+ * - `INDEX_CORRUPT`: a stored value does not decode.
+ * - `INDEX_INCONSISTENT`: the stored values decode, and contradict each other.
+ */
+export type TransactionLocationFailure =
+  | "NOT_READY"
+  | "STORAGE_UNAVAILABLE"
+  | "INDEX_CORRUPT"
+  | "INDEX_INCONSISTENT";
+
 /** JSON-RPC 2.0 request envelope. `params` is omitted for methods that take none. */
 export interface JSONRPCRequest {
   jsonrpc: "2.0";
