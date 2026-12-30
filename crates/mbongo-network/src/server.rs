@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::rpc::{
-    http_status_for_error, JsonRpcRequest, JsonRpcResponse, RpcBackend, RpcErrorCode,
-    SubmitFailure, FORWARDED_HEADER,
+    http_status_for_error, location_request, JsonRpcRequest, JsonRpcResponse, RpcBackend,
+    RpcErrorCode, SubmitFailure, FORWARDED_HEADER,
 };
 
 /// Largest request [`forward_router`] reads, in bytes. The largest valid
@@ -443,6 +443,28 @@ async fn process_single<B: RpcBackend>(
                 None,
             ),
         },
+        // The backend, and so the store, is reached only with a valid hash
+        // (RFC 0007 §5.2).
+        "get_transaction_location" => {
+            let Some(hash) = location_request(req.params.as_ref()) else {
+                return JsonRpcResponse::error(
+                    req.id.clone(),
+                    RpcErrorCode::InvalidParams,
+                    "params must be an object with one member, `hash`: 0x and 64 lowercase \
+                     hex characters",
+                    None,
+                );
+            };
+            match backend.get_transaction_location(hash).await {
+                Ok(location) => JsonRpcResponse::success(req.id.clone(), location.to_json(&hash)),
+                Err(e) => JsonRpcResponse::error(
+                    req.id.clone(),
+                    RpcErrorCode::InternalError,
+                    e.to_string(),
+                    Some(json!({ "reason": e.as_str() })),
+                ),
+            }
+        }
         _ => JsonRpcResponse::error(
             req.id.clone(),
             RpcErrorCode::MethodNotFound,

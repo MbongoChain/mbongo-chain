@@ -1,0 +1,52 @@
+# The verifier, with an engine and a model of its own. It reads the questions it
+# is asked to compute again, so it has no network but this computer, no swap, no
+# core dump, and nothing of a provider on the same computer exists for it.
+[Unit]
+Description=Mbongo independent verifier
+After=network.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+SyslogIdentifier=mbongo-verifier
+User=mbongo-verifier
+Group=mbongo-verifier
+UMask=0077
+WorkingDirectory=/
+EnvironmentFile=/etc/mbongo-verifier/verifier.env
+ExecStart=@BASE@/bin/mbongo_verifier serve --config @BASE@/verifier.json $MBONGO_NETWORK
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+MemoryMax=8G
+MemorySwapMax=0
+TasksMax=512
+LimitCORE=0
+
+ProtectSystem=strict
+ReadWritePaths=@BASE@/work
+InaccessiblePaths=-/srv/mbongo -/etc/mbongo
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

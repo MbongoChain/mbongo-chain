@@ -1,5 +1,9 @@
 # Mbongo Chain — MVP Development Tasks
 
+> **Notice, 2026-12-16 (maintainer decision). New bounties denominated in MBO are suspended.** The amounts below are kept
+> as a historical record, and are not an offer. No MBO token exists, and no distribution is decided. What was already
+> earned stays recorded in [`BOUNTY_LEDGER_PUBLIC.md`](BOUNTY_LEDGER_PUBLIC.md), unchanged.
+
 > **Document Version:** 1.0.0
 > **Last Updated:** December 2025
 > **Status:** Planning Phase

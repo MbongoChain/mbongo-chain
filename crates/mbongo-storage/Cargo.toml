@@ -18,3 +18,10 @@ parity-scale-codec = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# Test diagnostics only (EXP-4B1, RFC 0007; decisions D3 and D5): enumerate
+# the transaction location index, and read a block's stored bytes, on the two
+# concrete stores. Never on the `Storage` trait, never served over RPC or
+# REST. mbongo-node enables it as a dev-dependency feature, for its tests.
+test-diagnostics = []

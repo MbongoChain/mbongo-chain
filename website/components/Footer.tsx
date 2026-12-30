@@ -19,7 +19,7 @@ export default function Footer() {
               {SITE.name}
             </Link>
             <p className="mt-3 text-sm text-slate-500 dark:text-slate-500 leading-relaxed">
-              Open-source Layer-1 blockchain.
+              Open-source infrastructure, built on MbongoChain.
               <br />
               No hype. No promises.
             </p>
@@ -86,7 +86,7 @@ export default function Footer() {
 
         <div className="mt-10 pt-6 border-t border-slate-200 dark:border-slate-800">
           <p className="text-xs text-slate-400 dark:text-slate-600 text-center">
-            {SITE.name} is open-source software. Content aligns with the{" "}
+            {SITE.protocol} is open-source software. Content aligns with the{" "}
             <a
               href={GITHUB.repo}
               target="_blank"

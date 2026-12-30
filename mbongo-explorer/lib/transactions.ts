@@ -1,7 +1,8 @@
 /**
  * Transactions as the Explorer presents them (EXP-3 Phase 1): read from the
  * blocks the node serves, through the existing block data layer, and nothing
- * else. No transaction is ever submitted, and no other RPC method is used.
+ * else. No transaction is ever submitted. The one other RPC method used is
+ * `get_transaction_location`, by `lookupTransaction`.
  *
  * Identity. A transaction is referred to by its position: block height plus
  * index in the block body. That is a positional reference, not a transaction
@@ -17,7 +18,13 @@
  * the SDK refuses to encode (a payload version it does not implement, a payload
  * over its bound) is shown with its hash unavailable, never with another value
  * in its place. A hash identifies the transaction's content; it does not make a
- * positional reference immutable, and there is no lookup by hash.
+ * positional reference immutable.
+ *
+ * Lookup by hash (EXP-4B3, RFC 0007). The node is asked once where a transaction
+ * is. Its answer is never shown as it comes: the block it names is read through
+ * the block data layer, and the location is given only if that block has the
+ * hash the node stated and holds, at that position, a transaction with the hash
+ * asked for. Blocks are never scanned for a hash.
  *
  * Fields. Exactly what the block carries, as normalized by `normalizeBlock`
  * (exact `bigint`s, validated hex, closed enums). The protocol defines no fee,
@@ -40,6 +47,8 @@ import {
 } from "@mbongo/sdk";
 
 import { getBlockWithHash, type BlockHashResult, type ChainBlock, type DataOptions } from "./blocks";
+import { readExpectedIdentity } from "./config";
+import { getTransactionLocation } from "./rpc";
 
 /** Transactions listed per page on a block's page. */
 export const TX_PAGE_SIZE = 50;
@@ -171,6 +180,11 @@ export function parseBlockRef(input: string | string[] | undefined): { ok: true;
   return { ok: true, hash: input };
 }
 
+/** A transaction hash to look up: `0x` + 64 lowercase hex, and nothing else. */
+export function parseTransactionHash(input: string | string[] | undefined): { ok: true; hash: string } | { ok: false } {
+  return typeof input === "string" && HASH.test(input) ? { ok: true, hash: input } : { ok: false };
+}
+
 /** The link to a transaction position, carrying the block hash it was read from when established. */
 export function transactionHref(height: bigint, position: number, hash: BlockHashResult): string {
   const base = `/block/${height}/tx/${position}`;
@@ -249,4 +263,47 @@ export async function getTransactionAt(
     tx: { ...transactionView(txs[position], position), hash: canonicalTransactionHash(txs[position]) },
     reference,
   };
+}
+
+// ── One transaction, by hash ─────────────────────────────────────────────
+
+/** What a lookup by hash established. Only `INCLUDED` carries a location, and it has been checked. */
+export type TransactionLookup =
+  | { status: "INCLUDED"; hash: string; height: bigint; position: number; blockHash: string }
+  /** The node holds no location for this hash. It says nothing more about the transaction. */
+  | { status: "UNKNOWN"; hash: string }
+  /** The node answered for another chain than the configured one: nothing in its answer is used. */
+  | { status: "OTHER_NETWORK"; hash: string }
+  /** The node stated a location, and the blocks it serves do not match it. */
+  | { status: "CONTRADICTED"; hash: string }
+  /** The node stated a location that could not be checked. */
+  | { status: "NOT_VERIFIED"; hash: string; missing: "block-hash" | "transaction-hash" };
+
+/**
+ * Where the transaction `hash` is, asked once and then checked independently
+ * (RFC 0007 §4.1): the block at the stated height is read, its hash is
+ * established as for any block page, and the transaction at the stated position
+ * is hashed by the SDK.
+ *
+ * @throws {ExplorerConfigError} the configured network is malformed, so the
+ * node's cannot be compared with it. The node is not asked.
+ * @throws {RpcError} the lookup failed, with the node's `reason` if it gave one,
+ * or the block it named could not be read. Never a location, and never `UNKNOWN`.
+ */
+export async function lookupTransaction(hash: string, options: DataOptions = {}): Promise<TransactionLookup> {
+  const expected = readExpectedIdentity(options.env);
+  const stated = await getTransactionLocation(hash, options);
+  if (expected.configured && stated.chain_id !== expected.chainId) return { status: "OTHER_NETWORK", hash };
+  if (stated.status === "UNKNOWN") return { status: "UNKNOWN", hash };
+
+  const read = await getBlockWithHash(stated.block_height, options);
+  if (!read.found) return { status: "CONTRADICTED", hash };
+  if (read.hash.status !== "OK") return { status: "NOT_VERIFIED", hash, missing: "block-hash" };
+  if (read.hash.hash !== stated.block_hash) return { status: "CONTRADICTED", hash };
+  const tx = read.block.body.transactions.at(stated.position);
+  if (tx === undefined) return { status: "CONTRADICTED", hash };
+  const derived = canonicalTransactionHash(tx);
+  if (derived === null) return { status: "NOT_VERIFIED", hash, missing: "transaction-hash" };
+  if (derived !== hash) return { status: "CONTRADICTED", hash };
+  return { status: "INCLUDED", hash, height: stated.block_height, position: stated.position, blockHash: stated.block_hash };
 }

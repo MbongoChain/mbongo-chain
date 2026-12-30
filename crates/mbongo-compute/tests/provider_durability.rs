@@ -16,6 +16,7 @@ use mbongo_compute::job::{
     UntrustedMetering,
 };
 use mbongo_compute::mvp::client::submit_task;
+use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::auth::{sign_request, SignedRequest};
 use mbongo_compute::provider::client::{JobClientError, ProviderClient};
 use mbongo_compute::provider::durable::{
@@ -136,7 +137,10 @@ async fn start(dir: &Path, chain: FakeChain, fail: bool) -> Stack {
             metering: Arc::new(MeteringLog::default()) as Arc<dyn MeteringSink>,
         },
         Arc::clone(&durable),
-        ProviderConfig::default(),
+        ProviderConfig {
+            consumers: Consumers::accounts(&[LocalKey::from_seed(&[0xAA; 32]).address()]),
+            ..ProviderConfig::default()
+        },
     )
     .await
     .unwrap();
@@ -694,10 +698,10 @@ fn state_stays_bounded_and_an_upload_is_refused_not_evicted() {
         ..RetentionPolicy::default()
     };
     let d = DurableStore::open(&dir, &STATE_KEY, policy).unwrap();
-    d.add_upload([1; 32], upload(Address::zero(), 0)).unwrap();
-    d.add_upload([2; 32], upload(Address::zero(), 0)).unwrap();
+    d.add_upload([1; 32], upload(Address::zero(), 0), usize::MAX).unwrap();
+    d.add_upload([2; 32], upload(Address::zero(), 0), usize::MAX).unwrap();
     assert_eq!(
-        d.add_upload([3; 32], upload(Address::zero(), 0)),
+        d.add_upload([3; 32], upload(Address::zero(), 0), usize::MAX),
         Err(StoreError::Full)
     );
     assert_eq!(d.read(|s| s.uploads.len()).unwrap(), 2);
@@ -707,8 +711,8 @@ fn state_stays_bounded_and_an_upload_is_refused_not_evicted() {
 fn uploads_are_kept_per_uploader() {
     let d = DurableStore::open(&scratch(), &STATE_KEY, RetentionPolicy::default()).unwrap();
     let (a, b) = (Address([1; 32]), Address([2; 32]));
-    d.add_upload([9; 32], upload(a, 0)).unwrap();
-    d.add_upload([9; 32], upload(b, 0)).unwrap();
+    d.add_upload([9; 32], upload(a, 0), usize::MAX).unwrap();
+    d.add_upload([9; 32], upload(b, 0), usize::MAX).unwrap();
     assert_eq!(d.read(|s| s.uploads.len()).unwrap(), 2);
 }
 
@@ -719,7 +723,9 @@ async fn results_and_uploads_expire_on_policy() {
     let id = s.register(&spec("BIT_EXACT"), b"old", 1).await;
     s.drive(id).await;
     let policy = RetentionPolicy::default();
-    s.durable.add_upload([5; 32], upload(Address::zero(), now())).unwrap();
+    s.durable
+        .add_upload([5; 32], upload(Address::zero(), now()), usize::MAX)
+        .unwrap();
     s.durable.maintain(now() + policy.input_ttl_secs + 10).unwrap();
     assert_eq!(s.durable.read(|d| d.uploads.len()).unwrap(), 0);
     assert_eq!(

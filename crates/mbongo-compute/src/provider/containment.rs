@@ -11,10 +11,19 @@
 //!
 //! With `network_denied`, the runner's traffic is refused too. The launcher
 //! installs that rule, as root: the service cannot read or change it, so it
-//! proves the effect instead, at startup and before each job.
+//! proves the effect instead, at startup and before each job. The runner is
+//! also *sealed*: a system call filter refuses it every new socket, of any
+//! family, so no local service is in reach either, whatever its permissions.
 //!
-//! **Not provided:** complete network or IPC isolation, a private filesystem
-//! view, CPU or disk limits, and protection of the host from the service. See
+//! A sealed runner can still use a model server. The service opens one
+//! connection to the server's Unix socket, checks who answers, and hands it
+//! over: the runner holds that connection and can open no other.
+//!
+//! The launcher gives the service a private view of the host, which runners
+//! inherit. [`Containment::establish`] refuses to start if it sees more.
+//!
+//! **Not provided:** CPU or disk limits, isolation between the jobs of one
+//! model server, and protection of the host from the service. See
 //! `docs/runbooks/PROVIDER_CONTAINMENT_LINUX.md`. On any other platform,
 //! [`Containment::establish`] refuses.
 
@@ -44,7 +53,17 @@ pub struct ContainmentConfig {
     pub denied_paths: Vec<PathBuf>,
     /// Whether the runner must have no network.
     pub network_denied: bool,
+    /// The model servers a runner may be connected to.
+    pub model_sockets: Vec<PathBuf>,
+    /// The account they run as. Not root, the service's or the runner's.
+    pub model_uid: Option<u32>,
+    /// What else the private view must hold: programs and configuration.
+    pub expected_paths: Vec<PathBuf>,
 }
+
+/// The variable that names a runner's connection to its model server: the
+/// number of an open descriptor.
+pub const MODEL_FD_VARIABLE: &str = "MBONGO_MODEL_FD";
 
 /// Why isolation was refused. Holds no file content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -71,13 +90,14 @@ impl ContainmentProof {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Containment, JobCgroup};
+pub use linux::{Containment, JobCgroup, ModelConnection};
 #[cfg(not(target_os = "linux"))]
-pub use other::{Containment, JobCgroup};
+pub use other::{Containment, JobCgroup, ModelConnection};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
     use std::io;
+    use std::path::Path;
     use std::process::Command;
 
     use super::{ContainmentConfig, ContainmentError, ContainmentProof};
@@ -85,6 +105,10 @@ mod other {
     /// Cannot exist here: [`Containment::establish`] always refuses.
     #[derive(Debug)]
     pub enum Containment {}
+
+    /// Cannot exist here.
+    #[derive(Debug)]
+    pub enum ModelConnection {}
 
     /// Cannot exist here.
     #[derive(Debug)]
@@ -120,6 +144,11 @@ mod other {
         }
 
         /// Unreachable.
+        pub fn connect_model(&self, _socket: &Path) -> io::Result<ModelConnection> {
+            match *self {}
+        }
+
+        /// Unreachable.
         pub fn stop(&self) -> usize {
             match *self {}
         }
@@ -127,7 +156,7 @@ mod other {
 
     impl JobCgroup {
         /// Unreachable.
-        pub fn confine(&self, _command: &mut Command) {
+        pub fn confine(&self, _command: &mut Command, _model: Option<&ModelConnection>) {
             match *self {}
         }
 
@@ -146,7 +175,8 @@ mod linux {
     use std::net::{SocketAddr, TcpListener};
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_long, c_ulong};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
@@ -154,7 +184,7 @@ mod linux {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{ContainmentConfig, ContainmentError, ContainmentProof};
+    use super::{ContainmentConfig, ContainmentError, ContainmentProof, MODEL_FD_VARIABLE};
 
     const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
     const JOB_PREFIX: &str = "job-";
@@ -174,6 +204,80 @@ mod linux {
     const CLOSE_RANGE_CLOEXEC: c_ulong = 4;
     const FIRST_UNSHARED_FD: c_ulong = 3;
     const LAST_FD: c_ulong = 0xFFFF_FFFF;
+
+    const SOL_SOCKET: c_int = 1;
+    const SO_PEERCRED: c_int = 17;
+    const AF_UNIX: c_int = 1;
+    const AF_INET: c_int = 2;
+    const SOCK_STREAM: c_int = 1;
+
+    const PR_SET_SECCOMP: c_int = 22;
+    const SECCOMP_MODE_FILTER: c_ulong = 2;
+    #[cfg(target_arch = "x86_64")]
+    const ARCHITECTURE: u32 = 0xC000_003E;
+    #[cfg(target_arch = "x86_64")]
+    const REFUSED_CALLS: [u32; 3] = [41, 42, 425];
+    #[cfg(target_arch = "aarch64")]
+    const ARCHITECTURE: u32 = 0xC000_00B7;
+    /// `socket`, `connect`, and `io_uring_setup`, whose rings do both.
+    #[cfg(target_arch = "aarch64")]
+    const REFUSED_CALLS: [u32; 3] = [198, 203, 425];
+    /// No filter is written for it: nothing is sealed, so nothing may start.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const ARCHITECTURE: u32 = 0;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const REFUSED_CALLS: [u32; 3] = [0; 3];
+
+    #[repr(C)]
+    struct FilterStep {
+        code: u16,
+        if_true: u8,
+        if_false: u8,
+        value: u32,
+    }
+
+    #[repr(C)]
+    struct FilterProgram {
+        length: u16,
+        steps: *const FilterStep,
+    }
+
+    const fn step(code: u16, if_true: u8, if_false: u8, value: u32) -> FilterStep {
+        FilterStep {
+            code,
+            if_true,
+            if_false,
+            value,
+        }
+    }
+
+    const LOAD: u16 = 0x20;
+    const JUMP_EQUAL: u16 = 0x15;
+    const JUMP_AT_LEAST: u16 = 0x35;
+    const RETURN: u16 = 0x06;
+    const KILL_PROCESS: u32 = 0x8000_0000;
+    const ALLOW: u32 = 0x7FFF_0000;
+    /// `SECCOMP_RET_ERRNO` with `EACCES`.
+    const REFUSE: u32 = 0x0005_000D;
+    /// Calls of the x32 interface, which have numbers of their own.
+    const X32_BIT: u32 = 0x4000_0000;
+
+    const SEAL_STEPS: u16 = 10;
+
+    /// The seal. A call made through another architecture's table, where the
+    /// numbers differ, ends the process.
+    static SEAL: [FilterStep; SEAL_STEPS as usize] = [
+        step(LOAD, 0, 0, 4),
+        step(JUMP_EQUAL, 1, 0, ARCHITECTURE),
+        step(RETURN, 0, 0, KILL_PROCESS),
+        step(LOAD, 0, 0, 0),
+        step(JUMP_AT_LEAST, 4, 0, X32_BIT),
+        step(JUMP_EQUAL, 3, 0, REFUSED_CALLS[0]),
+        step(JUMP_EQUAL, 2, 0, REFUSED_CALLS[1]),
+        step(JUMP_EQUAL, 1, 0, REFUSED_CALLS[2]),
+        step(RETURN, 0, 0, ALLOW),
+        step(RETURN, 0, 0, REFUSE),
+    ];
 
     #[repr(C)]
     struct CapHeader {
@@ -200,7 +304,47 @@ mod linux {
         fn capset(header: *mut CapHeader, data: *const CapData) -> c_int;
         fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
         fn syscall(number: c_long, ...) -> c_long;
+        fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        fn getsockopt(
+            fd: c_int,
+            level: c_int,
+            name: c_int,
+            value: *mut Credentials,
+            length: *mut u32,
+        ) -> c_int;
     }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Credentials {
+        pid: c_int,
+        uid: u32,
+        gid: u32,
+    }
+
+    /// The account at the other end of a connection.
+    fn peer(stream: &UnixStream) -> io::Result<u32> {
+        let mut credentials = Credentials::default();
+        let mut length = 12;
+        // SAFETY: both pointers are valid for the call, and `length` is the
+        // size of `struct ucred`.
+        checked(
+            unsafe {
+                getsockopt(
+                    stream.as_raw_fd(),
+                    SOL_SOCKET,
+                    SO_PEERCRED,
+                    &raw mut credentials,
+                    &raw mut length,
+                )
+            } == 0,
+        )?;
+        Ok(credentials.uid)
+    }
+
+    /// An open connection to a model server, for one job.
+    #[derive(Debug)]
+    pub struct ModelConnection(UnixStream);
 
     fn checked(ok: bool) -> io::Result<()> {
         if ok {
@@ -213,7 +357,9 @@ mod linux {
     /// Between fork and exec, after `setuid`: joins the job's cgroup, then
     /// gives up everything the service holds. Runs in a forked copy of a
     /// threaded process, so it only makes system calls and never allocates.
-    fn enter(cgroup_procs: c_int) -> io::Result<()> {
+    ///
+    /// `kept` is the one descriptor that survives exec, if there is one.
+    fn enter(cgroup_procs: c_int, kept: Option<c_int>, sealed: bool) -> io::Result<()> {
         let mut header = CapHeader {
             version: LINUX_CAPABILITY_VERSION_3,
             pid: 0,
@@ -250,8 +396,37 @@ mod linux {
                     LAST_FD,
                     CLOSE_RANGE_CLOEXEC,
                 ) == 0,
-            )
+            )?;
+            if let Some(fd) = kept {
+                checked(fcntl(fd, F_SETFD, 0 as c_int) == 0)?;
+            }
+            if sealed {
+                let program = FilterProgram {
+                    length: SEAL_STEPS,
+                    steps: SEAL.as_ptr(),
+                };
+                // Needs `no_new_privs`, set above. Every descendant has it too.
+                checked(
+                    prctl(
+                        PR_SET_SECCOMP,
+                        SECCOMP_MODE_FILTER,
+                        &raw const program,
+                        0 as c_ulong,
+                        0 as c_ulong,
+                    ) == 0,
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    /// In the same place as a runner's program would start: no socket can be made.
+    fn cannot_open_sockets() -> io::Result<()> {
+        for family in [AF_UNIX, AF_INET] {
+            // SAFETY: takes no pointer.
+            checked(unsafe { socket(family, SOCK_STREAM, 0) } == -1)?;
+        }
+        Ok(())
     }
 
     /// Kills everything in a cgroup and removes it. `false` if it stayed.
@@ -290,18 +465,30 @@ mod linux {
         gid: u32,
         closed: Arc<AtomicBool>,
         label: String,
+        sealed: bool,
     }
 
     impl JobCgroup {
         /// Makes `command` start inside this cgroup, as the runner, with no
-        /// capabilities and no inherited descriptors.
-        pub fn confine(&self, command: &mut Command) {
+        /// capabilities, no inherited descriptors, and no way to open a socket
+        /// when the network is denied. `model` is the exception: an open
+        /// connection, whose number the runner finds in `MBONGO_MODEL_FD`. It
+        /// must outlive the spawn.
+        pub fn confine(&self, command: &mut Command, model: Option<&ModelConnection>) {
+            let kept = model.map(|m| m.0.as_raw_fd());
+            if let Some(fd) = kept {
+                command.env(MODEL_FD_VARIABLE, fd.to_string());
+            }
+            self.start_inside(command, kept, self.sealed);
+        }
+
+        fn start_inside(&self, command: &mut Command, kept: Option<c_int>, sealed: bool) {
             let procs = self.procs.as_raw_fd();
             command.uid(self.uid).gid(self.gid);
             // SAFETY: `enter` is safe to call between fork and exec. `procs`
             // stays open for as long as `self`, which outlives the spawn.
             unsafe {
-                command.pre_exec(move || enter(procs));
+                command.pre_exec(move || enter(procs, kept, sealed));
             }
         }
 
@@ -363,7 +550,25 @@ mod linux {
                 "the runner must not share the service's identity",
             ));
         }
-        Ok(())
+        if config.network_denied && ARCHITECTURE == 0 {
+            return Err(refuse("UNSUPPORTED_PLATFORM", "no seal for this processor"));
+        }
+        if config.model_sockets.is_empty() {
+            return Ok(());
+        }
+        if !config.network_denied {
+            return Err(refuse(
+                "MODEL_SOCKET",
+                "a model socket needs the network denied",
+            ));
+        }
+        match config.model_uid {
+            Some(model) if model != 0 && model != uid && model != config.runner_uid => Ok(()),
+            _ => Err(refuse(
+                "MODEL_SOCKET",
+                "the model server needs an account of its own",
+            )),
+        }
     }
 
     fn check_cgroup(config: &ContainmentConfig, uid: u32) -> Result<(), ContainmentError> {
@@ -462,6 +667,57 @@ mod linux {
             ));
         }
         check_parents(&config.work_dir, uid)
+    }
+
+    /// The socket is the model account's, and closed to every account that is
+    /// neither its owner nor in its group.
+    fn check_model_socket(path: &Path, model_uid: u32) -> Result<(), ContainmentError> {
+        let wrong =
+            |detail: String| refuse("MODEL_SOCKET", format!("{}: {detail}", path.display()));
+        let meta = fs::symlink_metadata(path).map_err(|e| wrong(format!("{:?}", e.kind())))?;
+        if !meta.file_type().is_socket() || meta.uid() != model_uid || meta.mode() & 0o007 != 0 {
+            return Err(wrong(format!(
+                "owner {} mode {:o}",
+                meta.uid(),
+                meta.mode() & 0o7777
+            )));
+        }
+        check_parents(path, model_uid).map_err(|e| wrong(e.detail))
+    }
+
+    /// Where a host keeps its services, its users and what anyone may write.
+    /// In the private view, each holds nothing but the way to a path this
+    /// deployment names.
+    const HOST_DIRECTORIES: [&str; 7] =
+        ["/run", "/tmp", "/var", "/home", "/root", "/mnt", "/dev/shm"];
+
+    fn check_view(config: &ContainmentConfig) -> Result<(), ContainmentError> {
+        let known: Vec<&Path> = config
+            .secret_files
+            .iter()
+            .chain(&config.private_dirs)
+            .chain(&config.model_sockets)
+            .chain(&config.expected_paths)
+            .chain([&config.work_dir, &config.cgroup_root])
+            .map(PathBuf::as_path)
+            .collect();
+        for dir in HOST_DIRECTORIES {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(refuse("HOST_VIEW", format!("{dir}: {:?}", e.kind()))),
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if !known.iter().any(|k| k.starts_with(&path)) {
+                    return Err(refuse(
+                        "HOST_VIEW",
+                        format!("{} is visible: start it with the launcher", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn job_entries(dir: &Path) -> Result<Vec<PathBuf>, ContainmentError> {
@@ -585,6 +841,10 @@ mod linux {
             containment.probed_paths = containment.probe_denied()?;
             containment.probe_kill()?;
             containment.probe_network()?;
+            containment.probe_seal()?;
+            containment.probe_models()?;
+            check_view(&containment.config)?;
+            containment.probe_writable()?;
             Ok(containment)
         }
 
@@ -601,6 +861,20 @@ mod linux {
         /// Paths the runtime probe found unreadable.
         pub fn probed_paths(&self) -> usize {
             self.probed_paths
+        }
+
+        /// Opens a job's connection to its model server, whose account is
+        /// checked each time: the server restarts while this service runs.
+        pub fn connect_model(&self, socket: &Path) -> io::Result<ModelConnection> {
+            if !self.config.model_sockets.iter().any(|s| s == socket) {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            let stream = UnixStream::connect(socket)?;
+            if Some(peer(&stream)?) != self.config.model_uid {
+                log::error!("containment: MODEL_SOCKET: another account answers");
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(ModelConnection(stream))
         }
 
         /// A cgroup for one job, once its network policy is proven to still
@@ -632,6 +906,7 @@ mod linux {
                     gid: self.config.runner_gid,
                     closed: Arc::clone(&self.closed),
                     label: label.to_owned(),
+                    sealed: self.config.network_denied,
                 },
                 Err(e) => {
                     reap(&path);
@@ -678,7 +953,7 @@ mod linux {
                 .map_err(|e| refuse("CGROUP_UNAVAILABLE", format!("job cgroup: {:?}", e.kind())))?;
             let mut command = Command::new(program);
             command.args(args).env_clear().current_dir("/").stdin(Stdio::null());
-            group.confine(&mut command);
+            group.confine(&mut command, None);
             let output = command
                 .output()
                 .map_err(|e| refuse("SPAWN_DENIED", format!("{program}: {:?}", e.kind())))?;
@@ -841,7 +1116,8 @@ mod linux {
                 .cgroup(PROBE_MEMORY_MIB, "probe")
                 .map_err(|e| refuse("CGROUP_UNAVAILABLE", format!("job cgroup: {:?}", e.kind())))?;
             let mut command = shell();
-            group.confine(&mut command);
+            // Not sealed: this proves the firewall, which must hold alone.
+            group.start_inside(&mut command, None, false);
             let mut child = command
                 .spawn()
                 .map_err(|e| refuse("SPAWN_DENIED", format!("bash: {:?}", e.kind())))?;
@@ -877,6 +1153,66 @@ mod linux {
             }
         }
 
+        /// A contained process can open no socket, and the kernel says that it
+        /// is filtered.
+        fn probe_seal(&self) -> Result<(), ContainmentError> {
+            if !self.config.network_denied {
+                return Ok(());
+            }
+            let group = self
+                .cgroup(PROBE_MEMORY_MIB, "probe")
+                .map_err(|e| refuse("CGROUP_UNAVAILABLE", format!("job cgroup: {:?}", e.kind())))?;
+            let mut command = Command::new("/bin/cat");
+            command
+                .arg("/proc/self/status")
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::null());
+            group.confine(&mut command, None);
+            // SAFETY: makes two system calls and allocates nothing. Runs after
+            // `enter`: closures run in the order they were added.
+            unsafe {
+                command.pre_exec(cannot_open_sockets);
+            }
+            let output = command
+                .output()
+                .map_err(|e| refuse("PROBE_SEAL", format!("a socket opened: {:?}", e.kind())))?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || field(&text, "Seccomp") != Some("2") {
+                return Err(refuse("PROBE_SEAL", "the runner is not filtered"));
+            }
+            Ok(())
+        }
+
+        /// Each model server's socket is what the configuration says, and the
+        /// expected account answers.
+        fn probe_models(&self) -> Result<(), ContainmentError> {
+            for socket in &self.config.model_sockets {
+                check_model_socket(socket, self.config.model_uid.unwrap_or_default())?;
+                self.connect_model(socket).map_err(|e| {
+                    refuse(
+                        "MODEL_SOCKET",
+                        format!("{}: {:?}", socket.display(), e.kind()),
+                    )
+                })?;
+            }
+            Ok(())
+        }
+
+        /// A contained process finds no place to leave a file.
+        fn probe_writable(&self) -> Result<(), ContainmentError> {
+            let script = "for d in / /run /tmp /var/tmp /dev /dev/shm /etc; do \
+                          if [ -w $d ]; then echo $d; fi; done; echo end";
+            let (_group, output) = self.probe("/bin/sh", &["-c", script].map(OsString::from))?;
+            if String::from_utf8_lossy(&output.stdout) != "end\n" {
+                return Err(refuse(
+                    "HOST_VIEW",
+                    "the runner can write outside the deployment",
+                ));
+            }
+            Ok(())
+        }
+
         /// `cgroup.kill` reaches a process the service could not signal.
         fn probe_kill(&self) -> Result<(), ContainmentError> {
             let group = self
@@ -884,7 +1220,7 @@ mod linux {
                 .map_err(|e| refuse("CGROUP_UNAVAILABLE", format!("job cgroup: {:?}", e.kind())))?;
             let mut command = Command::new("/bin/sleep");
             command.arg("30").env_clear().current_dir("/").stdin(Stdio::null());
-            group.confine(&mut command);
+            group.confine(&mut command, None);
             let mut child = command
                 .spawn()
                 .map_err(|e| refuse("SPAWN_DENIED", format!("sleep: {:?}", e.kind())))?;

@@ -1,0 +1,79 @@
+{
+ "about": "mbongo-token-probabilities:v1. sha256 = SHA-256(line || \"\\n\" || records). A record: length of the token's bytes (u32), the bytes, log probability (IEEE 754 binary64), big-endian, -0 written as 0. For each token: its record, then those of the five likeliest, in the engine's order. input and text are UTF-8 here.",
+ "format": "mbongo-token-probabilities:v1",
+ "cases": [
+  {
+   "name": "two tokens and an end token, with numbers of 32 bits",
+   "job": "0101010101010101010101010101010101010101010101010101010101010101",
+   "input": "{\"messages\":[],\"salt\":\"5a17\"}",
+   "text": "Ottawa",
+   "tokens": [
+    {
+     "bytes": [79, 116, 116],
+     "logprob": -0.00009619999764254317,
+     "top_logprobs": [
+      { "bytes": [79, 116, 116], "logprob": -0.00009619999764254317 },
+      { "bytes": [84, 104, 101], "logprob": -9.5 },
+      { "bytes": [84, 111, 114], "logprob": -11.25 },
+      { "bytes": [42, 42], "logprob": -12.100000381469727 },
+      { "bytes": [73, 116], "logprob": -13.699999809265137 }
+     ]
+    },
+    {
+     "bytes": [97, 119, 97],
+     "logprob": 0,
+     "top_logprobs": [
+      { "bytes": [97, 119, 97], "logprob": 0 },
+      { "bytes": [65, 87, 65], "logprob": -17.299999237060547 },
+      { "bytes": [111], "logprob": -18.399999618530273 },
+      { "bytes": [32, 97], "logprob": -19 },
+      { "bytes": [119], "logprob": -20.200000762939453 }
+     ]
+    },
+    {
+     "bytes": [],
+     "logprob": -0.000003800000058618025,
+     "top_logprobs": [
+      { "bytes": [], "logprob": -0.000003800000058618025 },
+      { "bytes": [46], "logprob": -12.600000381469727 },
+      { "bytes": [10], "logprob": -15 },
+      { "bytes": [32, 40], "logprob": -16.200000762939453 },
+      { "bytes": [33], "logprob": -17.899999618530273 }
+     ]
+    }
+   ],
+   "sha256": "b83cfa677f7df95e0f095dbc9d7a891588faec4ee62b92ece23bc21746f7e5f1"
+  },
+  {
+   "name": "a token that is not among the five, a part of a character, a minus zero, and a number that needs 64 bits",
+   "job": "fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe",
+   "input": "é",
+   "text": "é",
+   "tokens": [
+    {
+     "bytes": [195],
+     "logprob": -22.88486099243164,
+     "top_logprobs": [
+      { "bytes": [65], "logprob": -0.1 },
+      { "bytes": [66], "logprob": -2.5000000000000004 },
+      { "bytes": [67], "logprob": -3 },
+      { "bytes": [68], "logprob": -4 },
+      { "bytes": [69], "logprob": -3.4028234663852886e+38 }
+     ]
+    },
+    {
+     "bytes": [169],
+     "logprob": -0.0,
+     "top_logprobs": [
+      { "bytes": [169], "logprob": -0.0 },
+      { "bytes": [66], "logprob": -40 },
+      { "bytes": [67], "logprob": -40 },
+      { "bytes": [68], "logprob": -40 },
+      { "bytes": [69], "logprob": -41 }
+     ]
+    }
+   ],
+   "sha256": "1bbad4bb69361880526e7a1d59054ab0c648bd49516db966e2f69eabcabf3530"
+  }
+ ]
+}

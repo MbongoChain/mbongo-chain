@@ -7,7 +7,8 @@
 // /blocks pagination, block details with the producer check, a hash that cannot
 // be established, the busy state, responsive and accessible markup. EXP-4A2:
 // canonical transaction hashes on detail pages, a hash that cannot be derived,
-// and no hashing code in browser assets.
+// and no hashing code in browser assets. EXP-4B3: lookup by hash, from the form
+// to the block and position, to "unknown", or to the node's own inconsistency.
 
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
@@ -18,7 +19,7 @@ import { fileURLToPath } from "node:url";
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.EXPLORER_TEST_PORT ?? 27391);
 const TIP = 3n;
-const READ = new Set(["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info"]);
+const READ = new Set(["ping", "get_block_height", "get_latest_block_hash", "get_block_by_height", "get_chain_info", "get_transaction_location"]);
 // EXP-3: block 2 carries the three transactions of the shared rpc_v0.3 wire
 // fixture (Transfer, ComputeTask, AnchorReceipt, in body order); the others
 // carry none. Small integers only, so JSON.stringify keeps them exact.
@@ -46,8 +47,28 @@ const STATE = (h) => "0x" + "5e" + BigInt(h).toString(16).padStart(62, "0");
 const block = (h) =>
   `{"header":{"parent_hash":"${h === 0n ? H("00") : HASH(h - 1n)}","state_root":"${STATE(h)}","transactions_root":"${H("22")}","timestamp":${h === 0n ? 0 : 1_700_000_000n + h},"height":${h},"producer":"${h === 2n ? OTHER_PRODUCER : AUTHORITY}"},"body":{"transactions":${h === 2n ? TX_FIXTURE_JSON : h === 1n ? UNSUPPORTED_JSON : "[]"}},"producer_signature":"0x${"44".repeat(64)}"}`;
 
-// What a test may change: the genesis hash get_chain_info reports, and a delay.
-const node = { genesis: HASH(0n), delayMs: 0 };
+// What a test may change: the genesis hash get_chain_info reports, a delay, and
+// whether the node serves get_transaction_location (an older one does not).
+const node = { genesis: HASH(0n), delayMs: 0, lookup: true };
+
+// EXP-4B3: what the stub answers for a hash. The fixture's transactions are in
+// block 2; three hashes stand for the node's failures and one for a location
+// that block 2 contradicts; any other is unknown.
+const UNKNOWN_HASH = H("5e");
+const INCONSISTENT_HASH = H("e1");
+const CORRUPT_HASH = H("e2");
+const STORAGE_HASH = H("e3");
+const FALSE_HASH = H("e4");
+const NODE_TEXT = "C:/secret/data at 10.0.0.5";
+const REASONS = { [INCONSISTENT_HASH]: "INDEX_INCONSISTENT", [CORRUPT_HASH]: "INDEX_CORRUPT", [STORAGE_HASH]: "STORAGE_UNAVAILABLE" };
+const lookup = (hash) => {
+  const reason = REASONS[hash];
+  if (reason) return `"error":{"code":-32603,"message":"${NODE_TEXT}","data":{"reason":"${reason}"}}`;
+  const position = hash === FALSE_HASH ? 0 : TX_HASHES.indexOf(hash);
+  const head = `"transaction_hash":"${hash}","chain_id":"${CHAIN_ID}"`;
+  if (position < 0) return `"result":{"status":"UNKNOWN",${head}}`;
+  return `"result":{"status":"INCLUDED",${head},"block_height":2,"block_hash":"${HASH(2n)}","position":${position}}`;
+};
 
 const stub = createServer((req, res) => {
   let body = "";
@@ -62,6 +83,7 @@ const stub = createServer((req, res) => {
     if (m === "get_block_height") payload = `"result":${TIP}`;
     else if (m === "get_latest_block_hash") payload = `"result":"${HASH(TIP)}"`;
     else if (m === "get_chain_info") payload = `"result":{"chain_id":"${CHAIN_ID}","genesis_hash":"${node.genesis}","authorities":["${AUTHORITY}"]}`;
+    else if (m === "get_transaction_location" && node.lookup) payload = lookup(/"params":\{"hash":"(0x[0-9a-f]{64})"\}/.exec(body)?.[1]);
     else if (m === "get_block_by_height" && h !== undefined && BigInt(h) <= TIP) payload = `"result":${block(BigInt(h))}`;
     else if (m === "get_block_by_height") payload = `"error":{"code":-32603,"message":"internal backend error: block not found at height ${h}"}`;
     else payload = `"error":{"code":-32601,"message":"Method not found: ${m}"}`;
@@ -294,7 +316,14 @@ try {
   r = await page("/block/2?txpage=x");
   check("/block/2?txpage=x is an invalid transaction page", text(r.html).includes("Invalid transaction page"));
   r = await page("/transactions");
-  check("/transactions offers a lookup by position, and says there is no hash search", text(r.html).includes("Find a transaction") && text(r.html).includes("There is no search by transaction hash"));
+  t = text(r.html);
+  check(
+    "/transactions offers a lookup by hash and one by position, each labelled",
+    t.includes("Find a transaction") &&
+      ["hash", "height", "position"].every((n) => r.html.includes(`for="lookup-${n}"`) && r.html.includes(`id="lookup-${n}"`) && r.html.includes(`name="${n}"`)) &&
+      !t.includes("There is no search by transaction hash") &&
+      !r.html.includes("data-lookup"),
+  );
   let go = await fetch(base + "/transactions/find?height=2&position=2", { redirect: "manual" });
   check("/transactions/find with a valid pair is a 303 to that transaction", go.status === 303 && go.headers.get("location") === "/block/2/tx/2");
   const found = await fetch(base + "/transactions/find?height=2&position=2");
@@ -305,6 +334,121 @@ try {
   check("/transactions with an invalid height explains, and links nowhere", text(r.html).includes("A block height is a non-negative integer") && !r.html.includes("/block/abc"));
   go = await fetch(base + "/transactions/find?height=2&height=3&position=1", { redirect: "manual" });
   check("/transactions/find with a repeated height is not a lookup", go.status === 303 && go.headers.get("location").startsWith("/transactions?"));
+
+  // ── EXP-4B3: transactions by hash ────────────────────────────────────────
+  const find = async (query) => {
+    const res = await fetch(`${base}/transactions/find?${query}`, { redirect: "manual" });
+    return { status: res.status, to: res.headers.get("location") };
+  };
+  const outcome = (html) => /data-lookup="([A-Z_]+)"/.exec(html)?.[1];
+  for (const [i, hash] of TX_HASHES.entries()) {
+    seen.length = 0;
+    const f = await find(`hash=${hash}`);
+    check(`INCLUDED ${i}: the form's target is a 303 to the block and position, with the block hash`, f.status === 303 && f.to === `/block/2/tx/${i}?block=${HASH(2n)}`, JSON.stringify(f));
+    check(
+      `INCLUDED ${i}: one lookup, then two block reads, and no scan`,
+      seen.join() === "get_transaction_location,get_block_height,get_block_by_height,get_block_by_height",
+      seen.join(),
+    );
+  }
+  const landed = await fetch(`${base}/transactions/find?hash=${TX_HASHES[2]}`);
+  t = text(await landed.text());
+  check(
+    "INCLUDED: following it shows the block, the position and that same hash, with no change warning",
+    landed.url.endsWith(`/block/2/tx/2?block=${HASH(2n)}`) &&
+      t.includes("Transaction at position 2 in block #2") &&
+      t.includes("position 2 of 3") &&
+      t.includes(`>${TX_HASHES[2]}</code>`) &&
+      !t.includes("has changed since this link was made"),
+  );
+  r = await page(`/transactions?hash=${TX_HASHES[1]}`);
+  t = text(r.html);
+  check(
+    "/transactions?hash= for an included transaction gives its block, position and link",
+    outcome(r.html) === "INCLUDED" && t.includes("Block #2, position 1") && r.html.includes(`href="/block/2/tx/1?block=${HASH(2n)}"`),
+  );
+
+  seen.length = 0;
+  let f = await find(`hash=${UNKNOWN_HASH}`);
+  check("UNKNOWN: the form's target goes back to the form, for the same hash", f.status === 303 && f.to === `/transactions?hash=${UNKNOWN_HASH}`);
+  check("UNKNOWN: one lookup, and no block is read", seen.join() === "get_transaction_location", seen.join());
+  r = await page(`/transactions?hash=${UNKNOWN_HASH}`);
+  // The rendered outcome alone. Not all of <main>: the page is streamed, so the
+  // outcome can arrive after that element and after the forms, in a segment
+  // that a script ends.
+  const result = (html) => {
+    const block = /<div class="lookup-result[^>]*data-lookup=[\s\S]*?(?=<form|<script)/.exec(html)?.[0];
+    if (block === undefined) throw new Error("no rendered lookup outcome");
+    return text(block);
+  };
+  t = result(r.html);
+  check(
+    "UNKNOWN: a clear status, not an error, that claims nothing more",
+    outcome(r.html) === "UNKNOWN" &&
+      t.includes("Transaction not known to this node") &&
+      t.includes("may still be pending") &&
+      t.includes("may never have existed") &&
+      t.includes(`>${UNKNOWN_HASH}</code>`) &&
+      /role="status" data-lookup="UNKNOWN"/.test(r.html) &&
+      !t.includes('role="alert"') &&
+      !r.html.includes('href="/block/'),
+  );
+
+  f = await find(`hash=${INCONSISTENT_HASH}`);
+  check("INDEX_INCONSISTENT: goes back to the form, for the same hash", f.status === 303 && f.to === `/transactions?hash=${INCONSISTENT_HASH}`);
+  const failures = {
+    [INCONSISTENT_HASH]: ["INDEX_INCONSISTENT", "The node reports inconsistent data"],
+    [CORRUPT_HASH]: ["INDEX_CORRUPT", "The node reports damaged data"],
+    [STORAGE_HASH]: ["STORAGE_UNAVAILABLE", "The node could not read its storage"],
+    [FALSE_HASH]: ["CONTRADICTED", "The node&#x27;s answers do not agree"],
+  };
+  check("four failures are checked", Object.keys(failures).length === 4);
+  for (const [hash, [state, title]] of Object.entries(failures)) {
+    r = await page(`/transactions?hash=${hash}`);
+    t = result(r.html);
+    check(
+      `${state}: its own error, never "unknown", no location and no node text`,
+      outcome(r.html) === state &&
+        t.includes(title) &&
+        t.includes('role="alert"') &&
+        !t.includes("not known to this node") &&
+        !r.html.includes('href="/block/') &&
+        !r.html.includes("10.0.0.5") &&
+        !r.html.includes("secret"),
+      `${outcome(r.html)}`,
+    );
+  }
+  check("the server log names the reason, and never the node's text", explorer.log().includes("get_transaction_location rpc-error -32603 INDEX_INCONSISTENT") && !explorer.log().includes("10.0.0.5"));
+  node.lookup = false;
+  r = await page(`/transactions?hash=${TX_HASHES[0]}`);
+  check("a node without the method: says lookup is not supported, never unknown", outcome(r.html) === "LOOKUP_UNSUPPORTED" && text(r.html).includes("Lookup by hash not supported by this node"));
+  node.lookup = true;
+
+  // Malformed: explained, and never sent to the node.
+  seen.length = 0;
+  const malformed = [
+    ["hash=", ""],
+    ["hash=abc", "abc"],
+    [`hash=${TX_HASHES[0].slice(2)}`, TX_HASHES[0].slice(2)],
+    [`hash=0x${TX_HASHES[0].slice(2).toUpperCase()}`, "0x" + TX_HASHES[0].slice(2).toUpperCase()],
+    // Cutting an over-long value must not make a valid hash of it.
+    [`hash=${TX_HASHES[0]}${"f".repeat(100)}`, TX_HASHES[0] + "f".repeat(14)],
+    [`hash=${TX_HASHES[0]}&hash=${TX_HASHES[1]}`, ""],
+  ];
+  for (const [query, echo] of malformed) {
+    f = await find(query);
+    const p = await page(f.to);
+    check(
+      `malformed (${query.slice(0, 24)}…): back to the form, which explains`,
+      f.status === 303 && f.to === `/transactions?hash=${echo}` && text(p.html).includes("A transaction hash is 0x followed by exactly 64 characters") && !p.html.includes("data-lookup"),
+      f.to,
+    );
+  }
+  check("malformed: no lookup reached the node", !seen.includes("get_transaction_location"));
+  f = await find(`hash=%20${TX_HASHES[0]}%20`);
+  check("a hash pasted with spaces around it is found", f.to === `/block/2/tx/0?block=${HASH(2n)}`);
+  r = await page("/transactions?hash=%3Cscript%3Ealert(1)%3C%2Fscript%3E");
+  check("a hash that is markup is not rendered as markup", !r.html.includes("<script>alert(1)"));
 
   for (const bad of ["12abc", "1e3", "-1", "0x1", "%20"]) {
     r = await page(`/block/${bad}`);
@@ -343,11 +487,12 @@ try {
   const forbidden = seen.filter((m) => !READ.has(m));
   check("only allow-listed read methods reached the node", seen.length > 0 && forbidden.length === 0, forbidden.join(","));
 
-  // EXP-4A2: transaction hashing stays on the server. Each marker is a string
+  // EXP-4A2: transaction hashing stays on the server, and so does the SDK's
+  // RPC client (EXP-4B3: its method name, and one of its messages). Each marker is a string
   // of the hashing code (the SDK's transaction encoder, its task-id domain, and
   // the Explorer's own hash check). It must be found in the server build, so
   // the scan can find it, and must be absent from what is sent to browsers.
-  const MARKERS = ["unknown transaction type", "mbongo:compute-task:v1", "transactionHash returned"];
+  const MARKERS = ["unknown transaction type", "mbongo:compute-task:v1", "transactionHash returned", "get_transaction_location", "is not the hash that was asked for"];
   const scan = (dir) => {
     const hits = new Map(MARKERS.map((m) => [m, 0]));
     const walk = (d) => {
@@ -366,8 +511,8 @@ try {
   const inServer = scan(path.join(DIR, ".next", "server"));
   const inStatic = scan(path.join(DIR, ".next", "static"));
   check(
-    `the ${MARKERS.length} hashing markers are in the server build, and none in browser assets`,
-    MARKERS.length === 3 && MARKERS.every((m) => inServer.get(m) > 0 && inStatic.get(m) === 0),
+    `the ${MARKERS.length} server-only markers are in the server build, and none in browser assets`,
+    MARKERS.length === 5 && MARKERS.every((m) => inServer.get(m) > 0 && inStatic.get(m) === 0),
     JSON.stringify({ server: [...inServer], static: [...inStatic] }),
   );
 
@@ -385,6 +530,8 @@ try {
   check("/blocks with the node down is unavailable", text(r.html).includes("Node unavailable"));
   r = await page("/block/2/tx/0");
   check("/block/2/tx/0 with the node down is unavailable", text(r.html).includes("Node unavailable"));
+  r = await page(`/transactions?hash=${TX_HASHES[0]}`);
+  check("a lookup with the node down is unavailable, never unknown", outcome(r.html) === "NODE_UNAVAILABLE" && text(r.html).includes("Node unavailable"));
   await explorer.stop();
   explorer = undefined;
   await new Promise((r) => stub.listen(Number(new URL(stubUrl).port), "127.0.0.1", r));
@@ -412,6 +559,13 @@ try {
     if (s.status === "MISMATCH") {
       r = await page("/block/2/tx/0");
       check("/block/2/tx/0 warns that the transaction is from another chain", text(r.html).includes("The transaction below is the node"));
+      r = await page(`/transactions?hash=${TX_HASHES[0]}`);
+      check("a lookup answered for another chain gives no location", outcome(r.html) === "OTHER_NETWORK" && text(r.html).includes("The node is on another network") && !r.html.includes('href="/block/2'));
+    }
+    if (s.status === "MISCONFIGURED") {
+      seen.length = 0;
+      r = await page(`/transactions?hash=${TX_HASHES[0]}`);
+      check("a lookup with a malformed configuration asks the node nothing about it", outcome(r.html) === "MISCONFIGURED" && !seen.includes("get_transaction_location"));
     }
     await explorer.stop();
     explorer = undefined;

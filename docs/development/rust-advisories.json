@@ -70,28 +70,30 @@
       "kind": "vulnerability",
       "package": "ring",
       "version": "0.16.20",
-      "scope": "compiled-build-or-test",
+      "scope": "compiled-runtime",
       "reached_by": [
+        "mbongo-compute",
         "mbongo-network",
         "mbongo-node"
       ],
       "title": "Some AES functions may panic when overflow checking is enabled.",
       "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
+      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted. 2026-12-17: also compiled into provider_service, mbongo_verifier and job_client, through rcgen 0.11, which makes the private channel's certificate (ECDSA P-256 only: the AES functions of RUSTSEC-2025-0009 are not called). Not assessed further, not accepted."
     },
     {
       "id": "RUSTSEC-2025-0010",
       "kind": "unmaintained",
       "package": "ring",
       "version": "0.16.20",
-      "scope": "compiled-build-or-test",
+      "scope": "compiled-runtime",
       "reached_by": [
+        "mbongo-compute",
         "mbongo-network",
         "mbongo-node"
       ],
       "title": "Versions of *ring* prior to 0.17 are unmaintained.",
       "status": "open",
-      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted."
+      "decision": "Recorded at the 2026-11-06 baseline. Not assessed, not accepted. 2026-12-17: also compiled into provider_service, mbongo_verifier and job_client, through rcgen 0.11, which makes the private channel's certificate (ECDSA P-256 only: the AES functions of RUSTSEC-2025-0009 are not called). Not assessed further, not accepted."
     },
     {
       "id": "RUSTSEC-2026-0002",

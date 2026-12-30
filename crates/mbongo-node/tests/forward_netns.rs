@@ -33,6 +33,10 @@ use mbongo_core::{
 use parity_scale_codec::Encode;
 use serde_json::{json, Value};
 
+/// When A5's connections open and close (#360). It observes only.
+#[path = "forward_netns/a5_trace.rs"]
+mod a5_trace;
+
 const SWITCH: &str = "mbfwd-switch";
 const WAIT: Duration = Duration::from_secs(150);
 const FORWARD: u16 = 9955;
@@ -1555,13 +1559,12 @@ fn sec01_acceptance() {
         let row = A6Row {
             name: name.to_string(),
             blocks_within: load.blocks_a_minute >= normal.blocks_a_minute * 0.9,
-            cpu_within: load.cores < normal.cores + A6_CORES,
             extra_cores: cores,
             memory_kib: memory,
         };
         a6_record.push(format!(
-            "{name}: {} blocks {:.4} of V1, CPU {:.6} cores = V1 {:.6} + {cores:.6}, memory +{memory} KiB",
-            if row.within() { "within" } else { "OUTSIDE" },
+            "{name}: {}, blocks {:.4} of V1, CPU {:.6} cores = V1 {:.6} + {cores:.6}, memory +{memory} KiB",
+            row.outcome().word(),
             blocks,
             load.cores,
             normal.cores
@@ -1704,7 +1707,7 @@ fn sec01_acceptance() {
     let (sample, load) = measured(&producer, &a, &mut for_a);
     let peak = producer.peak_kib();
     let flood = attack.report();
-    judge_load(A6_ACCEPTED_ROW, &load, peak);
+    judge_load(A6_ROW_64, &load, peak);
     println!(
         "RECORD V5 64 sources inside the allow-list, a connected follower: a {} | {:.1} blocks a minute, {:.2} cores, peak {peak} KiB | {flood}",
         sample.line(),
@@ -1750,6 +1753,8 @@ fn sec01_acceptance() {
     // ── V9: withdrawal during traffic, with and without an attack, and
     // with the other followers sending one transaction after another ──────
     for (k, busy) in [(0usize, false), (6, false), (0, true)] {
+        let mut trace =
+            a5_trace::Trace::start(producer.namespace, &address(2), FORWARD, dir.as_path());
         let attack = (k > 0).then(|| Attack::start(&dir, &stranger, &sources(k), "hold", 30));
         let mut changed_at = None;
         let mut load = String::new();
@@ -1771,7 +1776,7 @@ fn sec01_acceptance() {
                 listed.iter().copied().filter(|(n, _)| *n != "follower-b").collect();
             // b's connections, by port, before the change: these are "its
             // connections". Any other is one it opened after.
-            let before: BTreeSet<u16> = ports_from(&producer, &address(2));
+            let before: BTreeSet<u16> = trace.read(|| ports_from(&producer, &address(2)));
             log_from = std::fs::metadata(producer.log()).map_or(0, |m| m.len());
             list(&dir, &without_b);
             changed_at = Some(Instant::now());
@@ -1782,7 +1787,7 @@ fn sec01_acceptance() {
             let mut left = None;
             while changed.elapsed() < Duration::from_secs(3) {
                 std::thread::sleep(Duration::from_millis(50));
-                let now: BTreeSet<u16> = ports_from(&producer, &address(2));
+                let now: BTreeSet<u16> = trace.read(|| ports_from(&producer, &address(2)));
                 if released.is_none() && now.is_disjoint(&before) {
                     released = Some(changed.elapsed());
                 }
@@ -1797,6 +1802,7 @@ fn sec01_acceptance() {
                         new
                     );
                     left = Some(now.len());
+                    trace.decided();
                 }
             }
             let left = left.unwrap_or(usize::MAX);
@@ -1864,6 +1870,16 @@ fn sec01_acceptance() {
                 sample.line()
             ),
         );
+        // The verdict is given: what follows only says when things happened.
+        let word = match (
+            flood.contains("ATTACK INVALID"),
+            late.is_empty() && left == 0,
+        ) {
+            (true, _) => "INVALID",
+            (false, true) => "PASS",
+            (false, false) => "FAIL",
+        };
+        println!("{}", trace.finish(&name, word, changed_at));
         std::thread::sleep(Duration::from_secs(1));
     }
 
@@ -1957,23 +1973,22 @@ fn sec01_acceptance() {
     );
 
     // A6 has three outcomes (see `A6Outcome`). Only the one outside the
-    // accepted envelope fails the test; the criterion itself is unchanged.
+    // accepted envelopes fails the test; the criterion itself is unchanged.
     let a6 = a6_outcome(&a6_rows);
     let a6_detail = format!(
         "blocks within 10 %, CPU under 1 core and memory under 64 MiB above V1, in every V2 to V5; \
-         owner risk accepted for {A6_ACCEPTED_ROW} only, CPU up to {A6_ACCEPTED_CEILING} cores above V1 | {}",
+         owner risk accepted for the CPU of {} | {}",
+        A6_ACCEPTED
+            .map(|(name, ceiling)| format!("{name}, up to {ceiling} cores above V1"))
+            .join(", and of "),
         a6_record.join(" | ")
     );
     println!("ACCEPT A6: {} | {a6_detail}", a6.word());
-    results.push((
-        "A6".to_string(),
-        a6 != A6Outcome::OutsideEnvelope,
-        a6_detail,
-    ));
+    results.push(("A6".to_string(), a6.passes_the_run(), a6_detail));
     println!("ACCEPT A9: PASS | 48 + 80 = 128 places, by construction; rates unchanged");
     println!("ACCEPT A10: see the negative controls of the pull request");
 
-    let failed: Vec<&String> = results.iter().filter(|(_, ok, _)| !ok).map(|(n, _, _)| n).collect();
+    let failed = criteria_not_met(&results);
     let _ = (&mut b, &mut c);
     assert!(failed.is_empty(), "criteria not met: {failed:?}");
 }
@@ -2239,22 +2254,26 @@ async fn compute_flow(
     ))
 }
 
-// ── A6, as the owner disposed of it (GA-2026-12-14, RR-SEC01-02) ─────
+// ── A6, as the owner disposed of it ──────────────────────────────────
 //
 // The criterion is unchanged: in every V2 to V5, blocks within 10 % of V1,
 // CPU under 1 core above V1 and peak memory under 64 MiB above V1. The owner
-// accepted one overrun for the private experimental MVP: the CPU of V5 at 64
-// sources inside the allow-list, up to a provisional ceiling. Blocks and
-// memory stay hard everywhere, and so does CPU in every other scenario.
+// accepted two overruns for the private experimental network, each up to its
+// own ceiling: the CPU of V5 at 64 sources inside the allow-list
+// (GA-2026-12-14, RR-SEC01-02), and the CPU of V5 at 24 sources (2026-12-27,
+// #359, for that network with its firewall). Blocks and memory stay hard
+// everywhere, and so does CPU in every other scenario.
 
 /// A6's CPU criterion, unchanged: under this many cores above V1.
 const A6_CORES: f64 = 1.0;
-/// The one scenario whose CPU overrun the owner accepted.
-const A6_ACCEPTED_ROW: &str = "V5 64 sources inside the allow-list";
-/// The provisional upper boundary of the accepted envelope, in cores above
-/// V1: the highest overrun recorded on the accepted candidate (623ac847).
-/// Above it, the owner assesses the risk again.
-const A6_ACCEPTED_CEILING: f64 = 1.139788;
+const A6_ROW_24: &str = "V5 24 sources";
+const A6_ROW_64: &str = "V5 64 sources inside the allow-list";
+/// The scenarios whose CPU overrun the owner accepted, each with the upper
+/// boundary of its envelope, included, in cores above V1. Above it, the owner
+/// assesses the risk again. At 24 sources it is the highest overrun recorded
+/// for this program, 1.078380, rounded up by one millionth; at 64 sources, the
+/// highest recorded on the accepted candidate (623ac847).
+const A6_ACCEPTED: [(&str, f64); 2] = [(A6_ROW_24, 1.078_381), (A6_ROW_64, 1.139_788)];
 /// V2 at 1, 3 and 6 sources, V5 at 12 and 24, and V5 at 64 inside the
 /// allow-list.
 const A6_ROWS: usize = 6;
@@ -2263,7 +2282,6 @@ const A6_ROWS: usize = 6;
 struct A6Row {
     name: String,
     blocks_within: bool,
-    cpu_within: bool,
     extra_cores: f64,
     memory_kib: u64,
 }
@@ -2273,16 +2291,28 @@ impl A6Row {
         self.memory_kib < 64 * 1024
     }
 
-    fn within(&self) -> bool {
-        self.blocks_within && self.cpu_within && self.memory_within()
+    /// This scenario's own verdict. A CPU measurement that is not a finite
+    /// number is no measurement.
+    fn outcome(&self) -> A6Outcome {
+        let accepted_up_to =
+            |(name, ceiling): &(&str, f64)| self.name == *name && self.extra_cores <= *ceiling;
+        if !self.blocks_within || !self.memory_within() || !self.extra_cores.is_finite() {
+            A6Outcome::OutsideEnvelope
+        } else if self.extra_cores < A6_CORES {
+            A6Outcome::Pass
+        } else if A6_ACCEPTED.iter().any(accepted_up_to) {
+            A6Outcome::NotMetOwnerRiskAccepted
+        } else {
+            A6Outcome::OutsideEnvelope
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum A6Outcome {
-    /// Every scenario met A6.
+    /// A6 is met.
     Pass,
-    /// Only the accepted scenario's CPU was over, and not above the ceiling.
+    /// Only the CPU of an accepted scenario is over, and not above its ceiling.
     NotMetOwnerRiskAccepted,
     /// Anything else, which fails the test and goes back to the owner.
     OutsideEnvelope,
@@ -2296,23 +2326,31 @@ impl A6Outcome {
             Self::OutsideEnvelope => "FAIL, OUTSIDE THE ACCEPTED ENVELOPE",
         }
     }
+
+    fn passes_the_run(self) -> bool {
+        self != Self::OutsideEnvelope
+    }
 }
 
+/// The criteria of one run that were not met, which fail it.
+fn criteria_not_met(results: &[(String, bool, String)]) -> Vec<&str> {
+    results
+        .iter()
+        .filter(|(_, ok, _)| !ok)
+        .map(|(name, _, _)| name.as_str())
+        .collect()
+}
+
+/// A6 for one run: all six scenarios, and the worst of their verdicts.
 fn a6_outcome(rows: &[A6Row]) -> A6Outcome {
-    let accepted_rows = rows.iter().filter(|row| row.name == A6_ACCEPTED_ROW).count();
-    if rows.len() != A6_ROWS || accepted_rows != 1 {
+    let once = |name: &str| rows.iter().filter(|row| row.name == name).count() == 1;
+    if rows.len() != A6_ROWS || !A6_ACCEPTED.iter().all(|(name, _)| once(name)) {
         return A6Outcome::OutsideEnvelope;
     }
-    let mut accepted = false;
-    for row in rows.iter().filter(|row| !row.within()) {
-        let cpu_only = row.blocks_within && row.memory_within();
-        if cpu_only && row.name == A6_ACCEPTED_ROW && row.extra_cores <= A6_ACCEPTED_CEILING {
-            accepted = true;
-        } else {
-            return A6Outcome::OutsideEnvelope;
-        }
-    }
-    if accepted {
+    let outcomes: Vec<A6Outcome> = rows.iter().map(A6Row::outcome).collect();
+    if outcomes.contains(&A6Outcome::OutsideEnvelope) {
+        A6Outcome::OutsideEnvelope
+    } else if outcomes.contains(&A6Outcome::NotMetOwnerRiskAccepted) {
         A6Outcome::NotMetOwnerRiskAccepted
     } else {
         A6Outcome::Pass
@@ -2326,8 +2364,8 @@ fn a6_rows(extra: [f64; A6_ROWS]) -> Vec<A6Row> {
         "V2 3 sources",
         "V2 6 sources",
         "V5 12 sources",
-        "V5 24 sources",
-        A6_ACCEPTED_ROW,
+        A6_ROW_24,
+        A6_ROW_64,
     ];
     names
         .iter()
@@ -2335,92 +2373,171 @@ fn a6_rows(extra: [f64; A6_ROWS]) -> Vec<A6Row> {
         .map(|(name, extra_cores)| A6Row {
             name: (*name).to_string(),
             blocks_within: true,
-            cpu_within: extra_cores < A6_CORES,
             extra_cores,
             memory_kib: 5_000,
         })
         .collect()
 }
 
+/// Where the rows with an accepted CPU overrun are in `a6_rows`.
+const A6_AT_24: usize = 4;
+const A6_AT_64: usize = 5;
+
+/// The outcome with `extra` cores in row `index`, and the others within.
+fn a6_with(index: usize, extra: f64) -> A6Outcome {
+    let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
+    rows[index].extra_cores = extra;
+    a6_outcome(&rows)
+}
+
+/// The closest values below and above a positive one.
+fn neighbours(value: f64) -> (f64, f64) {
+    let bits = value.to_bits();
+    (f64::from_bits(bits - 1), f64::from_bits(bits + 1))
+}
+
 #[test]
 fn a6_passes_when_every_scenario_is_within() {
-    let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.999_999]);
+    let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.999_999, 0.999_999]);
     assert_eq!(a6_outcome(&rows), A6Outcome::Pass);
 }
 
 #[test]
-fn a6_overruns_of_the_final_acceptance_are_the_accepted_risk() {
-    for extra in [1.035_547, 1.060_757, 1.019_450, 1.0, A6_ACCEPTED_CEILING] {
-        let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, extra]);
-        assert_eq!(
-            a6_outcome(&rows),
-            A6Outcome::NotMetOwnerRiskAccepted,
-            "{extra}"
-        );
+fn a6_accepts_each_cpu_overrun_from_one_core_to_its_own_ceiling() {
+    for (index, ceiling) in [(A6_AT_24, 1.078_381), (A6_AT_64, 1.139_788)] {
+        let (under_one, over_one) = neighbours(1.0);
+        let (under_ceiling, over_ceiling) = neighbours(ceiling);
+        for (extra, expected) in [
+            (under_one, A6Outcome::Pass),
+            (1.0, A6Outcome::NotMetOwnerRiskAccepted),
+            (over_one, A6Outcome::NotMetOwnerRiskAccepted),
+            (under_ceiling, A6Outcome::NotMetOwnerRiskAccepted),
+            (ceiling, A6Outcome::NotMetOwnerRiskAccepted),
+            (over_ceiling, A6Outcome::OutsideEnvelope),
+            (1.2, A6Outcome::OutsideEnvelope),
+        ] {
+            assert_eq!(a6_with(index, extra), expected, "row {index}, {extra:?}");
+            let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
+            rows[index].extra_cores = extra;
+            assert_eq!(rows[index].outcome(), expected, "its own, {extra:?}");
+        }
     }
 }
 
 #[test]
-fn a6_above_the_ceiling_is_outside_the_envelope() {
-    for extra in [1.139_789, 1.2, f64::INFINITY, f64::NAN] {
-        let rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, extra]);
-        assert_eq!(a6_outcome(&rows), A6Outcome::OutsideEnvelope, "{extra}");
+fn a6_ceilings_do_not_carry_over_from_one_scenario_to_the_other() {
+    // Between the two ceilings: accepted at 64 sources, and not at 24.
+    assert_eq!(a6_with(A6_AT_24, 1.1), A6Outcome::OutsideEnvelope);
+    assert_eq!(a6_with(A6_AT_64, 1.1), A6Outcome::NotMetOwnerRiskAccepted);
+    // Both over one core, each judged by its own ceiling.
+    for (at_24, at_64, expected) in [
+        (1.078_381, 1.139_788, A6Outcome::NotMetOwnerRiskAccepted),
+        (1.078_382, 1.139_788, A6Outcome::OutsideEnvelope),
+        (1.078_381, 1.139_789, A6Outcome::OutsideEnvelope),
+    ] {
+        let rows = a6_rows([0.02, 0.07, 0.15, 0.30, at_24, at_64]);
+        assert_eq!(a6_outcome(&rows), expected, "{at_24} and {at_64}");
+    }
+}
+
+#[test]
+fn a6_a_cpu_measurement_that_is_not_a_number_is_outside_the_envelope() {
+    for index in 0..A6_ROWS {
+        for extra in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                a6_with(index, extra),
+                A6Outcome::OutsideEnvelope,
+                "row {index}, {extra}"
+            );
+        }
     }
 }
 
 #[test]
 fn a6_cpu_over_in_any_other_scenario_is_outside_the_envelope() {
-    for index in 0..A6_ROWS - 1 {
-        let mut extra = [0.02, 0.07, 0.15, 0.30, 0.64, 0.80];
-        extra[index] = 1.0;
+    for index in 0..A6_AT_24 {
         assert_eq!(
-            a6_outcome(&a6_rows(extra)),
+            a6_with(index, 1.0),
             A6Outcome::OutsideEnvelope,
-            "{index}"
+            "row {index}"
+        );
+        // Also when an accepted overrun comes with it.
+        let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 1.05, 1.05]);
+        rows[index].extra_cores = 1.0;
+        assert_eq!(
+            a6_outcome(&rows),
+            A6Outcome::OutsideEnvelope,
+            "row {index} beside the accepted ones"
         );
     }
 }
 
 #[test]
-fn a6_blocks_and_memory_stay_hard_in_the_accepted_scenario() {
+fn a6_blocks_and_memory_stay_hard_in_every_scenario() {
     for cores in [0.80, 1.05] {
-        let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, cores]);
-        rows[5].blocks_within = false;
-        assert_eq!(
-            a6_outcome(&rows),
-            A6Outcome::OutsideEnvelope,
-            "blocks, {cores}"
-        );
-        let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, cores]);
-        rows[5].memory_kib = 64 * 1024;
-        assert_eq!(
-            a6_outcome(&rows),
-            A6Outcome::OutsideEnvelope,
-            "memory, {cores}"
-        );
+        for index in 0..A6_ROWS {
+            let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, cores, cores]);
+            rows[index].blocks_within = false;
+            assert_eq!(
+                a6_outcome(&rows),
+                A6Outcome::OutsideEnvelope,
+                "blocks, row {index}, {cores}"
+            );
+            let mut rows = a6_rows([0.02, 0.07, 0.15, 0.30, cores, cores]);
+            rows[index].memory_kib = 64 * 1024;
+            assert_eq!(
+                a6_outcome(&rows),
+                A6Outcome::OutsideEnvelope,
+                "memory, row {index}, {cores}"
+            );
+        }
     }
 }
 
 #[test]
 fn a6_without_exactly_the_six_scenarios_is_outside_the_envelope() {
-    let all = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
-    assert_eq!(
-        a6_outcome(&all[..5]),
-        A6Outcome::OutsideEnvelope,
-        "the accepted one missing"
-    );
-    assert_eq!(a6_outcome(&all[1..]), A6Outcome::OutsideEnvelope, "five");
+    let within = [0.02, 0.07, 0.15, 0.30, 0.64, 0.80];
     assert_eq!(a6_outcome(&[]), A6Outcome::OutsideEnvelope, "none");
-    let mut twice = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
-    twice[4].name = A6_ACCEPTED_ROW.to_string();
-    twice[4].cpu_within = false;
-    twice[4].extra_cores = 1.05;
-    assert_eq!(
-        a6_outcome(&twice),
-        A6Outcome::OutsideEnvelope,
-        "the accepted name twice"
-    );
-    let mut seven = a6_rows([0.02, 0.07, 0.15, 0.30, 0.64, 0.80]);
-    seven.extend(a6_rows([0.02; A6_ROWS]).into_iter().take(1));
+    for index in 0..A6_ROWS {
+        let mut rows = a6_rows(within);
+        rows.remove(index);
+        assert_eq!(
+            a6_outcome(&rows),
+            A6Outcome::OutsideEnvelope,
+            "row {index} missing"
+        );
+    }
+    let mut seven = a6_rows(within);
+    seven.extend(a6_rows(within).into_iter().take(1));
     assert_eq!(a6_outcome(&seven), A6Outcome::OutsideEnvelope, "seven");
+    // Six rows, but an accepted one is there twice, or under another name.
+    for (from, to) in [(A6_AT_24, A6_ROW_64), (A6_AT_64, A6_ROW_24)] {
+        for name in [to, "V5 another scenario"] {
+            let mut rows = a6_rows(within);
+            rows[from].name = name.to_string();
+            assert_eq!(
+                a6_outcome(&rows),
+                A6Outcome::OutsideEnvelope,
+                "row {from} named {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a6_an_accepted_overrun_does_not_hide_another_criterion() {
+    let run = |a6: A6Outcome, a2: bool| {
+        let results = [
+            ("A2 at 24 sources".to_string(), a2, String::new()),
+            ("A6".to_string(), a6.passes_the_run(), String::new()),
+        ];
+        criteria_not_met(&results).join(", ")
+    };
+    let accepted = a6_with(A6_AT_24, 1.05);
+    assert_eq!(accepted.word(), "NOT MET — OWNER RISK ACCEPTED");
+    assert_eq!(run(accepted, true), "");
+    assert_eq!(run(accepted, false), "A2 at 24 sources");
+    let outside = a6_with(A6_AT_24, 1.2);
+    assert_eq!(run(outside, true), "A6");
+    assert_eq!(run(outside, false), "A2 at 24 sources, A6");
 }

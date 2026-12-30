@@ -23,7 +23,8 @@
  *
  * Contents. ComputeTasks and AnchorReceipts are read with the SDK's pure helpers
  * (`computeTasksInBlock`, `computeTaskId`, `receiptsInBlock`,
- * `verifyReceiptSignature`). The SDK's network client is never used.
+ * `verifyReceiptSignature`). The SDK's network client is not used here; only
+ * `getTransactionLocation` in `lib/rpc.ts` uses it, over that file's transport.
  */
 
 import {

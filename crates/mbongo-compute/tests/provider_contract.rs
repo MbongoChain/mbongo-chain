@@ -21,6 +21,7 @@ use mbongo_compute::job::{
     encode_execution_spec, job_spec_digest, JobError, JobProfile, JobSource, MeteringSink,
     RuntimeAdapter, RuntimeIdentity, UntrustedMetering,
 };
+use mbongo_compute::provider::access::Consumers;
 use mbongo_compute::provider::auth::{sign_request, SignedRequest, HEADER_RECIPIENT};
 use mbongo_compute::provider::client::{
     run_job, JobClientError, JobReport, ProviderClient, WaitPolicy,
@@ -109,6 +110,7 @@ fn runner_config(dir: &Path) -> RunnerConfig {
         ],
         pass_env: vec!["SystemRoot".to_owned()],
         work_dir: dir.join("work"),
+        model_socket: None,
     }
 }
 
@@ -322,7 +324,12 @@ async fn start(seed: u8, chain: FakeChain) -> Stack {
             metering: Arc::clone(&metering) as Arc<dyn MeteringSink>,
         },
         Arc::new(durable),
-        ProviderConfig::default(),
+        ProviderConfig {
+            consumers: Consumers::accounts(
+                &[[0xAA; 32], [0xCC; 32]].map(|seed| LocalKey::from_seed(&seed).address()),
+            ),
+            ..ProviderConfig::default()
+        },
     )
     .await
     .unwrap();
@@ -602,7 +609,7 @@ fn no_workload_is_compiled_into_the_provider_or_job_modules() {
             files += 1;
         }
     }
-    assert_eq!(files, 17);
+    assert_eq!(files, 19);
 }
 
 /// `required` is proven or refused. It is never a warning, and the mode is
@@ -653,6 +660,15 @@ fn isolation_is_stated_and_refused_when_it_cannot_be_proven() {
 
     config["isolation"]["network"] = json!("denied");
     let err = start(&config);
+    assert!(err.contains("missing field `consumers_file`"), "{err}");
+
+    let consumers = dir.join("consumers.json");
+    config["consumers_file"] = json!(consumers);
+    let err = start(&config);
+    assert!(err.contains("consumers:"), "{err}");
+
+    std::fs::write(&consumers, r#"{"consumers":[]}"#).unwrap();
+    let err = start(&config);
     let expected = if cfg!(target_os = "linux") {
         [
             "ISOLATION_REFUSED=CGROUP_UNAVAILABLE",
@@ -679,6 +695,9 @@ fn a_root_runner_is_refused_before_anything_else() {
         work_dir: dir.join("work"),
         denied_paths: Vec::new(),
         network_denied: true,
+        model_sockets: Vec::new(),
+        model_uid: None,
+        expected_paths: Vec::new(),
     })
     .unwrap_err();
     let expected: &[&str] = if cfg!(target_os = "linux") {

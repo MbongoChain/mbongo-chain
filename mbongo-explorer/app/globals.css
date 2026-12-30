@@ -574,6 +574,29 @@ button:focus-visible,
   max-width: 420px;
 }
 
+.lookup-form-hash {
+  max-width: 620px;
+}
+
+.lookup-form + .lookup-form {
+  border-top: 1px solid var(--border);
+  margin-top: 24px;
+  padding-top: 24px;
+}
+
+.lookup-form h3,
+.lookup-result h3 {
+  font-size: 15px;
+}
+
+.lookup-result {
+  margin-bottom: 24px;
+}
+
+.lookup-result.info-card > * + * {
+  margin-top: 8px;
+}
+
 .lookup-form label {
   font-size: 13px;
   color: var(--text-muted);

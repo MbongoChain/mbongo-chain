@@ -15,11 +15,13 @@ use mbongo_core::{
     Transaction, TransactionPayload, TransactionType, COMPUTE_TASK_VERSION,
     MAX_EXECUTION_SPEC_BYTES, MAX_TRANSACTION_NONCE,
 };
-use mbongo_network::rpc::{BackendError, ChainInfo, RpcBackend, SubmitFailure};
+use mbongo_network::rpc::{
+    BackendError, ChainInfo, LocationError, RpcBackend, SubmitFailure, TransactionLocation,
+};
 use mbongo_network::BlockBroadcaster;
 use mbongo_storage::{BatchOp, ChainIdentity, Durability, Storage, StorageError};
 use mbongo_verification::{verify_receipt_signature, ReceiptError, ReceiptIndex, RECEIPT_VERSION};
-use parity_scale_codec::{Decode, Encode};
+use parity_scale_codec::{Compact, Decode, Encode};
 use tokio::sync::RwLock;
 
 use crate::mempool::{Eviction, EvictionReason, Mempool, MempoolConfig, MempoolError};
@@ -554,7 +556,8 @@ impl<S: Storage> NodeBackend<S> {
     /// 6. Rule (w): `state_root` equals the root computed from the parent's
     ///    and from what the block changes (RFC 0006 §4, §5).
     ///
-    /// On success the block, its transactions, and all account updates are
+    /// On success the block, its transactions, the location of each applied
+    /// transaction (RFC 0007 §3), and all account updates are
     /// committed atomically: synced on an authority node, buffered on any
     /// other (RFC 0006 §3). On any failure, including a `state_root`
     /// mismatch, nothing is written.
@@ -700,8 +703,17 @@ impl<S: Storage> NodeBackend<S> {
         // block is held to every rule: the first transaction that fails
         // rejects the whole block, and none is skipped for failing.
         let mut view = BlockView::new(self)?;
+        // RFC 0007 §3 write rule: one location per transaction this block
+        // applies, at its height and its position in the body, taken from
+        // this execution result. A skipped transaction gains none: its
+        // applied location is already stored. Production's selection view
+        // never writes, so it emits none.
+        let mut locations = Vec::new();
         for (i, tx) in block.body.transactions.iter().enumerate() {
             let executed = view.execute(i, tx)?;
+            if let Executed::Applied(effect) = &executed {
+                locations.push(tx_location_op(effect.tx_hash, block.header.height, i)?);
+            }
             view.commit(executed);
         }
 
@@ -716,6 +728,10 @@ impl<S: Storage> NodeBackend<S> {
         }
 
         let mut ops = view.into_ops(!block.body.transactions.is_empty());
+        // In the block's one batch, with its transactions and sequences: a
+        // block is never visible without its locations, nor a location
+        // without its block (RFC 0007 §3, atomicity).
+        ops.extend(locations);
 
         let block_hash = compute_block_hash(block);
         ops.push(BatchOp::PutBlock(block_hash, block.clone()));
@@ -1407,6 +1423,25 @@ pub enum ApplyBlockError {
     /// Storage error.
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+/// The location entry of the transaction applied at `position` in the body
+/// of the block at `height` (RFC 0007 §3). The canonical hash is the one its
+/// execution already computed; nothing is hashed again.
+///
+/// # Errors
+///
+/// A position that does not fit in `u32` fails the batch, and the block is
+/// not committed. This guard is node-local, not a validity rule: no block
+/// below about 661 GB reaches it (RFC 0007 §3).
+fn tx_location_op(tx_hash: Hash, height: u64, position: usize) -> Result<BatchOp, ApplyBlockError> {
+    let position = u32::try_from(position).map_err(|_| {
+        ApplyBlockError::Storage(format!(
+            "transaction position {position} does not fit the transaction location index; \
+             the block is not committed"
+        ))
+    })?;
+    Ok(BatchOp::PutTxLocation(tx_hash, height, position))
 }
 
 /// Computes a deterministic blake3 hash over the SCALE-encoded transaction.
@@ -2111,6 +2146,13 @@ impl<S: Storage + Send + Sync + 'static> RpcBackend for NodeBackend<S> {
     ) -> impl std::future::Future<Output = Result<ChainInfo, BackendError>> + Send {
         std::future::ready(self.chain_info())
     }
+
+    fn get_transaction_location(
+        &self,
+        hash: Hash,
+    ) -> impl std::future::Future<Output = Result<TransactionLocation, LocationError>> + Send {
+        std::future::ready(self.locate_transaction(&hash))
+    }
 }
 
 impl<S: Storage> NodeBackend<S> {
@@ -2140,6 +2182,89 @@ impl<S: Storage> NodeBackend<S> {
             authorities: vec![bound.authority],
         })
     }
+
+    /// Where `hash` was applied, for `get_transaction_location`: the nine
+    /// steps of RFC 0007 §4.2, in order. The only path from `tx_locations` to
+    /// anything outside this process (§4.2, *Exposure*).
+    ///
+    /// The reads are separate, and need no snapshot: the batch that wrote the
+    /// location wrote its block, and neither is ever changed (§4.3). They do
+    /// not take the writer, so a lookup never delays a commit.
+    fn locate_transaction(&self, hash: &Hash) -> Result<TransactionLocation, LocationError> {
+        use LocationError::IndexInconsistent;
+        // 1. The chain this node is bound to.
+        let chain_id = self.chain.get().ok_or(LocationError::NotReady)?.chain_id;
+        // 2. The location. This read decides between UNKNOWN and the rest.
+        let Some((height, position)) =
+            self.storage.get_tx_location(hash).map_err(|e| failed_lookup_read(&e))?
+        else {
+            return Ok(TransactionLocation::Unknown { chain_id });
+        };
+        // 3. It is not above the tip.
+        let latest = self.storage.get_latest_height().map_err(|e| failed_lookup_read(&e))?;
+        if height > latest {
+            return Err(IndexInconsistent);
+        }
+        // 4. The height index names a block there.
+        let stored = self
+            .storage
+            .get_stored_block(height)
+            .map_err(|e| failed_lookup_read(&e))?
+            .ok_or(IndexInconsistent)?;
+        // 5. That block is stored, and its exact bytes hash to that name.
+        let bytes = stored.bytes.ok_or(IndexInconsistent)?;
+        if *blake3::hash(&bytes).as_bytes() != stored.hash.0 {
+            return Err(IndexInconsistent);
+        }
+        // 6 and 7. Its header, and its body up to the position.
+        let tx = stored_transaction_at(&bytes, height, position)?;
+        // 8. The transaction there is the one asked for.
+        if compute_tx_hash(&tx) != *hash {
+            return Err(IndexInconsistent);
+        }
+        // 9.
+        Ok(TransactionLocation::Included {
+            chain_id,
+            block_height: height,
+            block_hash: stored.hash,
+            position,
+        })
+    }
+}
+
+/// What a failed read of a lookup means to its client (RFC 0007 §4.2, *Read
+/// outcomes*): a malformed value and a store that cannot be read stay apart,
+/// and neither is ever an absent location.
+fn failed_lookup_read(error: &StorageError) -> LocationError {
+    match error {
+        StorageError::Database => LocationError::StorageUnavailable,
+        StorageError::Serialization | StorageError::Schema(_) => LocationError::IndexCorrupt,
+    }
+}
+
+/// The transaction at `position` of the stored block `bytes`, whose header must
+/// say `height` (RFC 0007 §4.2, steps 6 and 7). Nothing after that transaction
+/// is decoded.
+fn stored_transaction_at(
+    bytes: &[u8],
+    height: u64,
+    position: u32,
+) -> Result<Transaction, LocationError> {
+    let mut input = bytes;
+    let header = BlockHeader::decode(&mut input).map_err(|_| LocationError::IndexCorrupt)?;
+    if header.height != height {
+        return Err(LocationError::IndexInconsistent);
+    }
+    // The body is its transactions, one after the other, after their count.
+    let Compact(count) =
+        Compact::<u32>::decode(&mut input).map_err(|_| LocationError::IndexCorrupt)?;
+    if position >= count {
+        return Err(LocationError::IndexInconsistent);
+    }
+    for _ in 0..position {
+        Transaction::decode(&mut input).map_err(|_| LocationError::IndexCorrupt)?;
+    }
+    Transaction::decode(&mut input).map_err(|_| LocationError::IndexCorrupt)
 }
 
 // ── ApiBackend ──────────────────────────────────────────────────────────
@@ -8176,3 +8301,13 @@ mod admission_pause_tests {
         assert!(backend.mempool.read().await.contains_hash(&hash));
     }
 }
+
+/// EXP-4B1: the transaction location index (RFC 0007 §3).
+#[cfg(test)]
+#[path = "backend_tx_location_tests.rs"]
+mod tx_location_tests;
+
+/// EXP-4B2: `get_transaction_location` (RFC 0007 §4.2, §5).
+#[cfg(test)]
+#[path = "backend_tx_lookup_tests.rs"]
+mod tx_lookup_tests;

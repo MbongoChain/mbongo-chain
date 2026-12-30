@@ -8,8 +8,10 @@
  */
 
 import type { ChainIdentityStatus } from "./chain";
+import { ExplorerConfigError } from "./config";
 import { parseHeight } from "./height";
 import { RpcError } from "./rpc";
+import type { TransactionLookup } from "./transactions";
 
 // ── Network identity ─────────────────────────────────────────────────────
 
@@ -121,7 +123,19 @@ export function compareProducer(height: bigint, producer: string, identity: Chai
 
 // ── Failures ─────────────────────────────────────────────────────────────
 
-export type FailureState = "BUSY" | "NODE_UNAVAILABLE" | "MALFORMED" | "DATA_UNAVAILABLE" | "UNEXPECTED";
+export type FailureState =
+  | "BUSY"
+  | "NODE_UNAVAILABLE"
+  | "MALFORMED"
+  | "DATA_UNAVAILABLE"
+  | "UNEXPECTED"
+  // Lookup by hash only.
+  | "INDEX_INCONSISTENT"
+  | "INDEX_CORRUPT"
+  | "NOT_READY"
+  | "STORAGE_UNAVAILABLE"
+  | "LOOKUP_UNSUPPORTED"
+  | "MISCONFIGURED";
 
 export interface FailureView {
   state: FailureState;
@@ -163,10 +177,93 @@ export function describeFailure(err: unknown): FailureView {
   }
 }
 
-/** Server log line for a failure: the method, kind and code, never a message or URL. */
+/**
+ * A failed lookup by hash. The reasons the node can give (RFC 0007 §5.4) each
+ * have their own text, and all of them say that the transaction is not thereby
+ * unknown. Every other failure reads as anywhere else.
+ */
+export function describeLookupFailure(err: unknown): FailureView {
+  if (err instanceof ExplorerConfigError) {
+    return {
+      state: "MISCONFIGURED",
+      title: "Configuration error",
+      message: `The Explorer's ${CONFIG_SETTING[err.variable] ?? "network"} setting is malformed, so the node's network cannot be checked and nothing was looked up.`,
+    };
+  }
+  if (err instanceof RpcError && err.method === "get_transaction_location" && err.kind === "rpc-error") {
+    switch (err.reason) {
+      case "INDEX_INCONSISTENT":
+        return {
+          state: "INDEX_INCONSISTENT",
+          title: "The node reports inconsistent data",
+          message:
+            "The node found a contradiction in its own stored records while looking up this transaction, so it gives no location. This does not mean the transaction is unknown. The node's operator has to repair its data.",
+        };
+      case "INDEX_CORRUPT":
+        return {
+          state: "INDEX_CORRUPT",
+          title: "The node reports damaged data",
+          message:
+            "The node could not decode one of its own stored records while looking up this transaction, so it gives no location. This does not mean the transaction is unknown. The node's operator has to repair its data.",
+        };
+      case "STORAGE_UNAVAILABLE":
+        return {
+          state: "STORAGE_UNAVAILABLE",
+          title: "The node could not read its storage",
+          message: "The lookup did not complete, so it is not known whether this node holds the transaction. Try again later.",
+        };
+      case "NOT_READY":
+        return {
+          state: "NOT_READY",
+          title: "Node not ready",
+          message: "The node is not attached to a chain yet, so it cannot look up a transaction. Try again later.",
+        };
+      case undefined:
+        if (err.code === -32601) {
+          return {
+            state: "LOOKUP_UNSUPPORTED",
+            title: "Lookup by hash not supported by this node",
+            message: "This node does not serve lookup by transaction hash. A transaction can still be opened by its block height and position.",
+          };
+        }
+    }
+  }
+  return describeFailure(err);
+}
+
+/** The text for a lookup that gives no location, though the node answered. */
+export function describeLookupOutcome(status: Exclude<TransactionLookup["status"], "INCLUDED">): { title: string; message: string } {
+  switch (status) {
+    case "UNKNOWN":
+      return {
+        title: "Transaction not known to this node",
+        message:
+          "This node has no record of a block that contains this transaction. The transaction may still be pending, may have been refused, may be in a block this node has not received yet, or may never have existed.",
+      };
+    case "OTHER_NETWORK":
+      return {
+        title: "The node is on another network",
+        message: "The node answered for a different chain from the configured network, so its answer is not shown.",
+      };
+    case "CONTRADICTED":
+      return {
+        title: "The node's answers do not agree",
+        message:
+          "The node gave a location for this transaction, but the block it serves there does not match it, so the location is not shown. This does not mean the transaction is unknown. Try again in a moment.",
+      };
+    case "NOT_VERIFIED":
+      return {
+        title: "Location not verified",
+        message:
+          "The node gave a location for this transaction, but the Explorer could not check it against the block, so the location is not shown. This does not mean the transaction is unknown.",
+      };
+  }
+}
+
+/** Server log line for a failure: the method, kind, code and reason, never a message or URL. */
 export function failureLogLine(err: unknown): string {
   return err instanceof RpcError
-    ? `explorer: ${err.method} ${err.kind}${err.code === undefined ? "" : ` ${err.code}`}`
+    ? `explorer: ${err.method} ${err.kind}${err.code === undefined ? "" : ` ${err.code}`}${err.reason === undefined ? "" : ` ${err.reason}`}`
     : "explorer: unexpected failure";
 }
 
