@@ -69,8 +69,10 @@ the SDK's libraries. The published vectors above are the check on that.
 | `transaction/anchor-receipt-v2` | Transaction layout: Lock v0.4 section 2, RFC 0002. Signed bytes: RFC 0006 section 2 | Transactions, signatures, hashes, the two wrongly signed cases, the JSON form |
 | `transaction/nonce-boundary-v2` | The same layout. State transition: RFC 0006 section 6 | Transactions, signatures, the four wrong signatures, the outcome and accounts of 7 cases |
 | `signature/ed25519-strict-v2` | Strict definition: RFC 0006 section 3 | Messages, verdicts, the first requirement not met |
+| `signature/ed25519-strict-receipt-block-v1` | The same definition, for the forms the other two files hold for transactions only | Messages, verdicts, the first requirement not met, whether the equation holds, the `apply_block` outcome |
 | `block/block-signature-v1` | Header, block and signing hash: RFC 0006 section 3. Rules (t), (u), (v): section 5 | Genesis blocks, encodings, signing and block hashes, verdicts, `apply_block` outcomes, honest signatures |
 | `state/state-root-v1` | `state_root` and entries: RFC 0006 section 4. Execution: section 6 | Which transactions apply, every entry, its encoding, every root, the production block |
+| `state/repeated-transactions-v1` | Copies of a transaction: RFC 0006 section 6. Refusal of a stored task or receipt: Lock v0.4 section 5 | The outcome of 7 blocks of copies, on the chain of `state-root-v1` |
 | `rpc/compute-task-rpc-v3` | JSON form: `rpc_v0.3` sections 1 and 4. Producer fields: RFC 0006 sections 3 and 7 | The bytes behind each JSON object, signatures, hashes, `transactions_root`, header, producer signature |
 | `rpc/transaction-location-v1` | RFC 0007 and `rpc_v0.4` | Block hash and length, each answer, the 22 malformed requests |
 | `rpc/chain-info-rpc-v1` | RFC 0006 section 7. Byte encoding: `rpc_v0.3` section 1 | `chain_id`, genesis hash, authority, the 23 malformed results |
@@ -81,21 +83,38 @@ exceptions. The `other_chain_id` of a file is compared with that of
 `compute-task-rpc-v3` is compared with the one of `anchor-binding-v2`, which has
 its own derivation.
 
+## `transactions_root`: an adopted rule, first read from the code
+
+```text
+transactions_root = BLAKE3( len(t1) || t1 || … || len(tn) || tn )
+```
+
+Each `t` is the whole SCALE encoding of a transaction, signature included, in
+body order. Each `len` is its length in bytes, as a `u32` little-endian.
+
+- **The normative decision.** The maintainer adopted this rule on 2026-12-30 for
+  the future protocol lock v0.5:
+  [decision K10](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8215858380).
+  Its text is section 3.1 of the draft lock, `docs/specs/PROTOCOL_LOCK_v0.5.md`,
+  in that pull request. It takes effect with that lock. Until then Lock v0.4 is
+  the current one, and no document in force states the exact layout.
+- **What the vectors show.** This derivation finds the committed
+  `transactions_root` of `compute-task-rpc-v3`, and, through the block hash, the
+  value in `transaction-location-v1`. That shows the vectors, the implementation
+  and the rule agree. It does not make the rule normative: the decision does. It
+  is not a second source either, because both this derivation and the adopted
+  text were written from `compute_transactions_root`, in
+  `crates/mbongo-core/src/primitives.rs`.
+
+For a block without transactions, the value is the BLAKE3 hash of the empty
+string. A vector with only empty blocks therefore does not test the layout.
+
 ## Rules that only the code defines
 
 For these, the derivation shows that the vectors and the implementation agree.
 It is **not** a second normative source, because the rule itself was read from
 the code or from the vectors.
 
-- **`transactions_root`.** The hash is BLAKE3 over each transaction in order,
-  its encoded length as a `u32` little-endian, then its encoding. This layout
-  was read from `compute_transactions_root` in
-  `crates/mbongo-core/src/primitives.rs`. RFC 0006 section 1 says only "as
-  computed today", and Lock v0.2 section 2 calls it a "Merkle commitment", which
-  it is not. `docs/transaction_structure.md`, which has no authority, mentions
-  length prefixes but not their width. It concerns `compute-task-rpc-v3` and,
-  through the block hash, `transaction-location-v1`. For an empty block, it is
-  the hash of the empty string in either reading.
 - **The `Account` fields.** RFC 0006 section 4 uses `SCALE(Account)` and does
   not list its fields. Their order and widths, address, balance as `u128`, nonce
   as `u64`, come from `crates/mbongo-core/src/account.rs`. It concerns

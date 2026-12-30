@@ -75,6 +75,31 @@ The valid receipt case reproduces the executor signature already pinned in
 | `crates/mbongo-node/src/backend.rs` tests | `apply_block` and admission follow the verdicts |
 | `sdk/typescript/test/strict-signature.test.mjs` | every case through the SDK's strict verifier, and the receipt cases through `verifyReceiptSignature` |
 
+## The forms for receipts and blocks
+
+`ed25519-strict-receipt-block-v1.json` completes `ed25519-strict-v2.json` and
+`../block/block-signature-v1.json`. RFC 0006 *Testing* asks for each strict form
+for blocks, transactions and receipts, and three were held for transactions
+only.
+
+| Case | Checked by the strict verifier | On a node |
+|---|---|---|
+| `receipt-key-non-canonical` | refused | rule (c) refuses the transaction first, because the executor is its sender |
+| `receipt-r-non-canonical` | refused | refused by rule (h) |
+| `block-key-non-canonical` | refused | rule (t) refuses the block first, and no genesis file can name the key |
+
+In each case the equation without the cofactor holds. The point is still of
+order 1, so these cases do not separate the two requirements either, as said
+above.
+
+| Consumer | Checks |
+|---|---|
+| `crates/mbongo-verification/tests/strict_receipt_signatures.rs` | the receipt cases through `verify_receipt_signature` |
+| `crates/mbongo-node/src/backend.rs` tests | every receipt case of both files through `apply_block` and admission |
+| `crates/mbongo-node/src/backend_block_tests.rs` | the block case through `verify_producer_signature`, `apply_block` and the genesis file |
+| `sdk/typescript/test/strict-signature.test.mjs` | the three cases through the SDK's strict verifier, and the receipts through `verifyReceiptSignature` |
+| `../derivation` | every value |
+
 ## Key material
 
 Every seed is TEST ONLY and public:

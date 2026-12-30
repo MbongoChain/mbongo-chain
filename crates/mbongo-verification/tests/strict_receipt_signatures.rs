@@ -1,5 +1,6 @@
 //! Receipt cases of the shared strict Ed25519 vectors
-//! (`test-vectors/signature/ed25519-strict-v2.json`), through
+//! (`test-vectors/signature/ed25519-strict-v2.json`, completed by
+//! `ed25519-strict-receipt-block-v1.json`), through
 //! `verify_receipt_signature`, the rule (h) check. Every valid receipt of
 //! `test-vectors/receipt/receipt-v1.json` must also stay valid.
 
@@ -8,6 +9,8 @@ use mbongo_verification::receipt::{verify_receipt_signature, Receipt};
 use serde_json::Value;
 
 const STRICT_FIXTURE: &str = include_str!("../../../test-vectors/signature/ed25519-strict-v2.json");
+const STRICT_COMPLEMENT: &str =
+    include_str!("../../../test-vectors/signature/ed25519-strict-receipt-block-v1.json");
 const RECEIPT_FIXTURE: &str = include_str!("../../../test-vectors/receipt/receipt-v1.json");
 
 fn fixture(raw: &str) -> Value {
@@ -56,7 +59,17 @@ fn receipt_vector(rx: &Value, name: &str) -> Receipt {
 
 #[test]
 fn receipt_cases_have_the_strict_verdict() {
-    let v = fixture(STRICT_FIXTURE);
+    assert_eq!(receipt_cases(STRICT_FIXTURE), 5, "expected 5 receipt cases");
+    assert_eq!(
+        receipt_cases(STRICT_COMPLEMENT),
+        2,
+        "a non-canonical key, a non-canonical R"
+    );
+}
+
+/// Checks every receipt case of one file, and returns how many there are.
+fn receipt_cases(strict: &str) -> usize {
+    let v = fixture(strict);
     let rx = fixture(RECEIPT_FIXTURE);
     let mut seen = 0;
     for c in v["cases"].as_array().unwrap().iter().filter(|c| c["kind"] == "receipt") {
@@ -83,7 +96,7 @@ fn receipt_cases_have_the_strict_verdict() {
             c["rule"]
         );
     }
-    assert_eq!(seen, 5, "expected 5 receipt cases");
+    seen
 }
 
 #[test]

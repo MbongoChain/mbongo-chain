@@ -24,6 +24,7 @@ import {
   chainId,
   changesBytes,
   compact,
+  equationHolds,
   genesisBlock,
   headerBytes,
   integer,
@@ -644,6 +645,70 @@ function strictV2(check, doc, context) {
   }
 }
 
+/** What a node holding only the genesis `g` does with an empty block of header `h`. */
+const blockOutcome = (g, h, rule) =>
+  // The order of RFC 0006 section 5: height, parent, transactions_root, (t), (u), (v).
+  h.height !== "1" ? "BadHeight"
+  : h.parent_hash !== hex(g.hash) ? "BadParent"
+  : h.transactions_root !== hex(transactionsRoot([])) ? "TransactionsRootMismatch"
+  : h.producer !== g.authority ? "UnauthorizedProducer"
+  : rule !== "valid" ? "InvalidBlockSignature"
+  : BigInt(h.timestamp) < BigInt(g.timestamp) ? "InvalidTimestamp"
+  : h.state_root !== hex(stateRoot(g.root, changesBytes([]))) ? "StateRootMismatch"
+  : "accepted";
+const readHeader = (h) =>
+  headerBytes({
+    parent_hash: unhex(h.parent_hash, 32),
+    state_root: unhex(h.state_root, 32),
+    transactions_root: unhex(h.transactions_root, 32),
+    timestamp: h.timestamp,
+    height: h.height,
+    producer: unhex(h.producer, 32),
+  });
+
+/**
+ * The forms ed25519-strict-v2 holds for transactions only. In each case the
+ * equation holds, so the encoding or the order is what refuses the signature.
+ */
+function strictReceiptBlockV1(check, doc, context) {
+  check("fixture_version", 1, doc.fixture_version);
+  check("cases", ["receipt-key-non-canonical", "receipt-r-non-canonical", "block-key-non-canonical"].join(), doc.cases.map((c) => c.name).join());
+  for (const c of doc.cases) {
+    let signer;
+    let message;
+    if (c.kind === "receipt") {
+      signer = unhex(c.receipt.executor, 32);
+      const receipt = readReceipt(named(context.vectors("receipt/receipt-v1").valid, c.receipt.receipt_vector).receipt);
+      message = blake3(receiptSigningPayload({ ...receipt, executor: signer }));
+    } else if (c.kind === "block") {
+      const g = genesisBlock(context.devGenesisFile);
+      signer = unhex(c.header.producer, 32);
+      message = blockSigningHash(g.chain, readHeader(c.header));
+      check(`${c.name} chain_id`, g.chain, c.chain_id);
+      check(`${c.name} apply_block`, blockOutcome(g, c.header, c.rule), c.apply_block);
+    } else throw new Refused(`unknown kind ${c.kind}`);
+    const signature = unhex(c.signature, 64);
+    const rule = strictRule(signer, message, signature);
+    check(
+      c.name,
+      {
+        public_key: signer,
+        message,
+        rule,
+        expected: rule === "valid" ? "valid" : "invalid",
+        equation_without_cofactor_holds: equationHolds(signer, message, signature),
+      },
+      {
+        public_key: c.public_key,
+        message: c.message,
+        rule: c.rule,
+        expected: c.expected,
+        equation_without_cofactor_holds: c.equation_without_cofactor_holds,
+      },
+    );
+  }
+}
+
 function blockSignatureV1(check, doc, context) {
   check("fixture_version", 1, doc.fixture_version);
   check("domain", domain(DOMAIN.block), doc.domain);
@@ -675,28 +740,11 @@ function blockSignatureV1(check, doc, context) {
   for (const c of doc.cases) {
     const g = member(chains, c.chain);
     const h = c.header;
-    const header = headerBytes({
-      parent_hash: unhex(h.parent_hash, 32),
-      state_root: unhex(h.state_root, 32),
-      transactions_root: unhex(h.transactions_root, 32),
-      timestamp: h.timestamp,
-      height: h.height,
-      producer: unhex(h.producer, 32),
-    });
+    const header = readHeader(h);
     const signature = unhex(c.producer_signature, 64);
     const message = blockSigningHash(g.chain, header);
     const encoding = blockBytes(header, [], signature);
     const rule = strictRule(unhex(h.producer, 32), message, signature);
-    // The order of RFC 0006 section 5: height, parent, transactions_root, (t), (u), (v).
-    const outcome =
-      h.height !== "1" ? "BadHeight"
-      : h.parent_hash !== hex(g.hash) ? "BadParent"
-      : h.transactions_root !== hex(transactionsRoot([])) ? "TransactionsRootMismatch"
-      : h.producer !== g.authority ? "UnauthorizedProducer"
-      : rule !== "valid" ? "InvalidBlockSignature"
-      : BigInt(h.timestamp) < BigInt(g.timestamp) ? "InvalidTimestamp"
-      : h.state_root !== hex(stateRoot(g.root, changesBytes([]))) ? "StateRootMismatch"
-      : "accepted";
     check(
       c.name,
       {
@@ -706,7 +754,7 @@ function blockSignatureV1(check, doc, context) {
         block_hash: blake3(encoding),
         rule,
         expected: rule === "valid" ? "valid" : "invalid",
-        apply_block: outcome,
+        apply_block: blockOutcome(g, h, rule),
       },
       {
         header_encoding: c.header_encoding,
@@ -729,17 +777,14 @@ function blockSignatureV1(check, doc, context) {
   check("outcomes the cases reach", [...new Set(doc.cases.map((c) => c.apply_block))].sort(), [...doc.apply_block_outcomes].sort());
 }
 
-function stateRootV1(check, doc, context) {
-  check("fixture_version", 1, doc.fixture_version);
-  check("domain", domain(DOMAIN.state), doc.domain);
+/** The keys, tasks, receipt and transactions of the chain of state-root-v1. */
+function stateInputs(check, doc, context) {
   const address = {};
   for (const name of ["authority", "alice", "bob", "carol", "big", "submitter", "executor"]) {
     const k = member(doc.test_keys, name);
     address[name] = hex(publicKey(unhex(k.ed25519_seed, 32)));
     check(`key ${name}`, address[name], k.public_key);
   }
-  const nameOf = (a) => Object.keys(address).find((n) => address[n] === a) ?? `no name for ${a}`;
-
   // The task and receipt bytes come from their own files' inputs.
   const t = tasks(context);
   for (const name of ["canonical", "empty-spec"]) {
@@ -750,6 +795,27 @@ function stateRootV1(check, doc, context) {
   const body = receiptSigningPayload(readReceipt(bound.receipt));
   const receipt = { task_id: unhex(bound.receipt.task_id, 32), encoding: cat(body, sign(t.executorSeed, blake3(body))) };
   check("receipt", receipt, { task_id: doc.receipt.task_id, encoding: doc.receipt.encoding });
+
+  const readTransaction = (x) => {
+    const base = { id: x.id, sender: member(address, x.sender), amount: x.amount, nonce: x.nonce };
+    if (x.type === "Transfer" || x.type === "Stake") return { ...base, receiver: member(address, x.receiver) };
+    // Rules (b) and (l): these types move nothing.
+    check(`${x.id} amount and receiver`, { amount: "0", receiver: null }, { amount: x.amount, receiver: x.receiver });
+    if (x.type === "ComputeTask") {
+      const task = named(t.list, x.task);
+      return { ...base, receiver: null, entry: { kind: "01", key: hex(task.id), value: task.bytes } };
+    }
+    if (x.type === "AnchorReceipt") return { ...base, receiver: null, entry: { kind: "02", key: hex(receipt.task_id), value: receipt.encoding } };
+    throw new Refused(`unknown type ${x.type}`);
+  };
+  return { address, readTransaction };
+}
+
+function stateRootV1(check, doc, context) {
+  check("fixture_version", 1, doc.fixture_version);
+  check("domain", domain(DOMAIN.state), doc.domain);
+  const { address, readTransaction } = stateInputs(check, doc, context);
+  const nameOf = (a) => Object.keys(address).find((n) => address[n] === a) ?? `no name for ${a}`;
 
   const g = genesisBlock(Buffer.from(doc.genesis.file, "utf8"));
   check("the file names the test authority", g.authority, address.authority);
@@ -764,18 +830,6 @@ function stateRootV1(check, doc, context) {
     without(doc.genesis, "file", "note"),
   );
 
-  const readTransaction = (x) => {
-    const base = { id: x.id, sender: member(address, x.sender), amount: x.amount, nonce: x.nonce };
-    if (x.type === "Transfer" || x.type === "Stake") return { ...base, receiver: member(address, x.receiver) };
-    // Rules (b) and (l): these types move nothing.
-    check(`${x.id} amount and receiver`, { amount: "0", receiver: null }, { amount: x.amount, receiver: x.receiver });
-    if (x.type === "ComputeTask") {
-      const task = named(t.list, x.task);
-      return { ...base, receiver: null, entry: { kind: "01", key: hex(task.id), value: task.bytes } };
-    }
-    if (x.type === "AnchorReceipt") return { ...base, receiver: null, entry: { kind: "02", key: hex(receipt.task_id), value: receipt.encoding } };
-    throw new Refused(`unknown type ${x.type}`);
-  };
   const listed = (changes) =>
     changes.map((c) => ({
       kind: c.kind,
@@ -825,6 +879,54 @@ function stateRootV1(check, doc, context) {
   check("production changes_encoding", changesBytes(changes), p.changes_encoding);
   check("production parent_state_root", root, p.parent_state_root);
   check("production state_root", stateRoot(root, changesBytes(changes)), p.state_root);
+}
+
+/**
+ * Exact copies of the transactions of state-root-v1 other than a Transfer, in
+ * one block proposed after its block `after_block`.
+ */
+function repeatedTransactionsV1(check, doc, context) {
+  check("fixture_version", 1, doc.fixture_version);
+  check("chain", "state/state-root-v1", doc.chain);
+  const chainDoc = context.vectors(doc.chain);
+  const inputs = stateInputs(check, chainDoc, context);
+  const g = genesisBlock(Buffer.from(chainDoc.genesis.file, "utf8"));
+  const read = new Map();
+  for (const b of chainDoc.blocks) for (const x of b.transactions) if (!read.has(x.id)) read.set(x.id, { type: x.type, entry: inputs.readTransaction(x) });
+  const entryOf = (id) => {
+    if (!read.has(id)) throw new Refused(`unknown transaction ${id}`);
+    return read.get(id).entry;
+  };
+
+  /** The state and the root after block `height` of the chain. */
+  const at = (height) => {
+    if (!Number.isInteger(height) || height < 0 || height > chainDoc.blocks.length) throw new Refused(`no block ${height}`);
+    let state = new State(new Map(g.allocations.map((a) => [a.address, { balance: BigInt(a.amount), nonce: 0n }])));
+    let root = g.root;
+    for (const b of chainDoc.blocks.slice(0, height)) {
+      const view = state.view();
+      const entries = b.transactions.map((x) => entryOf(x.id));
+      if (entries.some((t) => ![null, "skipped"].includes(view.apply(t)))) throw new Refused(`block ${b.height} does not apply`);
+      root = stateRoot(root, changesBytes(view.changes()));
+      state = view.commit(entries);
+    }
+    return { state, root };
+  };
+
+  check("cases count", doc.cases.length, 7);
+  for (const c of doc.cases) {
+    const { state, root } = at(c.after_block);
+    check(`${c.name} type`, read.get(c.transactions.at(-1))?.type ?? null, c.type);
+    const view = state.view();
+    const results = c.transactions.map((id) => view.apply(entryOf(id)));
+    // A block fails at its first failing transaction, and then writes nothing.
+    const index = results.findIndex((r) => r !== null && r !== "skipped");
+    const outcome =
+      index === -1
+        ? { outcome: "applied", skipped: results.filter((r) => r === "skipped").length, state_root: stateRoot(root, changesBytes(view.changes())) }
+        : { outcome: "rejected", error: results[index], index };
+    check(c.name, { parent_state_root: root, ...outcome }, without(c, "name", "type", "after_block", "transactions", "note"));
+  }
 }
 
 function computeTaskRpcV3(check, doc, context) {
@@ -968,8 +1070,10 @@ export const DERIVED = [
   { name: "transaction/anchor-receipt-v2", comparisons: 49, family: anchorReceiptV2 },
   { name: "transaction/nonce-boundary-v2", comparisons: 290, family: nonceBoundaryV2 },
   { name: "signature/ed25519-strict-v2", comparisons: 117, family: strictV2 },
+  { name: "signature/ed25519-strict-receipt-block-v1", comparisons: 19, family: strictReceiptBlockV1 },
   { name: "block/block-signature-v1", comparisons: 208, family: blockSignatureV1 },
   { name: "state/state-root-v1", comparisons: 238, family: stateRootV1 },
+  { name: "state/repeated-transactions-v1", comparisons: 57, family: repeatedTransactionsV1 },
   { name: "rpc/compute-task-rpc-v3", comparisons: 48, family: computeTaskRpcV3 },
   { name: "rpc/transaction-location-v1", comparisons: 88, family: transactionLocationV1 },
   { name: "rpc/chain-info-rpc-v1", comparisons: 42, family: chainInfoRpcV1 },
@@ -1048,6 +1152,8 @@ export const NOT_COMPARED = {
       [/^\.cases\[\]\.signature$|^\.malformed_lengths\[\]\.(public_key|message|signature)$/, REFUSED],
     ],
   },
+  "signature/ed25519-strict-receipt-block-v1": { listed: 8, patterns: [TEXT] },
+  "state/repeated-transactions-v1": { listed: 23, patterns: [TEXT, LABEL] },
   "block/block-signature-v1": { listed: 68, patterns: [TEXT, LABEL, [/\.genesis_file_source$/, "where the file comes from"]] },
   "state/state-root-v1": {
     listed: 53,

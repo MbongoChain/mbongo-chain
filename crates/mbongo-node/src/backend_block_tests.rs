@@ -153,6 +153,58 @@ fn the_vector_blocks_get_the_files_outcomes_and_a_refusal_writes_nothing() {
     assert_eq!(seen, expected);
 }
 
+/// The one strict form `block-signature-v1.json` does not hold: a
+/// non-canonical producer key. `verify_producer_signature`, the check of rule
+/// (u), refuses it. `apply_block` refuses the block at rule (t), before the
+/// key is used, and no genesis file can make such a key the authority.
+#[test]
+fn a_non_canonical_producer_key_is_refused() {
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/signature/ed25519-strict-receipt-block-v1.json"
+    ))
+    .expect("valid JSON");
+    assert_eq!(v["fixture_version"].as_u64(), Some(1));
+    let cases: Vec<&Value> =
+        v["cases"].as_array().unwrap().iter().filter(|c| c["kind"] == "block").collect();
+    assert_eq!(cases.len(), 1);
+    let (c, h) = (cases[0], &cases[0]["header"]);
+    let bytes = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
+    let key = |v: &Value| <[u8; 32]>::try_from(bytes(v)).unwrap();
+    let block = Block {
+        header: BlockHeader {
+            parent_hash: Hash(key(&h["parent_hash"])),
+            state_root: Hash(key(&h["state_root"])),
+            transactions_root: Hash(key(&h["transactions_root"])),
+            timestamp: h["timestamp"].as_str().unwrap().parse().unwrap(),
+            height: h["height"].as_str().unwrap().parse().unwrap(),
+            producer: Address(key(&h["producer"])),
+        },
+        body: BlockBody::default(),
+        producer_signature: bytes(&c["signature"]).try_into().unwrap(),
+    };
+    assert_eq!(
+        block.header.signing_hash(&dev_chain()).to_vec(),
+        bytes(&c["message"])
+    );
+    assert!(!block.verify_producer_signature(&dev_chain()));
+
+    let node = NodeBackend::new(InMemoryStorage::new(), false);
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    let before = snapshot(&node, &[], &[]);
+    let result = node.apply_block(&block);
+    assert_eq!(outcome(&result), c["apply_block"].as_str().unwrap());
+    assert_eq!(snapshot(&node, &[], &[]), before);
+
+    let file = include_str!("../../mbongo-core/genesis/dev.json");
+    let authority = hex::encode(Genesis::dev().authority().0);
+    assert_eq!(file.matches(&authority).count(), 1);
+    let named = file.replace(&authority, h["producer"].as_str().unwrap());
+    assert!(matches!(
+        Genesis::from_file_bytes(named.as_bytes()),
+        Err(mbongo_core::GenesisError::Authority)
+    ));
+}
+
 #[test]
 fn the_error_values_name_what_was_refused() {
     let v = vectors();

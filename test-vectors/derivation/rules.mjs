@@ -90,6 +90,23 @@ function decodePoint(bytes) {
   return { point, canonical: Buffer.from(point.toBytes()).equals(bytes) };
 }
 
+const challenge = (rBytes, key, message) =>
+  littleEndian(crypto.createHash("sha512").update(cat(rBytes, key, message)).digest()) % L;
+const times = (point, k) => (k === 0n ? Point.ZERO : point.multiplyUnsafe(k));
+
+/**
+ * Whether the equation without the cofactor holds, whatever the encodings and
+ * the orders of the key and of R. When it does and the verdict is "invalid",
+ * an encoding or an order is what refuses the signature.
+ */
+export function equationHolds(key, message, signature) {
+  const rBytes = signature.subarray(0, 32);
+  const [A, R] = [decodePoint(key), decodePoint(rBytes)];
+  if (A === null || R === null) return false;
+  const left = times(Point.BASE, littleEndian(signature.subarray(32)) % L);
+  return left.equals(R.point.add(times(A.point, challenge(rBytes, key, message))));
+}
+
 /**
  * The first requirement of the strict definition that a signature does not
  * meet, or "valid". The library's own `verify` is not used: it checks the
@@ -110,9 +127,8 @@ export const strictRule = memo((key, message, signature) => {
   const [A, R] = points;
   if (A.isSmallOrder()) return "key-small-order";
   if (R.isSmallOrder()) return "r-small-order";
-  const k = littleEndian(crypto.createHash("sha512").update(cat(rBytes, key, message)).digest()) % L;
-  const left = s === 0n ? Point.ZERO : Point.BASE.multiplyUnsafe(s);
-  const right = k === 0n ? R : R.add(A.multiplyUnsafe(k));
+  const left = times(Point.BASE, s);
+  const right = R.add(times(A, challenge(rBytes, key, message)));
   if (left.equals(right)) return "valid";
   return left.subtract(right).clearCofactor().equals(Point.ZERO) ? "cofactored-equation-only" : "wrong-message";
 });
@@ -231,10 +247,10 @@ export const blockBytes = (header, transactions, signature) =>
 export const blockSigningHash = (chain, header) => blake3(cat(DOMAIN.block, chain, header));
 
 /**
- * CODE-ONLY RULE. The exact layout, a u32 little-endian length before each
- * encoded transaction, is stated by no RFC and no lock. It is read from
- * `compute_transactions_root` in crates/mbongo-core/src/primitives.rs. See
- * README.md, "Rules that only the code defines".
+ * A u32 little-endian length before each encoded transaction. The rule was
+ * read from `compute_transactions_root` in crates/mbongo-core/src/primitives.rs,
+ * and is since adopted for the future protocol lock v0.5. See README.md,
+ * "`transactions_root`: an adopted rule, first read from the code".
  */
 export const transactionsRoot = (transactions) =>
   blake3(cat(...transactions.flatMap((t) => [uint(t.length, 4), t])));
@@ -265,6 +281,12 @@ export function genesisBlock(file) {
 }
 
 /**
+ * What a stored transaction that is not skipped is refused with, by the kind of
+ * its entry. RFC 0006 section 6 says "by its existing rule": Lock v0.4 section 5.
+ */
+const STORED_REFUSAL = { "01": "TaskAlreadyRegistered", "02": "TaskIdAlreadyAnchored" };
+
+/**
  * Accounts, with the state transition of RFC 0006 section 6 and the entries
  * of section 4. Transactions are identified by any string `id`.
  */
@@ -289,7 +311,7 @@ export class State {
       /** null when applied, "skipped", or the error. A failure changes nothing. */
       apply: (tx) => {
         const plainTransfer = tx.receiver !== null;
-        if (plainTransfer && this.stored.has(tx.id)) return "skipped";
+        if (this.stored.has(tx.id)) return plainTransfer ? "skipped" : STORED_REFUSAL[tx.entry.kind];
         const error = advance(tx);
         if (error !== null) return error;
         const sender = accounts.get(tx.sender);
