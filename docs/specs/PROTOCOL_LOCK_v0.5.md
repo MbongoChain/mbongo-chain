@@ -14,9 +14,9 @@
 
 ## A. Conditions before this can become a lock
 
-**State on 2026-12-30: not ready to lock.** K7 to K10 are open, K3 lacks one confirmation, and K6 has gaps. K7 and K8
-need commits that do not exist yet, so the commit to lock is a later one than `54e1a737`. The evidence of K6 has to be
-taken again on it.
+**State on 2026-12-30: not ready to lock.** K7, K8 and K9 are open, K3 lacks one confirmation, and K6 has gaps. K7 and K8
+need commits that are not on `dev` yet, so the commit to lock is a later one than `54e1a737` and is not known. The
+evidence of K6 and K7 has to be taken on it: what exists today is a rehearsal.
 
 | # | Condition | Required by | State | Evidence, and the commit it is about |
 |---|---|---|---|---|
@@ -25,20 +25,29 @@ taken again on it.
 | K3 | Activation of schema 5 confirmed: does an external schema-4 database have to be preserved? | RFC 0007 §6, *Activation condition* | **Partly** | Answered for `mbongo-private-1`: it stays on schema 4, on its own branch (section 6). **Missing:** the owner's written confirmation that no other external schema-4 database must be kept |
 | K4 | RPC version of the location lookup chosen | RFC 0007 Q1 | **Met** | `rpc_v0.4`, 2026-12-29. Method: #371, `3c0d46ca`. SDK and Explorer: #372, `54e1a737`. One real node: EXP-4B4, below |
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
-| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `54e1a737`, with the gaps below. No evidence exists for the commit to lock |
-| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | See *K7* below. `state-root-v1` has no TypeScript consumer |
+| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `54e1a737`, with gaps. No evidence exists for the commit to lock. See *K6* below |
+| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | Tools and a rehearsal exist in #373, a draft that is not merged. No evidence exists for the commit to lock. See *K7* below |
 | K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | See *K8* below. The node still announces `PROTOCOL_LOCK_v0.4` and `rpc_v0.3` |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
-| K10 | The rule for `transactions_root` decided | Maintainer | **Open** | Text proposed in section 3.1. Evidence and decision: [section F](#f-decision-to-submit-transactions_root) |
+| K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
-### K6: what `54e1a737` shows
+### K6: obtained, and still to produce
 
-CI run [52678720799](https://github.com/MbongoChain/mbongo-chain/actions/runs/52678720799) (push, first attempt): 13 jobs
+| | Obtained, on `54e1a737` | To produce, on the exact commit to lock |
+|---|---|---|
+| Items of *Testing* | Push run 52678720799, with the gaps listed below | The same jobs, on a push to `dev`: Devnet Convergence does not run on a pull request |
+| The two gaps of the tests | Known, not decided | Accepted in writing, or closed by new cases that pass there |
+| Location lookup on a real node | EXP-4B4, one node | Not an item of *Testing*. The maintainer decides whether to repeat it |
+
+Nothing in the middle column counts for another commit, even if the code it tests did not change.
+
+**Detail of what was obtained.** CI run
+[52678720799](https://github.com/MbongoChain/mbongo-chain/actions/runs/52678720799) (push, first attempt): 13 jobs
 succeeded, including Devnet Convergence, the compute vertical, and the replay harness, which goes through `apply_block`.
 The live SEV-SNP job was **skipped**. Each item of *Testing* was matched by hand to named tests that ran there.
 
 Three items are narrower in the tests than in the RFC:
-- **`state_root` is not shared with the TypeScript SDK.** This is K7.
+- **`state_root` is not shared with the TypeScript SDK** on `dev`. This is K7, and #373 adds the test.
 - **Copies of a transaction, "for each transaction type […] with a vector".** The vectors hold copies of a `Transfer` only.
   Rust tests, with no vector, cover a stored copy of the three other types. No test was found for an exact second copy of
   those types in one block. For `ComputeTask` and `AnchorReceipt`, the tests repeat the `task_id` under the next nonce.
@@ -51,19 +60,30 @@ The maintainer may accept the last two as they are, in writing, or ask for the m
 `54e1a737`) checked `get_transaction_location`, the SDK and the Explorer against one node on schema 5, with a restart. It
 says nothing about several nodes, a machine crash, `mbongo-private-1`, or the other items of RFC 0006.
 
-### K7: what is established
+### K7: obtained, and still to produce
 
-- **Recorded derivation.** Each vector's file or README says how it was derived without the Rust crates or the SDK. Those
-  scripts are not in the repository, except the test that derives `transaction-location-v1`.
-- **Checked again on 2026-12-30.** A throwaway script, with its own BLAKE3, strict Ed25519 and SCALE, and OpenSSL for
-  signatures, recomputed the hashes, signatures, verdicts and state roots of the 13 files of section 11 and of
-  `ed25519-strict-v1`, as they are at `54e1a737`: 651 comparisons, no mismatch. A changed digit was detected in each file.
-  The script is not in the repository, so this cannot be repeated from it, and it does not replace the derivation at the
-  commit to lock. Its rule for `transactions_root` comes from the code, since no RFC or lock states the format of the
-  length (section F). It does not cover the refusal reasons of malformed genesis files, nor the `state_transition` cases
-  of `nonce-boundary-v2`.
-- **Consumers.** Rust and TypeScript tests both read every file of section 11 except `state-root-v1`, which only Rust
-  reads.
+| | Obtained | To produce, on the exact commit to lock |
+|---|---|---|
+| Independent derivation, in the repository | On `4d2fe6ce` (#373, **not merged**): 13 files, 1,491 comparisons, no mismatch, on Node 20.19.0 and 24 | #373 or its equivalent merged, then `node derive.mjs --self-test` in CI, with the same 13 files |
+| `state-root-v1` read in TypeScript | On `4d2fe6ce` only: a test recomputes its 11 roots | The test passes there |
+| The 12 other files read in Rust and TypeScript | On `54e1a737` | The same tests pass there |
+| `state-root-v1` read in Rust | On `54e1a737` and `4d2fe6ce` | The same tests pass there |
+| Blobs of section 11 | Read at `54e1a737`. #373 changes none | Read again, and compared with section 11 |
+
+The evidence on `4d2fe6ce` is in run
+[52698033896](https://github.com/MbongoChain/mbongo-chain/actions/runs/52698033896): its Rust Checks and both TypeScript
+SDK jobs succeeded. The run as a whole **failed**, in the Forwarding job (criteria A4 and A1, #374 for A4), which does not
+read the vectors.
+
+Limits of what was obtained:
+- **An earlier check, 2026-12-30.** A throwaway script with its own BLAKE3, strict Ed25519 and SCALE recomputed the 13
+  files and `ed25519-strict-v1` at `54e1a737`: 651 comparisons, no mismatch. It is not in the repository, so it cannot be
+  repeated from it.
+- **Rules read from the code or the vectors.** The README of the derivation in #373 lists them. For these, it shows
+  agreement, not a second source. `transactions_root` was one of them. It now has a written rule (section 3.1), but that
+  text was itself written from the code.
+- **Shared libraries.** The derivation of #373 uses the same `@noble` packages as the SDK.
+- **Review.** Only its author has reviewed it.
 
 ### K8: what remains
 
@@ -92,7 +112,7 @@ Everything frozen at v0.4 stays frozen unless a section below restates it.
 | P2P identifiers carry the version and the network | P2P | 8 |
 | `rpc_v0.4` | RPC | 9 |
 
-**Not changed:** how `transactions_root` is computed (section 3.1 proposes to correct how the locks describe it); the
+**Not changed:** how `transactions_root` is computed (section 3.1 corrects how the earlier locks describe it); the
 `Transaction` field order and hash; `TransactionType` and `TransactionPayload` indexes; `ComputeTask`,
 its encoding and `task_id`; `Receipt`, its encoding, hash and signed bytes; rules (a) to (s) and their order;
 `MAX_EXECUTION_SPEC_BYTES` (1,024); the receipt metadata bound (4,096); P2P message shapes, framing (16 MiB) and
@@ -131,7 +151,10 @@ Code: `BLOCK_SIGNING_DOMAIN` and `compute_transactions_root`, `primitives.rs`. V
 `test-vectors/block/block-signature-v1.json` (`8a33a29e`), and for a body that is not empty `compute-task-rpc-v3`
 (`81fdef50`).
 
-#### 3.1 `transactions_root` (PROPOSED: not adopted, see K10)
+#### 3.1 `transactions_root` (rule adopted on 2026-12-30)
+
+The maintainer adopted the text quoted here as the normative rule for v0.5 ([section F](#f-decision-transactions_root)).
+It takes effect with this lock. Until then v0.4 stays the current lock.
 
 > `transactions_root` is the 32-byte BLAKE3 hash of the concatenation, for each transaction of the body, of the length
 > of its encoding and then the encoding itself:
@@ -151,6 +174,20 @@ Code: `BLOCK_SIGNING_DOMAIN` and `compute_transactions_root`, `primitives.rs`. V
 >
 > It is **not a Merkle root**. It gives no proof that a transaction is in a block: checking it takes every transaction of
 > the body. This text replaces the line "Transactions root" of PROTOCOL_LOCK_v0.2 §2, which v0.3 and v0.4 carried forward.
+
+**Earlier wording, for external implementations.** Lock v0.2 §2 says "Transactions root: `BLAKE3` Merkle commitment over
+SCALE-encoded transactions". Do not implement that line: no tagged version of the node computes a Merkle root here. The
+earlier locks are kept unchanged, as records.
+
+**Checking an implementation.** Use `block` in
+[`test-vectors/rpc/compute-task-rpc-v3.json`](../../test-vectors/rpc/compute-task-rpc-v3.json) (`81fdef50`):
+
+1. Encode the three transactions of `object.body.transactions`, in order. They take 154, 284 and 348 bytes, and their
+   BLAKE3 hashes are `expected.transaction_hashes`.
+2. Apply the rule. The result is `expected.transactions_root`:
+   `1dd596dd16bd7b318f59c86d5b0072f722f158263a17a6fa7318c16d734ab30d`.
+3. For an empty body, compare with the value in the text above. That case alone does not show that the order or the length
+   is right.
 
 ### 4. Signature verification
 
@@ -276,9 +313,17 @@ eight characters of the Git blob at `54e1a737`.
 This document introduces no cryptography. It records Ed25519 and BLAKE3 as the code uses them. What ties the formats to
 one signature scheme, and what replacing it would take, is in sections 2 and 3 of the foundations document.
 
-## F. Decision to submit: `transactions_root`
+## F. Decision: `transactions_root`
 
-The locks and the code do not describe the same thing. The code has never computed a Merkle root here.
+**Adopted on 2026-12-30 by the maintainer:** section 3.1, as it stands at `11a39df29c636d1fc4a87557d5d01009ccb2738f`, is the
+normative rule for `transactions_root` in protocol v0.5
+([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8215858380)).
+- **No separate RFC.** The maintainer accepts to proceed in #336, because this corrects the documents and writes down what
+  the code already does.
+- **Scope.** `transactions_root` only. Gate G4 (K9) stays open, and this document stays a draft.
+
+The rest of this section is the evidence the decision was taken on. Earlier locks and the code do not describe the same
+thing: the code has never computed a Merkle root here.
 
 ### What the texts say
 
@@ -336,7 +381,7 @@ and is not a second normative source. For an empty body, see `block-signature-v1
 | Where it is | A field of the header | In no field of its own block. The next block holds it as `parent_hash` |
 | In this vector | `1dd596dd…` | `ff9e2462…` (`transaction-location-v1.json`) |
 | Lock v0.2 §2 | "Merkle commitment" | `BLAKE3(SCALE_encode(header))` |
-| Settled by | **Nothing yet: this decision** | RFC 0006 §3: "`compute_block_hash` keeps hashing the SCALE of the whole block" |
+| Settled by | This decision, 2026-12-30 | RFC 0006 §3: "`compute_block_hash` keeps hashing the SCALE of the whole block" |
 
 The block hash covers the header, so it covers `transactions_root` too. Settling one did not settle the other.
 
@@ -358,16 +403,12 @@ The block hash covers the header, so it covers `transactions_root` too. Settling
 This search says nothing about programs outside the repository. One that read lock v0.2 literally and computed a Merkle
 root would already disagree with every tagged version of the node.
 
-### Effect of each choice
+### The choices that were put to the maintainer
 
-- **Adopt the text.** No node, vector, SDK or chain changes. The inputs of BLAKE3 stay as they are, so this draft reads
-  [`RFC_PROCESS.md`](../RFC_PROCESS.md) as asking for no new RFC. Adopting the text confirms that reading. A later version
-  that needs membership proofs would need its own RFC.
+- **Adopt the text (chosen).** No node, vector, SDK or chain changes, and the inputs of BLAKE3 stay as they are. A later
+  version that needs membership proofs would need its own RFC ([`RFC_PROCESS.md`](../RFC_PROCESS.md)).
 - **Make the code follow the line of lock v0.2 instead.** That changes headers, so producer signatures, block hashes and
   vectors, and makes existing chains invalid. It needs an RFC, which would also have to define the tree, since lock v0.2
   does not.
 
-No incompatibility was found that has to be handled first. The draft recommends adopting the text.
-
-**Decision for the maintainer: adopt the text of section 3.1 as the rule for `transactions_root` in v0.5?**
-State: **open**. Until it is recorded here, section 3.1 is a proposal and K10 is not met.
+No incompatibility was found that had to be handled first.
