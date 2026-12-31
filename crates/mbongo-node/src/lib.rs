@@ -6,3 +6,4 @@
 //! carrying its own copy.
 
 pub mod convergence;
+pub mod version;
