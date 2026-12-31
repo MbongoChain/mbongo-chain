@@ -325,6 +325,22 @@ async fn nothing_is_sent_to_a_target_of_another_network() {
         ("no chain id", result(&json!({})), SubmitFailure::Misrouted),
         ("an error", error("no", None), SubmitFailure::Misrouted),
         (
+            "an error of another class",
+            error("no", Some(json!({"kind": "rejected"}))),
+            SubmitFailure::Misrouted,
+        ),
+        // The two refusals of a forward listener's access control.
+        (
+            "a node that is not accepted",
+            error("no", Some(json!({"kind": "not_authorized"}))),
+            SubmitFailure::NotAuthorized,
+        ),
+        (
+            "no place left for the connection",
+            error("no", Some(json!({"kind": "producer_error"}))),
+            SubmitFailure::NotDelivered,
+        ),
+        (
             "not a node",
             http("200 OK", "", "hello"),
             SubmitFailure::Misrouted,
@@ -332,13 +348,25 @@ async fn nothing_is_sent_to_a_target_of_another_network() {
         ("no answer", Reply::Close, SubmitFailure::NotDelivered),
         ("a late answer", Reply::Hang, SubmitFailure::NotDelivered),
     ];
-    assert_eq!(cases.len(), 6, "cases stated before they run");
+    assert_eq!(cases.len(), 9, "cases stated before they run");
     for (name, chain, expected) in cases {
         let target = target(chain, result(&json!("unused"))).await;
         let (kind, message) = within(LIMIT, failure(&forwarder(&target.url, 500))).await;
         assert_eq!(kind, expected, "{name}: {message}");
         assert_eq!(target.counts(), (1, 0), "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_forward_that_gets_no_connection_in_time_is_not_delivered() {
+    // Every connection of the route is in use until the deadline.
+    let target = target(dev_chain(), result(&json!("unused"))).await;
+    let mut forwarder = forwarder(&target.url, 300);
+    forwarder.connections = Some(tokio::sync::Semaphore::new(0));
+    let (kind, message) = within(LIMIT, failure(&forwarder)).await;
+    assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+    assert!(message.contains("no connection free"), "{message}");
+    assert_eq!(target.counts(), (0, 0));
 }
 
 #[tokio::test]

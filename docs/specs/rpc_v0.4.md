@@ -7,9 +7,8 @@
 | | |
 |---|---|
 | **Status** | DRAFT (2026-12-31) |
-| **Authority** | [RFC 0006 §7](../rfcs/0006-chain-identity-authenticated-blocks.md) for sections 3 to 5. [RFC 0007](../rfcs/0007-transaction-location-index.md) §4 and §5, as amended by 0007-A1, for section 1. The maintainer's decision of 2026-12-31 for the values of section 4.1 |
+| **Authority** | [RFC 0006 §7](../rfcs/0006-chain-identity-authenticated-blocks.md) for sections 3 to 5. [RFC 0007](../rfcs/0007-transaction-location-index.md) §4 and §5, as amended by 0007-A1, for section 1. The maintainer's two decisions of 2026-12-31 for sections 4.1 and 4.3 |
 | **Version** | The maintainer selected `rpc_v0.4` for `get_transaction_location` on 2026-12-29 (RFC 0007 §5.1 and Q1, first row: this contract was not final) |
-| **Open point** | Whether the `data.kind` that `get_chain_info` can get on the forward listener is contract (section 4.3, difference 2) |
 
 Everything in `rpc_v0.3` holds unless this page restates it: one `/rpc` endpoint, JSON-RPC 2.0, the byte encodings, the
 error codes, and `-32601` for any other method. Error messages are informative, and not contract.
@@ -140,7 +139,7 @@ wider exposure. They do not exist yet, and the two new methods do not change tha
 | Params | None. Any `params` is ignored |
 | Result | An object with exactly three keys: `chain_id`, `genesis_hash` and `authorities` |
 | Values | Each is `0x` and 64 lowercase hex characters. `authorities` holds exactly one |
-| Errors | `-32603` if the node cannot answer |
+| Errors | `-32603` if the node cannot answer, with no `data`. On a producer's forward listener, a node that is refused gets a `-32603` with `data.kind` (section 4.3) |
 
 **A client takes `chain_id` from its own configuration,** and uses this method only to compare. An endpoint must not
 choose the network a user signs for. Vector: `test-vectors/rpc/chain-info-rpc-v1.json`.
@@ -157,8 +156,8 @@ where.
 ### 4.1 The ten values of `error.data.kind`
 
 **Contract.** The maintainer adopted these ten values on 2026-12-31 ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8263167918)): their spelling and their meaning.
-The text of `error.message` is informative. The conditions below were read in the code of `dev` at `e763c79f`. **The table
-is not frozen:** section 4.3 lists the differences found, and one question is open.
+The text of `error.message` is informative. The conditions below were read in the code of `dev` at `e763c79f`. The table is
+complete, and takes effect with the lock.
 
 "The node" is the one the client called. "Admitted" is about this submission, and says nothing of an earlier one.
 
@@ -169,62 +168,86 @@ is not frozen:** section 4.3 lists the differences found, and one question is op
 | `not_delivered` | The node is not the producer, and did not send the transaction. It has 32 forwards in flight, its own storage failed, it could not get a connection to the producer, or the network check made before sending got no answer or `producer_error` | No. Not sent |
 | `outcome_unknown` | The transaction was sent, or may have been. Then the connection was lost, the deadline passed, or the answer was cut off | **Unknown** |
 | `rejected` | The producer refused it: signature, nonce, balance, a receipt or task rule, 64 pending from one sender, or a full mempool. The refusal can be temporary. A follower also gives this value for a producer's error that has no `kind` | No |
-| `already_included` | This exact transaction, an `AnchorReceipt` or a `ComputeTask`, is in a block, as the producer's store or the node's own shows. A transaction with no payload gives its hash instead | **It is in a block** |
+| `already_included` | This exact transaction, an `AnchorReceipt` or a `ComputeTask`, is in a block. The node that establishes it found it in its own store: the producer, or a follower that has the block. A transaction with no payload gives its hash instead | **It is in a block** |
 | `producer_error` | The producer failed before admitting it: its storage failed, or its forward listener had no place left for the connection | No |
 | `misrouted` | The target did not show that it is the producer of this network. Asked for `get_chain_info`, it gave another `chain_id`, none, an error other than `not_authorized` or `producer_error`, or something that is not a JSON-RPC answer. Or it is not the producer, and received a forwarded transaction | No |
 | `bad_response` | The transaction was sent, and the answer proves nothing: a redirect, more than 64 KiB, not a JSON-RPC answer to this request, another hash, or a `kind` that a producer does not give | **Unknown** |
-| `not_authorized` | The producer's forward listener does not accept the node: its certificate is not on the list or no longer is, it expired on an open connection, or the list cannot be read | No |
+| `not_authorized` | The producer's forward listener does not accept the node (section 4.3) | No |
 
 A producer gives `rejected`, `already_included` and `producer_error`. Its forward listener adds `not_authorized`. A
 follower passes these on, and `misrouted`.
+
+**`already_included` through a follower that is behind.** A follower whose own store does not have the block yet sends the
+transaction, and passes on the producer's answer. The producer's store is then the one that shows the inclusion, and the
+follower can still answer `UNKNOWN` to `get_transaction_location`.
 
 ### 4.2 When the field is present
 
 - **Present:** in every `-32603` of `submit_transaction`, alone or in a batch. `data` is then `{"kind": "…"}`, with one of
   the ten values.
 - **Absent:** with a result, and with every other code. Missing or undecodable parameters are `-32602`, with no `data`.
-- **On the producer's forward listener,** authorization is checked before the parameters are read. A node that is not
-  accepted gets `not_authorized`, even with bad parameters.
+- **On the producer's forward listener,** the node is accepted or refused before its parameters are read. A node that is
+  refused gets the answer of section 4.3, even with bad parameters.
 - **No answer at all** carries no field. The listener closes a connection whose request takes too long, and does not say
   that it failed. The follower then reports `outcome_unknown`.
 
-### 4.3 Checked against `dev`, and the differences found
+### 4.3 The access control of the forward listener
 
-The ten values are those of `SubmitFailure::as_str` (`crates/mbongo-network/src/rpc.rs`), with the same spelling. These
-tests passed on `e3fe0758`, whose code is that of `e763c79f`
-([run 52922939987](https://github.com/MbongoChain/mbongo-chain/actions/runs/52922939987)). "Real nodes" are
-`tests/tx_forwarding.rs` and `tests/forward_netns.rs`, which read `error.data.kind` in the JSON answer.
+**Contract, on this listener only.** The maintainer approved it on 2026-12-31 ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8264549968)).
+A producer opens this listener to its followers, over mutual TLS. It decides whether it accepts the node before it reads
+the method. So a follower that calls **`get_chain_info`** there can get these two refusals, as with `submit_transaction`.
+Each is a `-32603` whose `data` is `{"kind": "…"}`:
 
-| `kind` | Condition tested in `crates/mbongo-node/src` | Real nodes |
+| `kind` | Condition in the code | What a follower does when its network check gets it |
 |---|---|---|
-| `no_route` | `with_no_route_a_valid_transaction_is_refused_and_not_kept` | Yes |
-| `invalid` | `what_is_wrong_on_its_face_is_refused_without_a_request` (12 cases) | Yes |
-| `not_delivered` | `no_listener_is_not_delivered`, `forwards_beyond_the_limit_are_refused_at_once`, `a_storage_failure_is_not_a_refusal`, `nothing_is_sent_to_a_target_of_another_network` | Yes |
-| `outcome_unknown` | `a_lost_answer_is_an_unknown_outcome_and_is_never_retried` | Yes |
-| `rejected` | `a_producer_admits_a_forwarded_transaction_as_any_other`, `the_producers_class_and_message_are_passed_on` | Yes |
-| `already_included` | `a_transaction_already_in_a_block_is_answered_without_a_request`, `a_resend_that_waits_for_its_own_block_is_told_that_it_is_included` | Yes |
-| `producer_error` | `a_storage_failure_is_not_a_refusal`, `established_places_are_bounded_per_follower_and_in_all` | No |
-| `misrouted` | `nothing_is_sent_to_a_target_of_another_network`, `a_forwarded_transaction_stops_at_a_node_that_is_not_the_producer` | Yes |
-| `bad_response` | `an_answer_that_proves_nothing_is_a_bad_response` (11 cases), `the_producers_class_and_message_are_passed_on` | No |
-| `not_authorized` | `a_trusted_certificate_that_is_not_listed_is_not_authorized`, `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next`, `the_list_is_read_for_each_connection` | Yes |
+| `not_authorized` | The certificate passed the handshake, and one of these holds: it is not on the producer's list; the list cannot be read, or was not read in time; the certificate's dates are no longer valid. The first two are checked when the node connects. All are checked when its request is complete, and while the producer works on it | Refuses the client's submission with `not_authorized`. The transaction was not sent |
+| `producer_error` | The node is on the list, and had no place when it connected: its certificate, or all followers together, already held as many connections as the listener allows | Refuses the client's submission with `not_delivered`. The transaction was not sent |
 
-**Differences between this draft and the code:**
-1. **Corrected here: `already_included`.** This section said that `-32603` means the node could establish neither admission
-   nor inclusion. With `already_included`, the node did establish that the transaction is in a block.
-2. **Open: `get_chain_info` on the forward listener.** This page said that no other method sets `data.kind`. The listener
-   refuses a node before it reads the method, so `get_chain_info` can also get `not_authorized` or `producer_error` there.
-   A follower relies on it for its network check. The decision covers `submit_transaction` only, so the maintainer still
-   has to say whether this case is contract. The ordinary endpoint is not concerned.
-3. **Wording elsewhere: `already_included`.** Section 3 of the
-   [S3 design](../architecture/S3_TRANSACTION_SERVICE_DESIGN.md) and a comment in the code say that the *producer* holds the
-   transaction. A follower also answers from its own store, without asking the producer. This table decides.
+**What this does not cover:**
+- **Any other error of `get_chain_info`** has no `data`, on this listener too. A follower reads it as `misrouted`.
+- **The ordinary endpoint** has no access control: `get_chain_info` never sets `data` there.
+- **A connection closed with no JSON-RPC answer** carries no field: a certificate that fails the handshake, too many
+  connections not yet accepted, or an open connection of a node that was withdrawn.
+- **The limits themselves** (today 8 connections for a certificate, 80 in all, a list trusted for 1 s) are the producer's
+  policy, not contract.
 
-**Read in the code, with no test that asserts it:**
-- the absence of `data` in a `-32602` of `submit_transaction`: the tests check the code only;
-- `not_delivered` when the network check gets `producer_error`.
+For `submit_transaction`, `producer_error` keeps the wider meaning of section 4.1: it also covers a storage failure.
 
-The test that pins each spelling in a JSON answer (`a_failed_submission_keeps_its_code_and_names_its_class`) lists nine
-values. `not_authorized` is missing from it, and is read in a JSON answer by the tests on real nodes only.
+### 4.4 What is tested, and what was only read
+
+"Tested" names tests that CI runs on every pull request. The run for a given commit is in the pull request that carries it.
+"Read" is what no test asserts: it was established by reading the code. The ten values are those of
+`SubmitFailure::as_str` (`crates/mbongo-network/src/rpc.rs`), with the same spelling.
+
+**The conditions of each value,** in `crates/mbongo-node/src`:
+
+| `kind` | Tested | Read only |
+|---|---|---|
+| `no_route` | `with_no_route_a_valid_transaction_is_refused_and_not_kept` | |
+| `invalid` | `what_is_wrong_on_its_face_is_refused_without_a_request` (12 faults, with and without a route), `a_producer_answers_rejected_for_each_refusal` (the same 12) | |
+| `not_delivered` | `no_listener_is_not_delivered`, `forwards_beyond_the_limit_are_refused_at_once`, `a_forward_that_gets_no_connection_in_time_is_not_delivered`, `a_storage_failure_is_not_a_refusal`, `nothing_is_sent_to_a_target_of_another_network` | |
+| `outcome_unknown` | `a_lost_answer_is_an_unknown_outcome_and_is_never_retried` | |
+| `rejected` | `a_producer_answers_rejected_for_each_refusal`, `the_producers_class_and_message_are_passed_on` | The class of the task and receipt rules that depend on state, except an unregistered task. They take the same path |
+| `already_included` | `a_transaction_already_in_a_block_is_answered_without_a_request` (a follower's store and the producer's), `a_resend_that_waits_for_its_own_block_is_told_that_it_is_included`, `the_producers_class_and_message_are_passed_on` | |
+| `producer_error` | `a_storage_failure_is_not_a_refusal`, `established_places_are_bounded_per_follower_and_in_all` | Storage failures other than on the lookup of the transaction itself |
+| `misrouted` | `nothing_is_sent_to_a_target_of_another_network`, `a_forwarded_transaction_stops_at_a_node_that_is_not_the_producer` | A redirect or an answer over 64 KiB to the network check |
+| `bad_response` | `an_answer_that_proves_nothing_is_a_bad_response` (11 cases), `the_producers_class_and_message_are_passed_on` | |
+| `not_authorized` | `a_trusted_certificate_that_is_not_listed_is_not_authorized`, `the_list_is_read_for_each_connection`, `a_list_not_read_in_time_accepts_no_one`, `a_certificate_that_expires_on_an_open_connection_is_refused_at_the_next`, `a_request_waiting_for_admission_is_stopped_by_a_withdrawal` | |
+
+Tests with real node processes (`tests/tx_forwarding.rs`, `tests/forward_netns.rs`) also read eight of the ten in a JSON
+answer. `producer_error` and `bad_response` have no such test.
+
+**The shape, and the forward listener.** Tests are in `crates/mbongo-network/tests/jsonrpc_tests.rs`, unless named otherwise:
+
+| Clause | Tested | Read only |
+|---|---|---|
+| The spelling of the ten values in a JSON answer, alone and in a batch | `a_failed_submission_keeps_its_code_and_names_its_class`, `a_batch_gives_each_submission_its_own_failure` | No other value can be written: the type has these ten |
+| `-32603` of `submit_transaction` always has a `kind` | The same two | One exception in the code: the fallback of a batch whose answer cannot be serialized has no `data`. Nothing known leads to it |
+| `-32602` of `submit_transaction` has no `data` | `a_submission_refused_for_its_params_carries_no_class` (5 requests, alone and in a batch) | |
+| No other method sets `data.kind` on the ordinary endpoint | `only_submissions_carry_a_class` (6 methods) | |
+| The access control answers before the method and the parameters are read, for both methods | `a_forward_listener_says_why_it_refuses_a_node_to_both_methods` | |
+| `get_chain_info` gets both refusals over real TLS, and a follower then sends no transaction | `a_network_check_gets_the_refusals_of_the_access_control`, in `crates/mbongo-node/src/forward_listener_tests.rs` | For `get_chain_info`, an unreadable or old list and an expired certificate: tested with `submit_transaction`, and the check does not know the method |
+| Any other error of `get_chain_info` has no `data` on this listener | `a_forward_listener_gives_an_accepted_node_a_class_for_submissions_only` | |
 
 ## 5. Shapes
 

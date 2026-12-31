@@ -1287,7 +1287,8 @@ fn submission(id: u64) -> Value {
     })
 }
 
-const FAILURES: [(SubmitFailure, &str); 9] = [
+/// Every value of `error.data.kind` (rpc_v0.4 §4.1).
+const FAILURES: [(SubmitFailure, &str); 10] = [
     (SubmitFailure::NoRoute, "no_route"),
     (SubmitFailure::Invalid, "invalid"),
     (SubmitFailure::NotDelivered, "not_delivered"),
@@ -1297,6 +1298,7 @@ const FAILURES: [(SubmitFailure, &str); 9] = [
     (SubmitFailure::ProducerError, "producer_error"),
     (SubmitFailure::Misrouted, "misrouted"),
     (SubmitFailure::BadResponse, "bad_response"),
+    (SubmitFailure::NotAuthorized, "not_authorized"),
 ];
 
 #[tokio::test]
@@ -1322,13 +1324,210 @@ async fn a_failed_submission_keeps_its_code_and_names_its_class() {
     assert_eq!(v["error"]["message"], json!("internal backend error: why"));
 }
 
+/// Fails every method with an error that names a class, or, if `silent`,
+/// never answers.
+#[derive(Clone)]
+struct FailingBackend {
+    silent: bool,
+}
+
+impl FailingBackend {
+    async fn fail<T>(&self) -> Result<T, BackendError> {
+        if self.silent {
+            std::future::pending::<()>().await;
+        }
+        Err(BackendError::submission(SubmitFailure::Invalid, "why"))
+    }
+}
+
+impl RpcBackend for FailingBackend {
+    async fn ping(&self) -> Result<&'static str, BackendError> {
+        self.fail().await
+    }
+
+    async fn get_block_height(&self) -> Result<u64, BackendError> {
+        self.fail().await
+    }
+
+    async fn submit_transaction(&self, _tx: Transaction) -> Result<String, BackendError> {
+        self.fail().await
+    }
+
+    async fn produce_block(&self) -> Result<String, BackendError> {
+        self.fail().await
+    }
+
+    async fn get_latest_block_hash(&self) -> Result<String, BackendError> {
+        self.fail().await
+    }
+
+    async fn get_block_by_height(&self, _height: u64) -> Result<Value, BackendError> {
+        self.fail().await
+    }
+
+    async fn get_chain_info(&self) -> Result<ChainInfo, BackendError> {
+        self.fail().await
+    }
+
+    async fn get_transaction_location(
+        &self,
+        _hash: Hash,
+    ) -> Result<TransactionLocation, LocationError> {
+        Err(LocationError::NotReady)
+    }
+}
+
 #[tokio::test]
 async fn only_submissions_carry_a_class() {
+    // On the ordinary endpoint. Each of these errors names a class, so one
+    // that got through would show.
+    let methods = [
+        ("ping", Value::Null),
+        ("get_block_height", Value::Null),
+        ("get_latest_block_hash", Value::Null),
+        ("get_block_by_height", json!({"height": 1})),
+        ("produce_block", Value::Null),
+        ("get_chain_info", Value::Null),
+    ];
+    assert_eq!(methods.len(), 6, "methods stated before they are called");
+    let failing = FailingBackend { silent: false };
+    for (method, params) in methods {
+        let body = json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
+        let (_, v) = post_rpc(failing.clone(), body).await;
+        assert_eq!(v["error"]["code"], json!(-32603), "{method}");
+        assert!(v["error"].get("data").is_none(), "{method}: {v}");
+    }
+    // The control: the same error, from a submission.
+    let (_, v) = post_rpc(failing, submission(1)).await;
+    assert_eq!(v["error"]["data"], json!({"kind": "invalid"}));
+}
+
+#[tokio::test]
+async fn a_submission_refused_for_its_params_carries_no_class() {
+    // rpc_v0.4 §4.2: `data` comes with -32603, and not with -32602.
+    let with = |params: Value| {
+        let mut body = submission(9);
+        body["params"] = params;
+        body
+    };
+    let mut absent = submission(9);
+    absent.as_object_mut().unwrap().remove("params");
+    let mut incomplete = signed_transaction_params();
+    incomplete.as_object_mut().unwrap().remove("nonce");
+    let requests = [
+        absent,
+        with(Value::Null),
+        with(json!("0x00")),
+        with(json!(["0x00"])),
+        with(incomplete),
+    ];
+    assert_eq!(requests.len(), 5, "requests stated before they are sent");
+
     let backend = RefusingBackend::default();
-    let body = json!({"jsonrpc": "2.0", "method": "get_block_height", "id": 1});
-    let (_, v) = post_rpc(backend, body).await;
-    assert_eq!(v["error"]["code"], json!(-32603));
-    assert!(v["error"].get("data").is_none());
+    let mut answers = Vec::new();
+    for body in &requests {
+        let (status, v) = post_rpc(backend.clone(), body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        answers.push(v);
+    }
+    let (_, batch) = post_rpc(backend.clone(), json!(requests)).await;
+    answers.extend(batch.as_array().unwrap().iter().cloned());
+    assert_eq!(answers.len(), 10, "each alone, then all in a batch");
+    for v in answers {
+        assert_eq!(v["error"]["code"], json!(-32602), "{v}");
+        assert!(v["error"].get("data").is_none(), "{v}");
+    }
+    assert!(backend.forwarded.lock().unwrap().is_empty());
+}
+
+/// One request to the listener a producer opens to its followers.
+async fn ask_listener<W, M>(
+    access: ForwardAccess<FailingBackend>,
+    listed: bool,
+    withdrawn: W,
+    body: &Value,
+) -> Value
+where
+    W: Fn() -> M + Clone + Send + Sync + 'static,
+    M: std::future::Future<Output = ()> + Send + 'static,
+{
+    let app = forward_router(
+        access,
+        move || async move { listed },
+        withdrawn,
+        std::time::Duration::from_secs(10),
+        std::sync::Arc::default(),
+        std::sync::Arc::default(),
+    );
+    let request = axum::http::Request::builder()
+        .uri("/rpc")
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a_forward_listener_says_why_it_refuses_a_node_to_both_methods() {
+    // rpc_v0.4 §4.3. The refusal comes before the method and its parameters
+    // are read, so `get_chain_info` gets it as `submit_transaction` does.
+    let never = std::future::pending::<()>;
+    let granted = |silent| ForwardAccess::Granted(FailingBackend { silent });
+    let chain_info = json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 7});
+    let mut bad_params = submission(7);
+    bad_params["params"] = json!({"amount": 1});
+
+    let mut answers = Vec::new();
+    for body in [&submission(7), &chain_info, &bad_params] {
+        // Not on the list, or with too many connections, when it connected.
+        let v = ask_listener(ForwardAccess::NotAuthorized, true, never, body).await;
+        answers.push((v, "not_authorized"));
+        let v = ask_listener(ForwardAccess::Busy, true, never, body).await;
+        answers.push((v, "producer_error"));
+        // Accepted when it connected, and not any more at its request.
+        let v = ask_listener(granted(false), false, never, body).await;
+        answers.push((v, "not_authorized"));
+    }
+    for body in [&submission(7), &chain_info] {
+        // Withdrawn while the producer works on its request.
+        let at_once = || std::future::ready(());
+        let v = ask_listener(granted(true), true, at_once, body).await;
+        answers.push((v, "not_authorized"));
+    }
+    assert_eq!(answers.len(), 11, "3 refusals of 3 requests, and 1 of 2");
+    for (v, kind) in answers {
+        assert_eq!(v["id"], json!(7), "{v}");
+        assert_eq!(v["error"]["code"], json!(-32603), "{v}");
+        assert_eq!(v["error"]["data"], json!({"kind": kind}), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_forward_listener_gives_an_accepted_node_a_class_for_submissions_only() {
+    // rpc_v0.4 §4.3: past the access control, an error of `get_chain_info`
+    // names no class here either, though the backend's own does.
+    let chain_info = json!({"jsonrpc": "2.0", "method": "get_chain_info", "id": 7});
+    let mut bad_params = submission(7);
+    bad_params["params"] = json!({"amount": 1});
+    let mut unknown = chain_info.clone();
+    unknown["method"] = json!("ping");
+    let cases = [
+        (submission(7), -32603, Some(json!({"kind": "invalid"}))),
+        (chain_info, -32603, None),
+        (bad_params, -32602, None),
+        (unknown, -32601, None),
+        (json!([submission(7)]), -32600, None),
+    ];
+    assert_eq!(cases.len(), 5, "cases stated before they run");
+    for (body, code, data) in cases {
+        let granted = ForwardAccess::Granted(FailingBackend { silent: false });
+        let v = ask_listener(granted, true, std::future::pending::<()>, &body).await;
+        assert_eq!(v["error"]["code"], json!(code), "{v}");
+        assert_eq!(v["error"].get("data"), data.as_ref(), "{v}");
+    }
 }
 
 #[tokio::test]
@@ -1336,11 +1535,11 @@ async fn a_batch_gives_each_submission_its_own_failure() {
     // F16.
     let errors = FAILURES.map(|(f, kind)| BackendError::submission(f, kind));
     let backend = RefusingBackend::new(errors.into());
-    let body = Value::Array((0..9).map(submission).collect());
+    let body = Value::Array((0..10).map(submission).collect());
     let (status, v) = post_rpc(backend, body).await;
     assert_eq!(status, StatusCode::OK);
     let answers = v.as_array().unwrap();
-    assert_eq!(answers.len(), 9);
+    assert_eq!(answers.len(), 10);
     for (i, (_, kind)) in FAILURES.iter().enumerate() {
         assert_eq!(answers[i]["id"], json!(i));
         assert_eq!(answers[i]["error"]["data"]["kind"], json!(kind));

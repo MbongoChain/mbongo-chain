@@ -28,7 +28,7 @@ today is a rehearsal.
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
 | K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `108b2ec7`, where the gaps of the tests are filled. No evidence exists for the commit to lock. See *K6* below |
 | K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | The tools are merged (#373) and were rehearsed on `108b2ec7`. No evidence exists for the commit to lock. See *K7* below |
-| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | On `e763c79f`, the merge of #375, the node announces the v0.5 draft. The `data.kind` values of `submit_transaction` were adopted on 2026-12-31. The final names and one question on `get_chain_info` remain. See *K8* below |
+| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | On `e763c79f`, the merge of #375, the node announces the v0.5 draft. The `data.kind` values of `rpc_v0.4` were decided on 2026-12-31, on the forward listener too. The final names remain. See *K8* below |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
 | K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
@@ -104,10 +104,13 @@ activation line records the decision on `mbongo-private-1`. This pull request co
 **What remains:**
 - **The final names of the node**, in the commit that makes both documents `CANDIDATE`. #375 proposes the order of the
   steps. The maintainer has not decided it.
-- **`rpc_v0.4.md`, one open point.** The maintainer decided on 2026-12-31 that the ten `data.kind` values of
-  `submit_transaction` are contract, in spelling and in meaning ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8263167918)).
-  The check against `dev` found that `get_chain_info` can also get such a value, on the producer's forward listener only.
-  The decision does not cover it ([`rpc_v0.4.md`, section 4.3](rpc_v0.4.md#43-checked-against-dev-and-the-differences-found)).
+
+**`rpc_v0.4.md` has no open point left.** On 2026-12-31 the maintainer decided that the ten `data.kind` values of
+`submit_transaction` are contract, in spelling and in meaning ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8263167918)).
+The maintainer then decided the same for `not_authorized` and `producer_error` as the access control of the forward listener
+gives them, to `get_chain_info` too, and on that listener only ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8264549968)).
+[Section 4.4](rpc_v0.4.md#44-what-is-tested-and-what-was-only-read) separates what CI tests from what was only read. The
+tests that it needed come with this pull request.
 
 A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A5 and A6 of the forwarding
 listener) concern a node's resources and latency, not these surfaces, and stay open.

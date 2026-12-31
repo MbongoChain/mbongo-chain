@@ -66,9 +66,8 @@ async fn with_no_route_a_valid_transaction_is_refused_and_not_kept() {
     assert!(node.storage.get_transaction(&hash).unwrap().is_none());
 }
 
-#[tokio::test]
-async fn what_is_wrong_on_its_face_is_refused_without_a_request() {
-    // F7, F14.
+/// Transactions that any node can see are faulty, and the words of the refusal.
+fn faulty_on_their_face() -> [(&'static str, Transaction, &'static str); 12] {
     let (sk, other) = (key(0x32), key(0x33));
     let dev = Genesis::dev().chain_id;
     let signed = |mut tx: Transaction, sk: &SigningKey, chain: &ChainId| {
@@ -93,7 +92,7 @@ async fn what_is_wrong_on_its_face_is_refused_without_a_request() {
     let mut unsigned_receipt = receipt(vec![], 1);
     unsigned_receipt.signature = [0; 64];
 
-    let cases = [
+    [
         ("altered after signing", forged, "invalid signature"),
         (
             "signed for another network",
@@ -150,19 +149,73 @@ async fn what_is_wrong_on_its_face_is_refused_without_a_request() {
             signed_task_tx(&sk, 0, task(&other, vec![])),
             "sender must equal task submitter",
         ),
-    ];
-    assert_eq!(cases.len(), 12, "cases stated before they run");
+    ]
+}
 
+#[tokio::test]
+async fn what_is_wrong_on_its_face_is_refused_without_a_request() {
+    // F7, F14. Without a route too: the fault comes first.
     let (route, listener) = watched_route().await;
-    let mut node = follower(InMemoryStorage::new());
-    node.set_forwarder(route);
-    for (name, tx, why) in cases {
-        let (kind, message) = class(node.submit_transaction(tx.clone()).await);
-        assert_eq!(kind, SubmitFailure::Invalid, "{name}: {message}");
-        assert_eq!(message, format!("internal backend error: {why}"), "{name}");
-        assert!(!node.is_pending(&compute_tx_hash(&tx)).await, "{name}");
+    let mut routed = follower(InMemoryStorage::new());
+    routed.set_forwarder(route);
+    let unrouted = follower(InMemoryStorage::new());
+    for (name, tx, why) in faulty_on_their_face() {
+        for node in [&routed, &unrouted] {
+            let (kind, message) = class(node.submit_transaction(tx.clone()).await);
+            assert_eq!(kind, SubmitFailure::Invalid, "{name}: {message}");
+            assert_eq!(message, format!("internal backend error: {why}"), "{name}");
+            assert!(!node.is_pending(&compute_tx_hash(&tx)).await, "{name}");
+        }
     }
     no_request(&listener).await;
+}
+
+/// The producer's class is `rejected` for the faults that a follower calls
+/// `invalid`, and for what only the producer can judge (rpc_v0.4 §4.1).
+#[tokio::test]
+async fn a_producer_answers_rejected_for_each_refusal() {
+    let config = MempoolConfig::new(MAX_PENDING_PER_SENDER + 1, 3600).unwrap();
+    let mut node = NodeBackend::with_mempool_config(InMemoryStorage::new(), true, config);
+    node.set_producer_key(&mbongo_core::genesis::dev_authority_seed());
+    node.ensure_genesis(&Genesis::dev()).unwrap();
+    // The first two are the senders of the faulty transactions.
+    let (sk, other, third) = (key(0x32), key(0x33), key(0x3B));
+    for sender in [&sk, &other, &third] {
+        fund(&node, sender, 1_000);
+    }
+    let to = Address([9; 32]);
+    let refused = |tx: Transaction, why: String| {
+        let node = node.clone();
+        async move {
+            let (kind, message) = class(node.submit_forwarded_transaction(tx).await);
+            assert_eq!(kind, SubmitFailure::Rejected, "{message}");
+            assert_eq!(message, format!("internal backend error: {why}"));
+        }
+    };
+
+    for (_, tx, why) in faulty_on_their_face() {
+        refused(tx, why.to_string()).await;
+    }
+    let anchor = signed_anchor_tx(&sk, 0, signed_receipt_for(&sk, [7; 32], vec![], 1));
+    for (tx, why) in [
+        (signed_transfer(&sk, to, 1_001, 0), "insufficient balance"),
+        (signed_transfer(&sk, to, 1, 7), "invalid nonce: expected 0"),
+        (anchor, "receipt task_id is not a registered task"),
+    ] {
+        refused(tx, why.to_string()).await;
+    }
+    assert_eq!(node.mempool.read().await.len(), 0);
+
+    // 64 pending from one sender, then a full mempool.
+    let most = MAX_PENDING_PER_SENDER as u64;
+    for nonce in 0..most {
+        node.submit_transaction(signed_transfer(&sk, to, 1, nonce)).await.unwrap();
+    }
+    let why = format!("too many pending transactions for sender (max {most})");
+    refused(signed_transfer(&sk, to, 1, most), why).await;
+    node.submit_transaction(signed_transfer(&other, to, 1, 0)).await.unwrap();
+    let why = format!("mempool full (max {})", most + 1);
+    refused(signed_transfer(&third, to, 1, 0), why).await;
 }
 
 #[tokio::test]
