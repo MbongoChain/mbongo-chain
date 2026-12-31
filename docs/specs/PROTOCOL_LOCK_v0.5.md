@@ -15,8 +15,9 @@
 ## A. Conditions before this can become a lock
 
 **State on 2026-12-31: not ready to lock.** K8 and K9 are open, and K3 lacks one confirmation. The tests of K6 and the
-tools of K7 are now on `dev`, at `108b2ec7`. K8 needs a commit that is not on `dev` yet, so the commit to lock is a later
-one and is not known. The evidence of K6 and K7 has to be taken on it: what exists today is a rehearsal.
+tools of K7 are on `dev` since `108b2ec7`, and the node announces the draft since `e763c79f`. Its final names need another
+commit, so the commit to lock is a later one and is not known. The evidence of K6 and K7 has to be taken on it: what exists
+today is a rehearsal.
 
 | # | Condition | Required by | State | Evidence, and the commit it is about |
 |---|---|---|---|---|
@@ -27,7 +28,7 @@ one and is not known. The evidence of K6 and K7 has to be taken on it: what exis
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
 | K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `108b2ec7`, where the gaps of the tests are filled. No evidence exists for the commit to lock. See *K6* below |
 | K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | The tools are merged (#373) and were rehearsed on `108b2ec7`. No evidence exists for the commit to lock. See *K7* below |
-| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | See *K8* below. On `dev` the node still announces `PROTOCOL_LOCK_v0.4` and `rpc_v0.3`. #375, a draft, corrects it |
+| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | On `e763c79f`, the merge of #375, the node announces the v0.5 draft. The final names, the activation line and `data.kind` remain. See *K8* below |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
 | K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
@@ -84,14 +85,27 @@ Limits of what was obtained:
 - **Shared libraries.** The derivation uses the same `@noble` packages as the SDK.
 - **Review.** Only its author has reviewed it.
 
-### K8: what remains
+### K8: obtained, and what remains
 
-- **The node's constants.** #375, a draft, makes the node announce `v0.5 draft, not locked (rpc_v0.4 draft, …)`, from one
-  definition. Its test refuses the final names while this document and `rpc_v0.4.md` are `DRAFT`, and requires them once
-  both are `CANDIDATE` or `FROZEN`. #375 proposes the order of the steps. The maintainer has not decided it.
-- **`storage_invariants.md`.** #375 also corrects its line on the block hash, which covers the whole block (RFC 0006 §3).
-  Its activation line waits for K3.
-- `rpc_v0.4.md`: one open point, whether the `data.kind` values are contract.
+**Obtained.** #375 was merged into `dev` on 2026-12-31, at `e763c79f0de07a6f7cee1011bac92c448a11c8ca`. The first attempt of
+its push run ([run 52907101114](https://github.com/MbongoChain/mbongo-chain/actions/runs/52907101114)) succeeded: 13 jobs
+passed, Devnet Convergence among them. The live SEV-SNP job was **skipped**. In that run:
+- **The announcement.** The three nodes of the compute vertical announced `v0.5 draft, not locked`, `rpc_v0.4 draft` and
+  storage schema 5. The harness requires the exact line from each node.
+- **Its link to the documents.** The two tests of `version.rs` passed. They refuse the final names while this document and
+  `rpc_v0.4.md` are `DRAFT`, and require them once both are `CANDIDATE` or `FROZEN`.
+- **Forwarding.** The job passed. Criterion A6 was `NOT MET — OWNER RISK ACCEPTED` in the three passes, for the CPU with 64
+  sources only: +1.113511 cores above V1 at most, where the owner accepted up to +1.139788 and the target is under 1. With
+  24 sources, the strict target was met in the three passes.
+
+#375 also corrected `storage_invariants.md`: its line on the block hash covers the whole block (RFC 0006 §3), and its
+activation line records the decision on `mbongo-private-1`.
+
+**What remains:**
+- **The final names of the node**, in the commit that makes both documents `CANDIDATE`. #375 proposes the order of the
+  steps. The maintainer has not decided it.
+- **The end of the activation line** in `storage_invariants.md`, which waits for K3.
+- **`rpc_v0.4.md`:** one open point, whether the `data.kind` values are contract.
 
 A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A5 and A6 of the forwarding
 listener) concern a node's resources and latency, not these surfaces, and stay open.
