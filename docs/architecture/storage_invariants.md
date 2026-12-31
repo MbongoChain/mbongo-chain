@@ -23,7 +23,7 @@ This document defines invariants that must hold for the Phase 1 storage layer.
 
 - **height strictly increasing:** Block height N+1 is only valid if block N exists. No gaps.
 - **parent linkage required:** `block.header.parent_hash` must equal the hash of the block at `height - 1`.
-- **deterministic SCALE hash:** Block hash is derived from SCALE-encoded header. Same bytes produce same hash.
+- **deterministic SCALE hash:** Block hash is `BLAKE3(SCALE(Block))`, over the whole block: header, body and `producer_signature` (RFC 0006 §3). Same bytes produce same hash.
 
 ---
 
@@ -138,9 +138,11 @@ this section; it summarizes what EXP-4B1 and EXP-4B2 implement.
   schema-5 creation interrupted before its stamp; they are stamped 5. Stamp 5
   with nothing else is resumed at the genesis.
 - **activation:** a schema-5 binary must not be run against an existing
-  schema-4 directory whose data must be kept. Schema 5 is not activated in
-  any environment until the owner decides on external schema-4 data
-  (`SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`, RFC 0007 §6).
+  schema-4 directory whose data must be kept. The owner has decided for one
+  network: `mbongo-private-1` stays on schema 4, and its binaries come only
+  from the branch `maintenance/mbongo-private-1-schema4`. Schema 5 is not
+  activated in any environment until the owner decides on any other external
+  schema-4 data (`SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`, RFC 0007 §6).
 - **downgrade:** not supported. A schema-4 binary refuses a schema-5
   directory (unknown column family `tx_locations`). Rolling back the binary
   means a new data directory.

@@ -1,7 +1,8 @@
 //! Mbongo Compute v0.4 Vertical Harness.
 //!
-//! The operational end-to-end gate for the first Compute vertical on the
-//! frozen v0.4 base (`docs/specs/PROTOCOL_LOCK_v0.4.md`): a fresh three-node
+//! The operational end-to-end gate for the Compute vertical that protocol v0.4
+//! introduced, on the protocol of this source ([`mbongo_node::version`]). Its
+//! name is the one CI requires, not the version it runs: a fresh three-node
 //! devnet, brought to convergence, then driven through the whole flow —
 //! private input registered off-chain, `ComputeTask` submitted and read back
 //! **through the public TypeScript SDK**, task discovered by the reference
@@ -47,6 +48,7 @@ use mbongo_core::{
 use mbongo_node::convergence::{
     await_convergence, await_endpoints_ready, get_height, NodeEndpoint,
 };
+use mbongo_node::version::{self, PROTOCOL_AUTHORITY, RPC_AUTHORITY, STORAGE_SCHEMA};
 use parity_scale_codec::Encode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -54,13 +56,6 @@ use tokio::time::sleep;
 
 // ── Profile constants (LOCAL / DEVNET REFERENCE PROFILE) ───────────────
 
-/// The authority the operator is running. Informational; not a protocol field.
-const PROTOCOL_AUTHORITY: &str = "PROTOCOL_LOCK_v0.4";
-const RPC_AUTHORITY: &str = "rpc_v0.3";
-const STORAGE_SCHEMA: u32 = 5;
-/// The line every node prints at start-up; the harness requires it from all
-/// three, which is the operational version check (one binary, one lock).
-const NODE_BANNER: &str = "  Protocol: PROTOCOL_LOCK_v0.4 (rpc_v0.3, storage schema 5)";
 /// The line a node prints right after its PeerId when it runs with
 /// `--no-mdns` (SEC-MDNS). The harness requires it from every node it starts:
 /// the evidence that the process really runs without mDNS, not only that the
@@ -255,9 +250,12 @@ async fn spawn_node(
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut multiaddr = None;
+    // The operational version check: every node must announce the versions of
+    // this source, so a node binary built from another one is refused.
+    let banner = version::banner();
     let mut saw_banner = false;
     while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
-        if line == NODE_BANNER {
+        if line == banner {
             saw_banner = true;
         }
         let peer = line.strip_prefix("  PeerId:").map(|r| r.trim().to_string());
@@ -274,7 +272,7 @@ async fn spawn_node(
     };
     if !saw_banner {
         return Err(format!(
-            "{}: the node did not announce {PROTOCOL_AUTHORITY} / {RPC_AUTHORITY} / storage schema {STORAGE_SCHEMA}; this is not the expected v0.4 binary",
+            "{}: the node did not announce {PROTOCOL_AUTHORITY} / {RPC_AUTHORITY} / storage schema {STORAGE_SCHEMA}; this binary was not built from this source",
             cfg.name
         ));
     }

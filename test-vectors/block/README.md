@@ -61,6 +61,9 @@ also gives:
 | `InvalidBlockSignature` | the dev header signed for the other chain by the same key; `s + L`; `s` with bit 255 set; `R` of order 1; a non-canonical `R`; an `R` that is not a point; a signature valid only under the cofactored equation; one over another header; one over the preimage instead of its hash; one without the domain; one under the transaction domain; a zero signature; another key signing for the authority; and a block failing (u) and (v) together |
 | `InvalidTimestamp` | validly signed blocks one second before their parent, and at 0 |
 
+A producer key that is not canonical is in
+`../signature/ed25519-strict-receipt-block-v1.json`.
+
 A valid case carries `state_root(1)` of an empty block, so it also passes
 rule (w).
 
