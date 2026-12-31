@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| **Status** | DRAFT (2026-12-30) |
+| **Status** | DRAFT (2026-12-31) |
 | **Authorizing RFC** | [RFC 0006](../rfcs/0006-chain-identity-authenticated-blocks.md), accepted. [RFC 0007](../rfcs/0007-transaction-location-index.md), accepted, with its amendment 0007-A1 (accepted 2026-12-28) |
 | **Read from** | `dev` `54e1a737`. Every value below was read in the code or in a test vector at that commit, and must be read again at the commit that is locked |
 | **Will supersede** | PROTOCOL_LOCK_v0.4 |
@@ -14,9 +14,9 @@
 
 ## A. Conditions before this can become a lock
 
-**State on 2026-12-30: not ready to lock.** K7, K8 and K9 are open, K3 lacks one confirmation, and K6 has gaps. K7 and K8
-need commits that are not on `dev` yet, so the commit to lock is a later one than `54e1a737` and is not known. The
-evidence of K6 and K7 has to be taken on it: what exists today is a rehearsal.
+**State on 2026-12-31: not ready to lock.** K8 and K9 are open, and K3 lacks one confirmation. The tests of K6 and the
+tools of K7 are now on `dev`, at `108b2ec7`. K8 needs a commit that is not on `dev` yet, so the commit to lock is a later
+one and is not known. The evidence of K6 and K7 has to be taken on it: what exists today is a rehearsal.
 
 | # | Condition | Required by | State | Evidence, and the commit it is about |
 |---|---|---|---|---|
@@ -25,36 +25,39 @@ evidence of K6 and K7 has to be taken on it: what exists today is a rehearsal.
 | K3 | Activation of schema 5 confirmed: does an external schema-4 database have to be preserved? | RFC 0007 §6, *Activation condition* | **Partly** | Answered for `mbongo-private-1`: it stays on schema 4, on its own branch (section 6). **Missing:** the owner's written confirmation that no other external schema-4 database must be kept |
 | K4 | RPC version of the location lookup chosen | RFC 0007 Q1 | **Met** | `rpc_v0.4`, 2026-12-29. Method: #371, `3c0d46ca`. SDK and Explorer: #372, `54e1a737`. One real node: EXP-4B4, below |
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
-| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `54e1a737`, with gaps. No evidence exists for the commit to lock. See *K6* below |
-| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | Tools and a rehearsal exist in #373, a draft that is not merged. No evidence exists for the commit to lock. See *K7* below |
-| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | See *K8* below. The node still announces `PROTOCOL_LOCK_v0.4` and `rpc_v0.3` |
+| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `108b2ec7`, where the gaps of the tests are filled. No evidence exists for the commit to lock. See *K6* below |
+| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | The tools are merged (#373) and were rehearsed on `108b2ec7`. No evidence exists for the commit to lock. See *K7* below |
+| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | See *K8* below. On `dev` the node still announces `PROTOCOL_LOCK_v0.4` and `rpc_v0.3`. #375, a draft, corrects it |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
 | K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
 ### K6: obtained, and still to produce
 
-| | Obtained, on `54e1a737` | To produce, on the exact commit to lock |
+| | Obtained, on `108b2ec7` | To produce, on the exact commit to lock |
 |---|---|---|
-| Items of *Testing* | Push run 52678720799, with the gaps listed below | The same jobs, on a push to `dev`: Devnet Convergence does not run on a pull request |
-| The two gaps of the tests | Known, not decided | Accepted in writing, or closed by new cases that pass there |
-| Location lookup on a real node | EXP-4B4, one node | Not an item of *Testing*. The maintainer decides whether to repeat it |
+| Items of *Testing* | Push run 52891689574, below | The same jobs, on a push to `dev`: Devnet Convergence does not run on a pull request |
+| The gaps of the tests | Filled by #373 | The new cases pass there |
+| Location lookup on a real node | EXP-4B4, one node, on the sources of `54e1a737` | Not an item of *Testing*. The maintainer decides whether to repeat it |
 
 Nothing in the middle column counts for another commit, even if the code it tests did not change.
 
-**Detail of what was obtained.** CI run
-[52678720799](https://github.com/MbongoChain/mbongo-chain/actions/runs/52678720799) (push, first attempt): 13 jobs
-succeeded, including Devnet Convergence, the compute vertical, and the replay harness, which goes through `apply_block`.
-The live SEV-SNP job was **skipped**. Each item of *Testing* was matched by hand to named tests that ran there.
+**Detail of what was obtained.** `108b2ec7` is the merge of #373 into `dev`. The first attempt of its push run
+([run 52891689574](https://github.com/MbongoChain/mbongo-chain/actions/runs/52891689574)) succeeded: 13 jobs passed,
+Devnet Convergence and the compute vertical among them. The live SEV-SNP job was **skipped**. Rust Checks reported 1,682
+passes, no failure and 20 ignored tests. The TypeScript SDK ran on Node 20.19.0 and on Node 24.
 
-Three items are narrower in the tests than in the RFC:
-- **`state_root` is not shared with the TypeScript SDK** on `dev`. This is K7, and #373 adds the test.
-- **Copies of a transaction, "for each transaction type […] with a vector".** The vectors hold copies of a `Transfer` only.
-  Rust tests, with no vector, cover a stored copy of the three other types. No test was found for an exact second copy of
-  those types in one block. For `ComputeTask` and `AnchorReceipt`, the tests repeat the `task_id` under the next nonce.
-- **Strict negatives "for blocks, transactions and receipts".** Transactions have every form. Receipts have no case for a
-  non-canonical `R` or key, and blocks none for a non-canonical key. One function verifies all three.
+The earlier rehearsal, on `54e1a737`
+([run 52678720799](https://github.com/MbongoChain/mbongo-chain/actions/runs/52678720799)), matched each item of *Testing*
+by hand to named tests, and found three places where the tests were narrower than the RFC. #373 filled them, and changed
+no product code:
+- **`state_root` shared with the TypeScript SDK.** `sdk/typescript/test/state-root.test.mjs` recomputes the 11 roots.
+- **Copies of a transaction, "for each transaction type […] with a vector".** `repeated-transactions-v1` holds seven exact
+  copies of a `Stake`, a `ComputeTask` and an `AnchorReceipt`. A test runs them on a node.
+- **Strict negatives "for blocks, transactions and receipts".** `ed25519-strict-receipt-block-v1` adds the non-canonical
+  key and `R` of a receipt, and the non-canonical key of a block. Tests run them through the receipt check, `apply_block`,
+  admission and the genesis file.
 
-The maintainer may accept the last two as they are, in writing, or ask for the missing cases.
+The new cases found no difference between the node and RFC 0006.
 
 **EXP-4B4** ([run 52692559960](https://github.com/MbongoChain/mbongo-chain/actions/runs/52692559960), sources of
 `54e1a737`) checked `get_transaction_location`, the SDK and the Explorer against one node on schema 5, with a restart. It
@@ -64,33 +67,30 @@ says nothing about several nodes, a machine crash, `mbongo-private-1`, or the ot
 
 | | Obtained | To produce, on the exact commit to lock |
 |---|---|---|
-| Independent derivation, in the repository | On `4d2fe6ce` (#373, **not merged**): 13 files, 1,491 comparisons, no mismatch, on Node 20.19.0 and 24 | #373 or its equivalent merged, then `node derive.mjs --self-test` in CI, with the same 13 files |
-| `state-root-v1` read in TypeScript | On `4d2fe6ce` only: a test recomputes its 11 roots | The test passes there |
-| The 12 other files read in Rust and TypeScript | On `54e1a737` | The same tests pass there |
-| `state-root-v1` read in Rust | On `54e1a737` and `4d2fe6ce` | The same tests pass there |
-| Blobs of section 11 | Read at `54e1a737`. #373 changes none | Read again, and compared with section 11 |
+| Independent derivation, in the repository | On `108b2ec7`: 15 files, 1,567 comparisons, no mismatch, on Node 20.19.0 and 24 | `node derive.mjs --self-test` passes there, in CI, with the same 15 files |
+| `state-root-v1` read in TypeScript | On `108b2ec7`: a test recomputes its 11 roots | The test passes there |
+| The files read by Rust and by TypeScript | On `108b2ec7`, as section 11 lists them | The same tests pass there |
+| Blobs of section 11 | Read at `108b2ec7` | Read again, and compared with section 11 |
 
-The evidence on `4d2fe6ce` is in run
-[52698033896](https://github.com/MbongoChain/mbongo-chain/actions/runs/52698033896): its Rust Checks and both TypeScript
-SDK jobs succeeded. The run as a whole **failed**, in the Forwarding job (criteria A4 and A1, #374 for A4), which does not
-read the vectors.
+The evidence is in the same push run, in its Rust Checks and both TypeScript SDK jobs.
 
 Limits of what was obtained:
 - **An earlier check, 2026-12-30.** A throwaway script with its own BLAKE3, strict Ed25519 and SCALE recomputed the 13
   files and `ed25519-strict-v1` at `54e1a737`: 651 comparisons, no mismatch. It is not in the repository, so it cannot be
   repeated from it.
-- **Rules read from the code or the vectors.** The README of the derivation in #373 lists them. For these, it shows
+- **Rules read from the code or the vectors.** The README of the derivation lists them. For these, it shows
   agreement, not a second source. `transactions_root` was one of them. It now has a written rule (section 3.1), but that
   text was itself written from the code.
-- **Shared libraries.** The derivation of #373 uses the same `@noble` packages as the SDK.
+- **Shared libraries.** The derivation uses the same `@noble` packages as the SDK.
 - **Review.** Only its author has reviewed it.
 
 ### K8: what remains
 
-- `PROTOCOL_AUTHORITY` and `RPC_AUTHORITY` in `crates/mbongo-node/src/main.rs`, and the same in
-  `src/bin/compute_vertical.rs`. This is a code change, and it needs its own pull request.
-- `storage_invariants.md` describes schema 5. Its activation line waits for K3, and its line on the block hash still says
-  "header", where RFC 0006 §3 hashes the whole block.
+- **The node's constants.** #375, a draft, makes the node announce `v0.5 draft, not locked (rpc_v0.4 draft, …)`, from one
+  definition. Its test refuses the final names while this document and `rpc_v0.4.md` are `DRAFT`, and requires them once
+  both are `CANDIDATE` or `FROZEN`. #375 proposes the order of the steps. The maintainer has not decided it.
+- **`storage_invariants.md`.** #375 also corrects its line on the block hash, which covers the whole block (RFC 0006 §3).
+  Its activation line waits for K3.
 - `rpc_v0.4.md`: one open point, whether the `data.kind` values are contract.
 
 A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A5 and A6 of the forwarding
@@ -282,8 +282,8 @@ before any lock, on storage schema 4 (section 6).
 
 ### 11. Vectors
 
-The v0.4 fixtures stay as records, and so does `ed25519-strict-v1`. The set to lock is 13 files. The hashes are the first
-eight characters of the Git blob at `54e1a737`.
+The v0.4 fixtures stay as records, and so does `ed25519-strict-v1`. The set to lock is 15 files: #373 added two, and changed
+none of the 13 others. The hashes are the first eight characters of the Git blob at `108b2ec7`.
 
 | Fixture in `test-vectors/` | Blob | Section | Rust | TypeScript |
 |---|---|---|---|---|
@@ -294,7 +294,9 @@ eight characters of the Git blob at `54e1a737`.
 | `transaction/nonce-boundary-v2.json` | `4b0eeebb` | 2 | yes | yes |
 | `block/block-signature-v1.json` | `8a33a29e` | 3 | yes | yes |
 | `signature/ed25519-strict-v2.json` | `be8654f4` | 4 | yes | yes |
-| `state/state-root-v1.json` | `690d24cc` | 5 | yes | **no** (K7) |
+| `signature/ed25519-strict-receipt-block-v1.json` | `29b670c8` | 4 | yes | yes |
+| `state/state-root-v1.json` | `690d24cc` | 5 | yes | yes |
+| `state/repeated-transactions-v1.json` | `1499dcd1` | 7 | yes | derivation only |
 | `account/account-v1.json` | `2960c1be` | 5 | yes | yes |
 | `receipt/receipt-v1.json` | `acc079af` | unchanged since v0.3 | yes | yes |
 | `rpc/compute-task-rpc-v3.json` | `81fdef50` | 3 and 9 | yes | yes |
@@ -355,7 +357,7 @@ The text of the function is the same, byte for byte, at `v0.2-devnet-stable`, `v
 ### A vector that shows it
 
 `block` in `test-vectors/rpc/compute-task-rpc-v3.json` (`81fdef50`), which the derivation of #373 recomputes
-(`4d2fe6ce`, not merged). Its body holds three transactions, in this order:
+(`108b2ec7`). Its body holds three transactions, in this order:
 
 | Transaction | Length | `len` in the input |
 |---|---|---|
