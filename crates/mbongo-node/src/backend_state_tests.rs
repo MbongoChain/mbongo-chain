@@ -384,6 +384,117 @@ async fn the_vector_chain_is_produced_and_applied_with_the_files_roots() {
     }
 }
 
+// ── Exact copies of a transaction (RFC 0006 §6 and Testing) ───────────
+
+/// What refused a block of copies, and the position that failed.
+fn copy_refusal(err: &ApplyBlockError) -> (&'static str, usize) {
+    match err {
+        ApplyBlockError::InvalidNonce(i) => ("InvalidNonce", *i),
+        ApplyBlockError::TaskAlreadyRegistered(i) => ("TaskAlreadyRegistered", *i),
+        ApplyBlockError::TaskIdAlreadyAnchored(i) => ("TaskIdAlreadyAnchored", *i),
+        other => panic!("not a refusal of these vectors: {other:?}"),
+    }
+}
+
+/// Byte-identical copies of a `Stake`, a `ComputeTask` and an
+/// `AnchorReceipt`, with the outcomes of
+/// `test-vectors/state/repeated-transactions-v1.json`. The `Transfer` cases
+/// are in `nonce-boundary-v2.json`. A task or a receipt sent again under the
+/// next nonce is another transaction, which other tests cover.
+#[test]
+fn exact_copies_of_a_stake_a_task_and_a_receipt_get_the_files_outcomes() {
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/state/repeated-transactions-v1.json"
+    ))
+    .expect("valid JSON");
+    assert_eq!(v["fixture_version"].as_u64(), Some(1));
+    assert_eq!(v["chain"], "state/state-root-v1");
+    let mut chain = VectorChain::new();
+    let vector_blocks = chain.v["blocks"].as_array().unwrap().clone();
+    let blocks: Vec<Vec<Transaction>> = vector_blocks
+        .iter()
+        .map(|b| b["transactions"].as_array().unwrap().iter().map(|d| chain.tx(d)).collect())
+        .collect();
+    let watched: Vec<Address> = chain.keys.keys().map(|name| chain.address(name)).collect();
+    let task_ids =
+        ["canonical", "empty-spec"].map(|name| hex32(&chain.v["tasks"][name]["task_id"]));
+    let receipts = |node: &NodeBackend<InMemoryStorage>| {
+        task_ids.map(|id| node.storage.get_receipt(&id).unwrap())
+    };
+
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 7, "expected 7 cases");
+    let (mut applied, mut rejected) = (0, 0);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let node = follower_on(&chain.genesis);
+        let after = usize::try_from(c["after_block"].as_u64().unwrap()).unwrap();
+        for txs in &blocks[..after] {
+            node.apply_block(&build_valid_block(&node, txs.clone())).unwrap();
+        }
+        let parent_root = Hash(hex32(&c["parent_state_root"]));
+        assert_eq!(tip(&node).header.state_root, parent_root, "{name}");
+
+        let ids = c["transactions"].as_array().unwrap();
+        let body: Vec<Transaction> =
+            ids.iter().map(|id| chain.built[id.as_str().unwrap()].clone()).collect();
+        // The case is about an exact copy: of a stored transaction, or of
+        // one earlier in this very block.
+        let (copy, earlier) = body.split_last().unwrap();
+        assert_eq!(format!("{:?}", copy.tx_type), c["type"], "{name}");
+        let stored = node.storage.get_transaction(&compute_tx_hash(copy)).unwrap();
+        assert!(
+            stored.as_ref() == Some(copy) || earlier.contains(copy),
+            "{name}"
+        );
+
+        let before = snapshot(&node, &watched, &body, &task_ids);
+        let receipts_before = receipts(&node);
+        let block = build_valid_block(&node, body.clone());
+        let result = node.apply_block(&block);
+        assert_eq!(receipts(&node), receipts_before, "{name}");
+        if c["outcome"] == "applied" {
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                c["skipped"].as_u64(),
+                u64::try_from(body.len()).ok(),
+                "{name}"
+            );
+            assert_eq!(
+                tip(&node).header.state_root,
+                Hash(hex32(&c["state_root"])),
+                "{name}"
+            );
+            // The block is added, and nothing else changes.
+            let expected = Snapshot {
+                height: before.height + 1,
+                tip: compute_block_hash(&block),
+                ..before
+            };
+            assert_eq!(
+                snapshot(&node, &watched, &body, &task_ids),
+                expected,
+                "{name}"
+            );
+            applied += 1;
+        } else {
+            let (error, index) = copy_refusal(&result.unwrap_err());
+            assert_eq!(error, c["error"], "{name}");
+            assert_eq!(c["index"].as_u64(), u64::try_from(index).ok(), "{name}");
+            assert_eq!(
+                snapshot(&node, &watched, &body, &task_ids),
+                before,
+                "{name}"
+            );
+            // The copy is what fails: the block without it applies.
+            let first = build_valid_block(&node, body[..index].to_vec());
+            node.apply_block(&first).unwrap_or_else(|e| panic!("{name}, no copy: {e}"));
+            rejected += 1;
+        }
+    }
+    assert_eq!((applied, rejected), (2, 5), "2 blocks applied, 5 rejected");
+}
+
 // ── Rule (w): a wrong root is refused atomically ──────────────────────
 
 #[test]

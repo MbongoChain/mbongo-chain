@@ -690,6 +690,26 @@ jobs:
         run: npm test
         working-directory: sdk/typescript
 
+      # The expected values of the shared v0.5 vectors, derived again without
+      # the Rust crates or the SDK (test-vectors/derivation/README.md). The
+      # self-test alters every field in memory, so a comparison that checks
+      # nothing fails here. The tree id ties the run to a commit's content: a
+      # pull-request run checks out the merge commit, not the head.
+      - name: Install the vector derivation's dependencies
+        run: npm ci --ignore-scripts
+        working-directory: test-vectors/derivation
+
+      - name: Derive the shared vectors independently
+        run: |
+          echo "commit $(git rev-parse HEAD) tree $(git rev-parse 'HEAD^{tree}')"
+          node derive.mjs --self-test
+        working-directory: test-vectors/derivation
+
+      - name: Check that the vectors are as committed
+        run: |
+          git diff --exit-code HEAD -- test-vectors
+          test -z "$(git status --porcelain -- test-vectors)"
+
       # Mbongo Chat uses the SDK built above. No model and no node: both are
       # replaced by stand-ins.
       - name: Mbongo Chat tests

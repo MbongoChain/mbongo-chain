@@ -1,0 +1,63 @@
+{
+  "fixture_version": 1,
+  "purpose": "The forms of the strict Ed25519 definition that ed25519-strict-v2.json and block-signature-v1.json hold for transactions only: a non-canonical key and a non-canonical R for receipts, and a non-canonical key for blocks. RFC 0006, Testing, asks for each form for blocks, transactions and receipts.",
+  "authority": "docs/rfcs/0006-chain-identity-authenticated-blocks.md, sections 2, 3 and 5, and Testing",
+  "conventions": {
+    "hex": "lowercase, no 0x prefix",
+    "message": "the 32 bytes that are signed: the receipt hash, or the signing hash of the block header"
+  },
+  "derivation": "Built with test-vectors/derivation/rules.mjs, without the Rust crates or the SDK. The key and R encodings are those of the transaction cases in ed25519-strict-v2.json: y = p + 1, a second encoding of the point of order 1. With that key the signature of its transaction case satisfies the equation for every message. With that R, s = k * a mod L, computed from the TEST ONLY seed of receipt-v1.json. test-vectors/derivation checks every value again at each run.",
+  "cases": [
+    {
+      "name": "receipt-key-non-canonical",
+      "kind": "receipt",
+      "note": "Executor key encoding with y >= p.",
+      "receipt": {
+        "receipt_vector": "empty-metadata",
+        "executor": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "public_key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "message": "7666506a25f750a9379bd40ec2fdb1a31b230c1be3b0359a904f547a71ecb7f6",
+      "signature": "8f608d27d523bcd5988e3131e83356ec254fabe0a5a3069a0f8cfdef326954b7a16ac49c6e9daf3be1e7dfda3dbcf28f616a9892632557fe2aaf294913b2690f",
+      "rule": "key-non-canonical",
+      "expected": "invalid",
+      "equation_without_cofactor_holds": true
+    },
+    {
+      "name": "receipt-r-non-canonical",
+      "kind": "receipt",
+      "note": "R encoding with y >= p.",
+      "receipt": {
+        "receipt_vector": "empty-metadata",
+        "executor": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+      },
+      "public_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+      "message": "575f4e4b248eba0fcb28accc072fab685e14567c957fd9fcda4d4efff0ad4b9f",
+      "signature": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fabbe55c24ec893d8a1358fbbec6df3d15ff1340eb29938c36c4a2545cfdbee0a",
+      "rule": "r-non-canonical",
+      "expected": "invalid",
+      "equation_without_cofactor_holds": true
+    },
+    {
+      "name": "block-key-non-canonical",
+      "kind": "block",
+      "note": "Producer key encoding with y >= p, on the dev chain. Rule (t) refuses the block before any key check, because no genesis file can name such an authority.",
+      "chain_id": "2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4",
+      "header": {
+        "parent_hash": "7e51bdf2873376651f7a38f83aaebbb516592b505b677f17ad1aac475dfa6aa1",
+        "state_root": "c97519837cdb5b970deb350dec15c1998ab0571e9cf861c18c1ca285968de08f",
+        "transactions_root": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "timestamp": "1700000000",
+        "height": "1",
+        "producer": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "public_key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "message": "8f4307531e40db562bfd8f59fe4d0d24cc82b09e142b13ce6db9dbe5da357d79",
+      "signature": "8f608d27d523bcd5988e3131e83356ec254fabe0a5a3069a0f8cfdef326954b7a16ac49c6e9daf3be1e7dfda3dbcf28f616a9892632557fe2aaf294913b2690f",
+      "rule": "key-non-canonical",
+      "expected": "invalid",
+      "equation_without_cofactor_holds": true,
+      "apply_block": "UnauthorizedProducer"
+    }
+  ]
+}

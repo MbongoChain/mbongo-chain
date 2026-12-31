@@ -1,0 +1,113 @@
+{
+  "fixture_version": 1,
+  "purpose": "Exact copies of a transaction, for the types other than Transfer: a stored copy, a second copy in one block, and two copies of a stored Stake. The Transfer cases are in ../transaction/nonce-boundary-v2.json.",
+  "authority": "docs/rfcs/0006-chain-identity-authenticated-blocks.md, section 6 and Testing. The refusal of a stored ComputeTask or AnchorReceipt keeps its existing rule: docs/specs/PROTOCOL_LOCK_v0.4.md, section 5.",
+  "conventions": {
+    "chain": "the file whose genesis, keys and blocks are used",
+    "after_block": "the block is proposed on the state after this block of that chain",
+    "transactions": "ids of that file. The same id is the same transaction, byte for byte, signature included",
+    "index": "position in the block of the first transaction that fails. A refused block writes nothing",
+    "skipped": "how many transactions change nothing",
+    "hex": "lowercase, no 0x prefix"
+  },
+  "derivation": "Outcomes read from the RFC and the lock, then derived by test-vectors/derivation without the Rust crates or the SDK, which checks every value again at each run.",
+  "chain": "state/state-root-v1",
+  "cases": [
+    {
+      "name": "stake-stored-copy",
+      "type": "Stake",
+      "after_block": 5,
+      "parent_state_root": "fc2000e07b36ccf747dd3aef9082dce3add086a8a651a34f1a17ed3e4c456a1b",
+      "transactions": [
+        "t4"
+      ],
+      "outcome": "applied",
+      "skipped": 1,
+      "state_root": "5f798a423d9341b3779285ebbb5692214788a38c4386a61fbc441983db7882df",
+      "note": "Skipped: the block is valid and changes nothing."
+    },
+    {
+      "name": "stake-second-copy-in-one-block",
+      "type": "Stake",
+      "after_block": 4,
+      "parent_state_root": "7e3596d3636f5149e9400cfeb10ad238c19b9ec938f52d4ccb58ef650c423fdc",
+      "transactions": [
+        "t4",
+        "t4"
+      ],
+      "outcome": "rejected",
+      "error": "InvalidNonce",
+      "index": 1,
+      "note": "Neither copy is stored, so the second is evaluated like any other, and fails at its nonce."
+    },
+    {
+      "name": "two-copies-of-a-stored-stake",
+      "type": "Stake",
+      "after_block": 5,
+      "parent_state_root": "fc2000e07b36ccf747dd3aef9082dce3add086a8a651a34f1a17ed3e4c456a1b",
+      "transactions": [
+        "t4",
+        "t4"
+      ],
+      "outcome": "applied",
+      "skipped": 2,
+      "state_root": "5f798a423d9341b3779285ebbb5692214788a38c4386a61fbc441983db7882df",
+      "note": "Every copy of a stored Stake is skipped."
+    },
+    {
+      "name": "compute-task-stored-copy",
+      "type": "ComputeTask",
+      "after_block": 6,
+      "parent_state_root": "cb64f3c338b631eacfa96805d061665c3f2374a9227de2a825b2e8ce492a5a25",
+      "transactions": [
+        "t5"
+      ],
+      "outcome": "rejected",
+      "error": "TaskAlreadyRegistered",
+      "index": 0,
+      "note": "Refused, never skipped."
+    },
+    {
+      "name": "compute-task-second-copy-in-one-block",
+      "type": "ComputeTask",
+      "after_block": 5,
+      "parent_state_root": "fc2000e07b36ccf747dd3aef9082dce3add086a8a651a34f1a17ed3e4c456a1b",
+      "transactions": [
+        "t5",
+        "t5"
+      ],
+      "outcome": "rejected",
+      "error": "InvalidNonce",
+      "index": 1,
+      "note": "The nonce comes before the rule on a task repeated in one block, which this copy also breaks."
+    },
+    {
+      "name": "anchor-receipt-stored-copy",
+      "type": "AnchorReceipt",
+      "after_block": 6,
+      "parent_state_root": "cb64f3c338b631eacfa96805d061665c3f2374a9227de2a825b2e8ce492a5a25",
+      "transactions": [
+        "t6"
+      ],
+      "outcome": "rejected",
+      "error": "TaskIdAlreadyAnchored",
+      "index": 0,
+      "note": "Refused, never skipped."
+    },
+    {
+      "name": "anchor-receipt-second-copy-in-one-block",
+      "type": "AnchorReceipt",
+      "after_block": 5,
+      "parent_state_root": "fc2000e07b36ccf747dd3aef9082dce3add086a8a651a34f1a17ed3e4c456a1b",
+      "transactions": [
+        "t5",
+        "t6",
+        "t6"
+      ],
+      "outcome": "rejected",
+      "error": "InvalidNonce",
+      "index": 2,
+      "note": "The first two register the task and anchor its receipt. The nonce comes before the rule on a receipt repeated in one block, which this copy also breaks."
+    }
+  ]
+}

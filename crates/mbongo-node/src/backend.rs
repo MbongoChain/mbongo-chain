@@ -7853,49 +7853,131 @@ mod tests {
         }
     }
 
-    /// Rule (h): an anchor whose receipt signature satisfies only the
-    /// cofactored equation is refused before any task binding is consulted.
-    #[test]
-    fn apply_block_refuses_a_receipt_signature_the_strict_definition_rejects() {
-        let c = strict_case("receipt-cofactored-equation-only");
-        let receipt_doc: serde_json::Value = serde_json::from_str(include_str!(
+    /// The receipt cases of the shared strict vectors, with their receipts:
+    /// 5 in one file, and 2 in the file that completes it.
+    fn strict_receipt_cases() -> Vec<(serde_json::Value, Receipt)> {
+        let receipts: serde_json::Value = serde_json::from_str(include_str!(
             "../../../test-vectors/receipt/receipt-v1.json"
         ))
         .unwrap();
-        let seed: [u8; 32] = hex_field(&receipt_doc["test_key"]["ed25519_seed"]);
-        let sk = SigningKey::from_bytes(&seed);
-        assert_eq!(
-            sk.verifying_key().to_bytes(),
-            hex_field::<32>(&c["public_key"])
-        );
-        let r = &receipt_doc["valid"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["name"] == "empty-metadata")
-            .unwrap()["receipt"];
-        let receipt = Receipt {
-            version: u8::try_from(r["version"].as_u64().unwrap()).unwrap(),
-            task_id: hex_field(&r["task_id"]),
-            input_commitment: hex_field(&r["input_commitment"]),
-            output_commitment: hex_field(&r["output_commitment"]),
-            executor: Address(hex_field(&c["receipt"]["executor"])),
-            metadata: vec![],
-            signature: hex_field(&c["signature"]),
-        };
-        assert_eq!(receipt.receipt_hash().0, hex_field::<32>(&c["message"]));
-        let backend = make_backend();
-        backend.ensure_genesis(&Genesis::dev()).unwrap();
-        let addr = fund_with_nonce(&backend, &sk, 10, 0);
-        let height = backend.storage.get_latest_height().unwrap();
-        let block = build_valid_block(&backend, vec![signed_anchor_tx(&sk, 0, receipt)]);
-        let err = backend.apply_block(&block).unwrap_err();
-        assert!(
-            matches!(err, ApplyBlockError::InvalidReceiptSignature(0)),
-            "{err}"
-        );
-        assert_eq!(backend.storage.get_latest_height().unwrap(), height);
-        assert_eq!(account(&backend, addr).nonce, 0);
+        let mut out = Vec::new();
+        for (fixture, count) in [
+            (STRICT_SIGNATURE_FIXTURE, 5),
+            (
+                include_str!(
+                    "../../../test-vectors/signature/ed25519-strict-receipt-block-v1.json"
+                ),
+                2,
+            ),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let before = out.len();
+            for c in doc["cases"].as_array().unwrap().iter().filter(|c| c["kind"] == "receipt") {
+                let r = &receipts["valid"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["name"] == c["receipt"]["receipt_vector"])
+                    .unwrap()["receipt"];
+                assert_eq!(r["metadata"]["length"].as_u64(), Some(0));
+                let receipt = Receipt {
+                    version: u8::try_from(r["version"].as_u64().unwrap()).unwrap(),
+                    task_id: hex_field(&r["task_id"]),
+                    input_commitment: hex_field(&r["input_commitment"]),
+                    output_commitment: hex_field(&r["output_commitment"]),
+                    executor: Address(hex_field(&c["receipt"]["executor"])),
+                    metadata: vec![],
+                    signature: hex_field(&c["signature"]),
+                };
+                assert_eq!(receipt.receipt_hash().0, hex_field::<32>(&c["message"]));
+                out.push((c.clone(), receipt));
+            }
+            assert_eq!(out.len() - before, count, "receipt cases");
+        }
+        out
+    }
+
+    /// Every receipt case, where a node checks receipts: rule (h) in
+    /// `apply_block`, and admission. A bad executor key never reaches rule
+    /// (h) there: the sender must be the executor (rule g), and the same key
+    /// then signs the transaction, which rule (c) refuses first.
+    #[tokio::test]
+    async fn a_node_refuses_every_receipt_the_strict_definition_rejects() {
+        let sk = SigningKey::from_bytes(&[0x2Au8; 32]);
+        let (mut past_h, mut refused_by_h, mut refused_by_c) = (0, 0, 0);
+        for (c, receipt) in strict_receipt_cases() {
+            let name = c["name"].as_str().unwrap();
+            let valid = c["expected"] == "valid";
+            assert_eq!(verify_receipt_signature(&receipt), valid, "{name}");
+            let mut tx = signed_anchor_tx(&sk, 0, receipt.clone());
+            let signer_is_sound = receipt.executor == tx.sender;
+            let backend = make_backend();
+            backend.ensure_genesis(&Genesis::dev()).unwrap();
+            fund_with_nonce(&backend, &sk, 10, 0);
+            if !signer_is_sound {
+                // From a sound sender, the transaction fails at rule (g).
+                let err = backend.apply_block(&build_valid_block(&backend, vec![tx])).unwrap_err();
+                assert!(
+                    matches!(err, ApplyBlockError::SenderExecutorMismatch(0)),
+                    "{name}: {err}"
+                );
+                // From the executor itself: with these keys, the signature of
+                // the case satisfies the equation for every message.
+                tx = signed_anchor_tx(&sk, 0, receipt.clone());
+                tx.sender = receipt.executor;
+                tx.signature = receipt.signature;
+            }
+            let mut funded = Account::new(tx.sender);
+            funded.balance = 10;
+            backend.storage.put_account(&tx.sender, &funded).unwrap();
+
+            let err =
+                backend.apply_block(&build_valid_block(&backend, vec![tx.clone()])).unwrap_err();
+            let refused = backend.submit_transaction(tx.clone()).await.unwrap_err().to_string();
+            if valid {
+                // Past rule (h): what stops it is that no task is registered.
+                assert!(
+                    matches!(err, ApplyBlockError::TaskNotRegistered(0)),
+                    "{name}: {err}"
+                );
+                assert!(
+                    refused.contains("not a registered task"),
+                    "{name}: {refused}"
+                );
+                past_h += 1;
+            } else if signer_is_sound {
+                assert!(
+                    matches!(err, ApplyBlockError::InvalidReceiptSignature(0)),
+                    "{name}: {err}"
+                );
+                assert!(
+                    refused.contains("invalid receipt signature"),
+                    "{name}: {refused}"
+                );
+                refused_by_h += 1;
+            } else {
+                assert!(
+                    matches!(err, ApplyBlockError::InvalidSignature(0)),
+                    "{name}: {err}"
+                );
+                assert!(refused.contains("invalid signature"), "{name}: {refused}");
+                refused_by_c += 1;
+            }
+            assert_eq!(backend.storage.get_latest_height().unwrap(), 0, "{name}");
+            assert_eq!(
+                backend.storage.get_account(&tx.sender).unwrap(),
+                Some(funded),
+                "{name}"
+            );
+            assert!(
+                !backend.storage.has_receipt(&receipt.task_id).unwrap(),
+                "{name}"
+            );
+            assert_eq!(backend.mempool.read().await.len(), 0, "{name}");
+        }
+        // (h): s + L, R of order 1, the cofactored equation only, and a
+        // non-canonical R. (c): a key of order 1, and a non-canonical key.
+        assert_eq!((past_h, refused_by_h, refused_by_c), (1, 4, 2));
     }
 
     // ── RFC 0006 §1: the node starts from a genesis file (S1-4) ───────

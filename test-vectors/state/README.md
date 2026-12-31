@@ -1,5 +1,8 @@
 # State commitment vectors
 
+This directory holds two files. `repeated-transactions-v1.json` is described
+[at the end](#copies-of-a-transaction).
+
 `state-root-v1.json` holds neutral, language-agnostic vectors for the state
 commitment of RFC 0006 §4 and rule (w) of §5. Neither implementation owns it.
 
@@ -62,13 +65,37 @@ and §4 written from the RFC text. Task and receipt bytes are inputs, from
 `compute-task-v1.json` and `anchor-binding-v2.json`, and are checked against
 each other.
 
+`test-vectors/derivation` holds a derivation anyone can run again. It derives
+the task and receipt bytes from their fields as well.
+
 ## Consumers
 
-- `crates/mbongo-core/src/state.rs`: recomputes every encoding and root from
-  the listed entries.
-- `crates/mbongo-node/src/backend/tests/state_commitment.rs`: signs the
-  transactions for the file's `chain_id`, produces each block on a real node,
-  checks the node's `state_root` and entries against the file, and has a
-  second node apply every block.
+| Consumer | Checks |
+|---|---|
+| `crates/mbongo-core/tests/state_root_vectors.rs` | every encoding and root, recomputed from the listed entries |
+| `crates/mbongo-node/src/backend_state_tests.rs` | signs the transactions for the file's `chain_id`, produces each block on a real node, checks the node's `state_root` and entries against the file, and has a second node apply every block |
+| `sdk/typescript/test/state-root.test.mjs` | every entry, encoding and root, recomputed in TypeScript from the listed entries. The SDK has no state-root function; its task and receipt encoders are used |
 
 The test keys are public. They are for these vectors only.
+
+## Copies of a transaction
+
+`repeated-transactions-v1.json` holds exact copies, signature included, of a
+`Stake`, a `ComputeTask` and an `AnchorReceipt`. It uses the genesis, keys and
+transactions of `state-root-v1.json`. RFC 0006 *Testing* asks for these cases
+for each transaction type. Those of `Transfer` are in
+`../transaction/nonce-boundary-v2.json`.
+
+| Type | A stored copy | A second copy in one block | Two copies of a stored one |
+|---|---|---|---|
+| `Stake` | skipped | `InvalidNonce` | both skipped |
+| `ComputeTask` | `TaskAlreadyRegistered` | `InvalidNonce` | not asked for: the first is refused |
+| `AnchorReceipt` | `TaskIdAlreadyAnchored` | `InvalidNonce` | not asked for: the first is refused |
+
+A task or a receipt sent again under the next nonce is another transaction. It
+fails as `TaskRepeatedInBlock` or `TaskIdRepeatedInBlock`, which tests in
+`crates/mbongo-node/src/backend.rs` cover.
+
+`crates/mbongo-node/src/backend_state_tests.rs` applies the seven blocks on a
+node, and `../derivation` derives their outcomes. The SDK executes no block, so
+it does not read this file.
