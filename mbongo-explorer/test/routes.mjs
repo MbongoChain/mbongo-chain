@@ -142,6 +142,11 @@ async function page(p) {
   return { status: res.status, html: await res.text() };
 }
 const text = (html) => html.replace(/<!-- -->/g, "");
+// Next.js writes the build id, 21 random characters, into the script data of
+// every page. No reader sees it, and it can spell a word looked for here, "tPs"
+// for one. Only the id is left out: the rest of the page is searched as before.
+const BUILD_ID = readFileSync(path.join(DIR, ".next", "BUILD_ID"), "utf8").trim();
+const showsStatistics = (html, buildId) => /peers|throughput|TPS|block time avg|interval/i.test(text(html).replaceAll(buildId, " "));
 // The value cell of the "Transaction hash" detail row, or null if there is none.
 const hashRow = (html) => /<dt class="detail-label">Transaction hash<\/dt><dd class="detail-value">([\s\S]*?)<\/dd>/.exec(html)?.[1] ?? null;
 const short = (x) => `${x.slice(0, 10)}…${x.slice(-8)}`;
@@ -170,7 +175,27 @@ try {
   check("/ shows the tip hash in full, with a copy control", t.includes(`>${HASH(TIP)}</code>`) && r.html.includes('aria-label="Copy block hash"'));
   check("/ shows the latest producer and block time", t.includes(`>${AUTHORITY}</code>`) && t.includes("2023-11-14 22:13:23 UTC"));
   check("/ shows the network status with its explanation", t.includes("Network status") && t.includes("chain ID matches the configured network"));
-  check("/ invents no statistics", !/peers|throughput|TPS|block time avg|interval/i.test(t));
+  check("/ invents no statistics", !showsStatistics(r.html, BUILD_ID));
+  {
+    // Both ways, on this same page: a build id that spells TPS changes nothing,
+    // where a search that kept it would find it; and a statistic put before the
+    // reader is found, with either build id.
+    const unlucky = "q7Zk_tPsW2x-Vb9LmR4eY";
+    const renamed = r.html.replaceAll(BUILD_ID, unlucky);
+    check(
+      "/ carries its build id, and one that spells TPS changes nothing",
+      BUILD_ID.length > 0 &&
+        r.html.includes(BUILD_ID) &&
+        showsStatistics(renamed, "not the build id") &&
+        showsStatistics(renamed, unlucky) === showsStatistics(r.html, BUILD_ID),
+    );
+    const shown = ["Peers 4", "Throughput 12", "TPS 12", "12 tps", "Block time avg 1 s", "Interval 1 s"];
+    const withText = (html, s) => html.replace("</main>", `<p>${s}</p></main>`);
+    check(
+      "/ a statistic shown to the reader is still found",
+      shown.every((s) => withText(r.html, s) !== r.html && showsStatistics(withText(r.html, s), BUILD_ID) && showsStatistics(withText(renamed, s), unlucky)),
+    );
+  }
   check(
     "/ table is a labelled, focusable scroll region with header cells",
     /class="table-scroll" role="region" aria-label="[^"]+" tabindex="0"/.test(r.html) &&
