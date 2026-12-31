@@ -14,7 +14,7 @@
 
 ## A. Conditions before this can become a lock
 
-**State on 2026-12-31: not ready to lock.** K8 and K9 are open, and K3 lacks one confirmation. The tests of K6 and the
+**State on 2026-12-31: not ready to lock.** K8 and K9 are open. K3 was decided on 2026-12-31. The tests of K6 and the
 tools of K7 are on `dev` since `108b2ec7`, and the node announces the draft since `e763c79f`. Its final names need another
 commit, so the commit to lock is a later one and is not known. The evidence of K6 and K7 has to be taken on it: what exists
 today is a rehearsal.
@@ -23,12 +23,12 @@ today is a rehearsal.
 |---|---|---|---|---|
 | K1 | Amendment 0007-A1 accepted | `RFC_PROCESS.md` | **Met** | Accepted 2026-12-28 by the sole maintainer, after the 7 days. The written adversarial review is a self-review, not an independent one. #304, `44c10c43` |
 | K2 | Storage schema 5 merged, after K1 | RFC 0007 §6 | **Met** | #303, `5eec67bf` |
-| K3 | Activation of schema 5 confirmed: does an external schema-4 database have to be preserved? | RFC 0007 §6, *Activation condition* | **Partly** | Answered for `mbongo-private-1`: it stays on schema 4, on its own branch (section 6). **Missing:** the owner's written confirmation that no other external schema-4 database must be kept |
+| K3 | Activation of schema 5 confirmed: does an external schema-4 database have to be preserved? | RFC 0007 §6, *Activation condition* | **Met** | Decided by the maintainer on 2026-12-31: `mbongo-private-1` is the only one that the project undertakes to keep and maintain for the MVP. It stays on schema 4, on its own branch ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8247497589), section 6) |
 | K4 | RPC version of the location lookup chosen | RFC 0007 Q1 | **Met** | `rpc_v0.4`, 2026-12-29. Method: #371, `3c0d46ca`. SDK and Explorer: #372, `54e1a737`. One real node: EXP-4B4, below |
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
 | K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | Rehearsed on `108b2ec7`, where the gaps of the tests are filled. No evidence exists for the commit to lock. See *K6* below |
 | K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | The tools are merged (#373) and were rehearsed on `108b2ec7`. No evidence exists for the commit to lock. See *K7* below |
-| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | On `e763c79f`, the merge of #375, the node announces the v0.5 draft. The final names, the activation line and `data.kind` remain. See *K8* below |
+| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Partly** | On `e763c79f`, the merge of #375, the node announces the v0.5 draft. The final names and `data.kind` remain. See *K8* below |
 | K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
 | K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
@@ -99,12 +99,11 @@ passed, Devnet Convergence among them. The live SEV-SNP job was **skipped**. In 
   24 sources, the strict target was met in the three passes.
 
 #375 also corrected `storage_invariants.md`: its line on the block hash covers the whole block (RFC 0006 §3), and its
-activation line records the decision on `mbongo-private-1`.
+activation line records the decision on `mbongo-private-1`. This pull request completes that line with the decision on K3.
 
 **What remains:**
 - **The final names of the node**, in the commit that makes both documents `CANDIDATE`. #375 proposes the order of the
   steps. The maintainer has not decided it.
-- **The end of the activation line** in `storage_invariants.md`, which waits for K3.
 - **`rpc_v0.4.md`:** one open point, whether the `data.kind` values are contract.
 
 A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A5 and A6 of the forwarding
@@ -242,6 +241,10 @@ The rules in full are in [`storage_invariants.md`](../architecture/storage_invar
 
 **Schema 4 is kept for `mbongo-private-1` only.** By the maintainer's decision, that network stays on schema 4, and its
 future binaries come only from the protected branch `maintenance/mbongo-private-1-schema4` (`448df72b`), never from `dev`.
+It is the only external schema-4 database that the project undertakes to keep and maintain for the MVP
+([decision of 2026-12-31](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8247497589)).
+- That decision sets what is maintained. It authorizes no migration and no deletion of data: each needs its own
+  authorization.
 - This lock's storage section will not describe that network. The lock moves nothing there.
 - No binary built from `dev` since `5eec67bf` may be run on its directories. It would refuse them and leave them
   unchanged.
