@@ -284,16 +284,8 @@ fn forward_listener_config(
         .map_err(|e| format!("--forward-listener {e}"))
 }
 
-/// The protocol lock this binary implements (informational; see the lock).
-const PROTOCOL_AUTHORITY: &str = "PROTOCOL_LOCK_v0.4";
-
 /// How often expired transactions are swept when no block commits.
 const MEMPOOL_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-/// The RPC contract this binary serves (informational).
-const RPC_AUTHORITY: &str = "rpc_v0.3";
-/// The on-disk schema this binary writes (informational; the storage layer
-/// is the authority and stamps it itself).
-const STORAGE_SCHEMA: u32 = 5;
 
 /// Diagnostic builds count every heap allocation (S3 A2.2a, `alloc-stats`).
 #[cfg(feature = "alloc-stats")]
@@ -396,10 +388,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!("Starting Mbongo Chain node...");
-    // Operator version visibility (not a protocol field, not negotiated):
-    // the authority this binary implements. See
-    // docs/specs/PROTOCOL_LOCK_v0.4.md and docs/runbooks/DEVNET_V0.4_OPERATIONS.md.
-    println!("  Protocol: {PROTOCOL_AUTHORITY} ({RPC_AUTHORITY}, storage schema {STORAGE_SCHEMA})");
+    // Operator version visibility (not a protocol field, not negotiated).
+    println!("{}", mbongo_node::version::banner());
     println!("  Genesis:  {}", selected.source);
     println!("  Chain id: {}", selected.genesis.chain_id);
     println!("  RPC:      http://{rpc_addr}");

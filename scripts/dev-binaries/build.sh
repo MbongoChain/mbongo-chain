@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the unpublished development binaries, protocol v0.4, and describe them.
+# Build the unpublished development binaries, and describe them.
 #
 # Runs inside rust:1.94.0-bookworm pinned by digest. The workflow
 # .github/workflows/dev-binaries.yml and a manual build run this same script,
@@ -34,6 +34,10 @@ apt-get install -y -qq --no-install-recommends clang libclang-dev pkg-config lib
 git config --global --add safe.directory "$PWD"
 COMMIT=$(git rev-parse HEAD)
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then DIRTY=true; else DIRTY=false; fi
+
+# What the node itself announces, from its one definition.
+PROTOCOL=$(sed -n 's/^pub const PROTOCOL_AUTHORITY: &str = "\(.*\)";$/\1/p' crates/mbongo-node/src/version.rs)
+[ -n "$PROTOCOL" ] || { echo "error: no PROTOCOL_AUTHORITY in version.rs" >&2; exit 1; }
 
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 if [ "$HOST" != "$TARGET" ]; then
@@ -71,7 +75,7 @@ cat > "$OUT/metadata.json" <<EOF
   "schema": "mbongo-dev-binaries:v1",
   "published": false,
   "reproducible": "not established",
-  "protocol": "v0.4",
+  "protocol": "$PROTOCOL",
   "source_commit": "$COMMIT",
   "source_ref": "${GITHUB_REF:-manual}",
   "source_tree_modified": $DIRTY,
