@@ -93,11 +93,10 @@ Each `t` is the whole SCALE encoding of a transaction, signature included, in
 body order. Each `len` is its length in bytes, as a `u32` little-endian.
 
 - **The normative decision.** The maintainer adopted this rule on 2026-12-30 for
-  the future protocol lock v0.5:
+  the protocol lock v0.5:
   [decision K10](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8215858380).
-  Its text is section 3.1 of the draft lock, `docs/specs/PROTOCOL_LOCK_v0.5.md`,
-  in that pull request. It takes effect with that lock. Until then Lock v0.4 is
-  the current one, and no document in force states the exact layout.
+  Its text is section 3.1 of `docs/specs/PROTOCOL_LOCK_v0.5.md`, in force since
+  2027-01-01. No earlier lock states the exact layout.
 - **What the vectors show.** This derivation finds the committed
   `transactions_root` of `compute-task-rpc-v3`, and, through the block hash, the
   value in `transaction-location-v1`. That shows the vectors, the implementation

@@ -4,7 +4,7 @@ Guides for people who integrate with MbongoChain without working on the blockcha
 
 | | |
 |---|---|
-| **Status** | **INFORMATIVE** (2026-12-17). Everything here was run as written, unless it says otherwise. Protocol v0.5 is not locked: formats can still change |
+| **Status** | **INFORMATIVE** (2026-12-17). Everything here was run as written, unless it says otherwise. Protocol v0.5 has been locked since 2027-01-01 ([lock](../specs/PROTOCOL_LOCK_v0.5.md)) |
 | **Where you can use it** | On your own machine, with the built-in dev network. The project's own network is private: access is by its operator's authorization. **There is no public testnet and no mainnet** |
 | **Not here** | Addresses, keys or settings of the private network. Its operators give them directly |
 

@@ -13,17 +13,16 @@ Mbongo Chain verifies cryptographic receipts from off-chain AI inference. It doe
 
 ## Current Status
 
-**Protocol:** v0.4 (compute task commitment, RFC 0005, on the v0.3 receipt-anchoring base) — tag `v0.4-devnet-stable` @ `fcec8ddc`; SDK `@mbongo/sdk` 0.2.0
+**Protocol:** v0.5 (chain identity and authenticated blocks, RFC 0006, on the v0.4 compute task commitment) — tag `v0.5-devnet-stable` @ `53e5c499`. The published SDK, `@mbongo/sdk` 0.2.0, is for v0.4 only: for v0.5, use the one in this repository ([how](./docs/integration/API_AND_SDK.md))
 
 **Branch:** All development targets `dev`. PRs must target `dev`.
 
-> v0.4 activates on a clean version boundary: fresh genesis, wiped data
-> directories, storage schema 3, and stricter receipt validity (a receipt
-> must answer a committed `ComputeTask`). It is not a wire-format change to
-> receipts, and the P2P strings are unchanged, so v0.3 and v0.4 nodes must
-> never share a network; see
-> [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md) for the
-> migration procedure. This is a devnet release — not mainnet-ready.
+> v0.5 activates on a clean version boundary: a network starts from its own
+> genesis file, in empty data directories, on storage schema 5. Nothing is
+> migrated: a directory of an earlier schema is refused and left unchanged.
+> Nodes of another version or network do not negotiate. See
+> [PROTOCOL_LOCK_v0.5.md](./docs/specs/PROTOCOL_LOCK_v0.5.md). This is a
+> devnet protocol version, not a product release, and not mainnet-ready.
 
 ### Implemented Now
 
@@ -280,7 +279,8 @@ the `ping` method.
 | [ARCHITECTURE_OVERVIEW_FOR_NEW_DEVS.md](./docs/ARCHITECTURE_OVERVIEW_FOR_NEW_DEVS.md) | Layer separation and block flow |
 | [architecture/compute-receipts.md](./docs/architecture/compute-receipts.md) | Receipt anchoring: data model, cryptographic domains, validation, storage |
 | [development/compute-receipts.md](./docs/development/compute-receipts.md) | Building, signing, anchoring and verifying receipts with the SDK |
-| [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md) | Current frozen surfaces, migration, versioning rules |
+| [PROTOCOL_LOCK_v0.5.md](./docs/specs/PROTOCOL_LOCK_v0.5.md) | Current frozen surfaces, and the evidence for the lock |
+| [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md) | Superseded v0.4 lock (historical) |
 | [PROTOCOL_LOCK_v0.3.md](./docs/specs/PROTOCOL_LOCK_v0.3.md) | Superseded v0.3 lock (historical) |
 | [PROTOCOL_LOCK_v0.2.md](./docs/specs/PROTOCOL_LOCK_v0.2.md) | Superseded v0.2 lock (historical) |
 | [COMPUTE_INTERFACE_v0.1.md](./docs/specs/COMPUTE_INTERFACE_v0.1.md) | Future receipt spec (no implementation in v0.2) |
@@ -313,10 +313,11 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md).
 |---------|-----------|-------|
 | **v0.2** | Devnet stable | Multi-node devnet, single producer, block sync. **SUPERSEDED by v0.3.** |
 | **v0.3** | Receipt anchoring devnet | RFC 0002 implemented: typed transaction payloads, `AnchorReceipt` consensus rules, receipts column family, protocol string bump. Network-incompatible with v0.2; fresh genesis. **SUPERSEDED by v0.4** (see [PROTOCOL_LOCK_v0.3.md](./docs/specs/PROTOCOL_LOCK_v0.3.md)). |
-| **v0.4** | Compute task commitment devnet | RFC 0005 implemented: `ComputeTask` payload, `task_id`, rules (k)–(s), tasks column family (schema 3), receipts bound to committed tasks, rpc_v0.3, reference worker and conformance suite off-chain. Fresh genesis. **FROZEN** (see [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md)). |
+| **v0.4** | Compute task commitment devnet | RFC 0005 implemented: `ComputeTask` payload, `task_id`, rules (k)–(s), tasks column family (schema 3), receipts bound to committed tasks, rpc_v0.3, reference worker and conformance suite off-chain. Fresh genesis. **SUPERSEDED by v0.5** (see [PROTOCOL_LOCK_v0.4.md](./docs/specs/PROTOCOL_LOCK_v0.4.md)). |
+| **v0.5** | Chain identity and authenticated blocks devnet | RFC 0006 and RFC 0007 implemented: genesis file and `chain_id`, network-bound transaction signatures, signed blocks, state commitment, strict Ed25519, transaction location index (schema 5), rpc_v0.4. Fresh genesis. **FROZEN** (see [PROTOCOL_LOCK_v0.5.md](./docs/specs/PROTOCOL_LOCK_v0.5.md)). |
 | **MVP v0.1** | First product (frozen scope) | One client (Kaayu), one workload (CV text → JSON profile), one Mbongo-operated CPU worker on llama.cpp with a pinned open model, data off-chain on the PUBLIC profile, anchored receipt verified by the client. No protocol change. See [docs/product/MVP_v0.1.md](./docs/product/MVP_v0.1.md). **RELEASED** as `mvp-v0.1.0` (controlled launch; see [MVP_v0.1.0_RELEASE.md](./docs/product/MVP_v0.1.0_RELEASE.md)); **superseded, do not deploy it**: build from a verified `dev` commit as [PRIVATE_NETWORK_DEPLOYMENT.md](./docs/runbooks/PRIVATE_NETWORK_DEPLOYMENT.md) describes, until the next release; next: observation only ([POST_MVP_KAAYU_OBSERVATION.md](./docs/product/POST_MVP_KAAYU_OBSERVATION.md)). |
 | **Private alpha** | Compute on a private network | Running since 2026-12-15 on three machines, with a producer run by one operator. Since 2026-12-17: an isolated Linux provider with a real model (Qwen3-4B, CPU), accepted accounts with limits, signed declarations, an operator's console, and [Mbongo Chat](./mbongo-chat/README.md) for invited people, with several providers, fallback and a verified receipt for each answer. Synthetic, non-sensitive text only. Protocol unchanged. **Next: a first external provider** ([what it takes](./docs/integration/FIRST_EXTERNAL_PROVIDER.md)), then GPU and streaming, each with its own decision. No public access, no payment. |
-| **v0.5+** | Compute verification expansion | Receipt RPC activation, challenge mechanism, PoS minimal, SDK release. |
+| **After v0.5** | Compute verification expansion | Receipt RPC activation, challenge mechanism, PoS minimal, SDK release. |
 | **v1.0** | Verified inference primitive | Receipt verification live. No on-chain AI execution. |
 | **v2+** | Optional PoUW | On-chain execution as opt-in extension. PoUW, TEE, ZK-ML are **future** — not current. |
 

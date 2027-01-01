@@ -1,8 +1,10 @@
 # RFC 0007 — Transaction Location Index and Read-only Lookup
 
-**Status:** Accepted — sole-maintainer
+**Status:** Released — sole-maintainer
 **Governance mode:** SINGLE_MAINTAINER
-**Accepted:** 2026-12-08
+**Accepted:** 2026-12-08; amendment 0007-A1, 2026-12-28 (#304)
+**Implemented:** 2026-12-29 — index and storage schema 5 #303, `get_transaction_location` #371, SDK and Explorer #372
+**Released:** 2027-01-01 — [PROTOCOL_LOCK_v0.5.md](../specs/PROTOCOL_LOCK_v0.5.md) (FROZEN); git tag `v0.5-devnet-stable` on `53e5c499`
 **Accepted by:** @gkalombo21 (author)
 **Independent Core Maintainer review:** unavailable — `E(R) = 0` at acceptance
 **READY_FOR_REVIEW:** 2026-11-30T21:03:41Z (PR #302); cooling period completed 2026-12-07T21:03:41Z

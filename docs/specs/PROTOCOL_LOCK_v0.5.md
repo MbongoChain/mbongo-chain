@@ -1,34 +1,38 @@
 # PROTOCOL LOCK v0.5 — Chain Identity and Authenticated Blocks
 
-> **CANDIDATE. NOT IN FORCE.** [`PROTOCOL_LOCK_v0.4.md`](PROTOCOL_LOCK_v0.4.md) stays the current lock. This document
-> freezes nothing yet. It takes effect when every condition of [section A](#a-conditions-before-this-can-become-a-lock) is
-> met, the maintainer has approved it (gate G4), and the tag `v0.5-devnet-stable` is on the commit that was qualified.
+> **FROZEN. IN FORCE since 2027-01-01,** with the tag `v0.5-devnet-stable`. Any change to a locked surface needs an
+> accepted RFC, under [`RFC_PROCESS.md`](../RFC_PROCESS.md).
 
 | | |
 |---|---|
-| **Status** | CANDIDATE (2027-01-01) |
+| **Status** | FROZEN (2027-01-01) |
+| **Git tag** | `v0.5-devnet-stable`, annotated, on `53e5c499f848fadd42935b08379eb153a8f2e279` |
+| **Supersedes** | [PROTOCOL_LOCK_v0.4](PROTOCOL_LOCK_v0.4.md) |
 | **Authorizing RFC** | [RFC 0006](../rfcs/0006-chain-identity-authenticated-blocks.md), accepted. [RFC 0007](../rfcs/0007-transaction-location-index.md), accepted, with its amendment 0007-A1 (accepted 2026-12-28) |
-| **Read from** | `dev` `54e1a737`: every value below was read there, in the code or in a test vector. Read again for this candidate on 2027-01-01: [the values, read again](#the-values-read-again) |
-| **Will supersede** | PROTOCOL_LOCK_v0.4 |
-| **Git tag** | `v0.5-devnet-stable`: not created |
+| **Approval** | Gate G4, by the maintainer, 2027-01-01 ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8275423434)) |
+| **Read from** | `dev` `54e1a737`: every value below was read there, in the code or in a test vector. Read again for the candidate on 2027-01-01: [the values, read again](#the-values-read-again) |
 
-## A. Conditions before this can become a lock
+**This text and the tagged one.** The copy of this document at the tag says `CANDIDATE`, and shows K6, K7 and K9 as open:
+it could not name the commit that holds it, nor the evidence about it. The present text was written after the tag, by a
+change of documents only. It adds that evidence and says that the lock is in force. It changes no rule or value of
+section C.
 
-**State on 2027-01-01: a candidate, not qualified.** K6, K7 and K9 are open. The commit to lock is the one that the merge of
-[#336](https://github.com/MbongoChain/mbongo-chain/pull/336) creates on `dev`. This document is part of that commit, so it cannot name it, and it
-cannot hold the evidence about it. Every run before that commit is a rehearsal.
+## A. Conditions of this lock, and their evidence
 
-**Order of the freeze,** decided by the maintainer on 2026-12-31:
-1. The corrections of two tests are merged: [#376](https://github.com/MbongoChain/mbongo-chain/pull/376), `0b9e46a0`.
-2. #336 makes this document and `rpc_v0.4.md` `CANDIDATE`, with the final names of the node. The maintainer authorizes its
-   merge on the exact commit.
-3. K6 and K7 are qualified together on the exact commit that the merge creates on `dev`, by its push CI, Devnet Convergence
-   included.
-4. The maintainer decides on S3 (#207), then on G4.
-5. After that approval, the tag is created on the qualified commit.
+**All ten are met.** The locked commit is `53e5c499f848fadd42935b08379eb153a8f2e279`, which the merge of
+[#336](https://github.com/MbongoChain/mbongo-chain/pull/336) created on `dev`. Its tree is the one of the candidate that
+CI had tested, `8291f2a52933b1fd1720f0eec72775e5013269fc`.
 
-If a correction is needed after step 2, the commit it creates on `dev` is the new candidate, and step 3 starts again. The
-evidence and the decisions of steps 3 to 5 are recorded in #336, and then by a later commit that changes documents only.
+**Order of the freeze,** decided by the maintainer on 2026-12-31, and done:
+1. The corrections of two tests were merged: [#376](https://github.com/MbongoChain/mbongo-chain/pull/376), `0b9e46a0`.
+2. #336 made this document and `rpc_v0.4.md` `CANDIDATE`, with the final names of the node. The maintainer authorized
+   its merge on the exact commit.
+3. K6, K7 and K8 were qualified together on the commit that the merge created, by its push CI, Devnet Convergence
+   included ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8273058807)).
+4. The maintainer approved S3 in the scope that G4 needs
+   ([record](https://github.com/MbongoChain/mbongo-chain/issues/207#issuecomment-8275380057)), then G4
+   ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8275423434)).
+5. The tag was created on the qualified commit.
 
 | # | Condition | Required by | State | Evidence, and the commit it is about |
 |---|---|---|---|---|
@@ -37,28 +41,37 @@ evidence and the decisions of steps 3 to 5 are recorded in #336, and then by a l
 | K3 | Activation of schema 5 confirmed: does an external schema-4 database have to be preserved? | RFC 0007 §6, *Activation condition* | **Met** | Decided by the maintainer on 2026-12-31: `mbongo-private-1` is the only one that the project undertakes to keep and maintain for the MVP. It stays on schema 4, on its own branch ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8247497589), section 6) |
 | K4 | RPC version of the location lookup chosen | RFC 0007 Q1 | **Met** | `rpc_v0.4`, 2026-12-29. Method: #371, `3c0d46ca`. SDK and Explorer: #372, `54e1a737`. One real node: EXP-4B4, below |
 | K5 | Reconnection and the `submit_transaction` failure rule implemented | RFC 0006, Rollout 4 | **Met** | #307, `a20193f1`. Their tests pass on `54e1a737` (K6) |
-| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Not met** | To qualify on the commit to lock. Rehearsed on `108b2ec7`, where the gaps of the tests are filled. See *K6* below |
-| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Not met** | To qualify on the commit to lock, with K6. The tools are merged (#373) and were rehearsed on `108b2ec7`. See *K7* below |
-| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Met here** | This commit makes both documents `CANDIDATE` and gives the node its final names. Its tests refuse one without the other. They must pass on the commit to lock, with K6. See *K8* below |
-| K9 | Approval at gate G4 | Maintainer | **Open** | None. G4 also asks for S3's own approval. The decision log records none, and #207 is open |
+| K6 | Every item of RFC 0006, *Testing*, passes in CI on the exact commit to lock | RFC 0006, *Acceptance criteria* | **Met** | On `53e5c499`. See *K6* below |
+| K7 | Vectors derived independently, derived again at the lock, and consumed by Rust and by the SDK | RFC 0006, *Testing*; lock v0.4 §11 | **Met** | On `53e5c499`. See *K7* below |
+| K8 | `storage_invariants.md`, [`rpc_v0.4.md`](rpc_v0.4.md), `INDEX.md` and the node's constants agree | RFC 0006, Rollout 4 | **Met** | On `53e5c499`. See *K8* below |
+| K9 | Approval at gate G4 | Maintainer | **Met** | 2027-01-01, on `53e5c499` ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8275423434)). S3 was approved the same day, in the scope that G4 needs. #207 stays open |
 | K10 | The rule for `transactions_root` decided | Maintainer | **Met** | Section 3.1 adopted by the maintainer on 2026-12-30, as it stood at `11a39df2`. Record: [section F](#f-decision-transactions_root) |
 
-### K6: obtained, and still to produce
+### The run that qualified the commit
 
-| | Obtained, on `108b2ec7` | To produce, on the exact commit to lock |
-|---|---|---|
-| Items of *Testing* | Push run 52891689574, below | The same jobs, on a push to `dev`: Devnet Convergence does not run on a pull request |
-| The gaps of the tests | Filled by #373 | The new cases pass there |
-| Location lookup on a real node | EXP-4B4, one node, on the sources of `54e1a737` | Not an item of *Testing*. The maintainer decides whether to repeat it |
+Push [run 53078139629](https://github.com/MbongoChain/mbongo-chain/actions/runs/53078139629) on `53e5c499`, first attempt, not run again. 13 jobs succeeded
+and none failed. **One was skipped:** the live SEV-SNP job. No item of RFC 0006, *Testing*, needs it. K6, K7 and K8 rest on
+this run. What came before it was a rehearsal, and counts for no other commit.
 
-Nothing in the middle column counts for another commit, even if the code it tests did not change.
+### K6: the items of RFC 0006, *Testing*
 
-**Detail of what was obtained.** `108b2ec7` is the merge of #373 into `dev`. The first attempt of its push run
+- **The 22 items** were matched to named tests, or to a named result line of the run. None is missing and none failed. The
+  author of #336 made that matching.
+- **Devnet Convergence:** the step `Run devnet harness` succeeded. Three nodes agree on height and hash at the start, after
+  the producer restarts, after a follower restarts, and after the producer is down for 70 s.
+- **The replay harness and the compute vertical** passed.
+- **Rust Checks:** 1,690 passes, no failure, 20 ignored tests. The ignored ones are generators, measurements, tests that
+  need special hardware or multicast, and harnesses that other steps or jobs run.
+- **TypeScript SDK,** on Node 20.19.0 and on Node 24: 222 tests, no failure, none skipped.
+
+**The rehearsals, kept as history.**
+
+`108b2ec7` is the merge of #373 into `dev`. The first attempt of its push run
 ([run 52891689574](https://github.com/MbongoChain/mbongo-chain/actions/runs/52891689574)) succeeded: 13 jobs passed,
 Devnet Convergence and the compute vertical among them. The live SEV-SNP job was **skipped**. Rust Checks reported 1,682
 passes, no failure and 20 ignored tests. The TypeScript SDK ran on Node 20.19.0 and on Node 24.
 
-The earlier rehearsal, on `54e1a737`
+An earlier one, on `54e1a737`
 ([run 52678720799](https://github.com/MbongoChain/mbongo-chain/actions/runs/52678720799)), matched each item of *Testing*
 by hand to named tests, and found three places where the tests were narrower than the RFC. #373 filled them, and changed
 no product code:
@@ -75,18 +88,16 @@ The new cases found no difference between the node and RFC 0006.
 `54e1a737`) checked `get_transaction_location`, the SDK and the Explorer against one node on schema 5, with a restart. It
 says nothing about several nodes, a machine crash, `mbongo-private-1`, or the other items of RFC 0006.
 
-### K7: obtained, and still to produce
+### K7: the vectors
 
-| | Obtained | To produce, on the exact commit to lock |
-|---|---|---|
-| Independent derivation, in the repository | On `108b2ec7`: 15 files, 1,567 comparisons, no mismatch, on Node 20.19.0 and 24 | `node derive.mjs --self-test` passes there, in CI, with the same 15 files |
-| `state-root-v1` read in TypeScript | On `108b2ec7`: a test recomputes its 11 roots | The test passes there |
-| The files read by Rust and by TypeScript | On `108b2ec7`, as section 11 lists them | The same tests pass there |
-| Blobs of section 11 | Read at `108b2ec7` | Read again, and compared with section 11 |
+| | On `53e5c499` |
+|---|---|
+| Independent derivation, in the repository | `node derive.mjs --self-test`: 15 files, 1,567 comparisons, no mismatch, on Node 20.19.0 and on Node 24. The self-test has no failure |
+| `state-root-v1` read in TypeScript | The test that recomputes its 11 roots passes |
+| The files read by Rust and by TypeScript | The tests pass, as section 11 lists them |
+| Blobs of section 11 | Read again: 15 of 15 match |
 
-The evidence is in the same push run, in its Rust Checks and both TypeScript SDK jobs.
-
-Limits of what was obtained:
+Limits of this evidence:
 - **An earlier check, 2026-12-30.** A throwaway script with its own BLAKE3, strict Ed25519 and SCALE recomputed the 13
   files and `ed25519-strict-v1` at `54e1a737`: 651 comparisons, no mismatch. It is not in the repository, so it cannot be
   repeated from it.
@@ -96,17 +107,19 @@ Limits of what was obtained:
 - **Shared libraries.** The derivation uses the same `@noble` packages as the SDK.
 - **Review.** Only its author has reviewed it.
 
-### K8: what agrees in this commit
+### K8: what agrees in the locked commit
 
 - **The announcement.** At start-up the node prints `Protocol: PROTOCOL_LOCK_v0.5 (rpc_v0.4, storage schema 5)`. The compute
   vertical requires that exact line from each of its three nodes. The line is informational: no peer reads it. It names the
-  lock that this source implements. It does not say that the lock is in force: only the tag does.
+  lock that this source implements. It does not say that the lock is in force: only the tag does. In the qualifying run,
+  the vertical went past that check for its three nodes. Its log prints a summary, not the three lines.
 - **Its link to the documents.** The tests of `crates/mbongo-node/src/version.rs` require these names while this document and
   `rpc_v0.4.md` are both `CANDIDATE` or `FROZEN`, and refuse them while both are `DRAFT`. They also refuse two documents
   with different statuses.
 - **`storage_invariants.md`** describes schema 5, and records the decision on `mbongo-private-1` (K3). The comment of
   `crates/mbongo-storage/src/rocksdb.rs` that still waited for that decision now gives it.
-- **`INDEX.md`** lists both documents as `CANDIDATE`, not in force.
+- **`INDEX.md`** listed both documents as `CANDIDATE`, not in force. It now lists them as
+  in force, by the same change of documents as this text.
 
 The mechanism came with #375, merged at `e763c79f0de07a6f7cee1011bac92c448a11c8ca`. The first attempt of its push run
 ([run 52907101114](https://github.com/MbongoChain/mbongo-chain/actions/runs/52907101114)) succeeded, with the names of the
@@ -119,20 +132,21 @@ most, where the owner accepted up to +1.139788 and the target is under 1.
 The maintainer then decided the same for `not_authorized` and `producer_error` as the access control of the forward listener
 gives them, to `get_chain_info` too, and on that listener only ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8264549968)).
 [Section 4.4](rpc_v0.4.md#44-what-is-tested-and-what-was-only-read) separates what CI tests from what was only read. The
-tests that it needed come with this pull request.
+tests that it needed came with #336.
 
 ### The values, read again
 
-Done on 2027-01-01, by comparing Git objects of `54e1a737` with this candidate:
+Done on 2027-01-01, by comparing Git objects of `54e1a737` with the candidate:
 - `crates/mbongo-core`, `crates/mbongo-compute/src` and `sdk/typescript/src` are the same trees.
 - In the sources of `mbongo-storage`, `mbongo-network` and `mbongo-node`, outside tests, only comments and the announcement
   of K8 changed. So each value of section C that was read there is the same.
 - The 15 vectors have the blobs that section 11 lists.
 
-This is a reading, not a qualification: K6 and K7 stay open. Line numbers in section F are those of `54e1a737`.
+This was a reading, before the qualification. Line numbers in section F are those of `54e1a737`.
 
-A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A5 and A6 of the forwarding
-listener) concern a node's resources and latency, not these surfaces, and stay open.
+A lock is not S4 acceptance, and S4 comes after it. The open findings of S4 (criteria A1, A4, A5 and A6 of the forwarding
+listener) concern a node's resources and latency, not these surfaces, and stay open. The evidence still due for AC4, AC9 and
+AC10 is listed in [#208](https://github.com/MbongoChain/mbongo-chain/issues/208#issuecomment-8275380769).
 
 ## B. v0.4 to v0.5: what changes
 
@@ -156,7 +170,7 @@ its encoding and `task_id`; `Receipt`, its encoding, hash and signed bytes; rule
 `MAX_EXECUTION_SPEC_BYTES` (1,024); the receipt metadata bound (4,096); P2P message shapes, framing (16 MiB) and
 `MAX_RANGE` (256).
 
-## C. Surfaces to lock
+## C. Locked surfaces
 
 ### 1. Genesis and network identity
 
@@ -192,7 +206,7 @@ Code: `BLOCK_SIGNING_DOMAIN` and `compute_transactions_root`, `primitives.rs`. V
 #### 3.1 `transactions_root` (rule adopted on 2026-12-30)
 
 The maintainer adopted the text quoted here as the normative rule for v0.5 ([section F](#f-decision-transactions_root)).
-It takes effect with this lock. Until then v0.4 stays the current lock.
+It took effect with this lock.
 
 > `transactions_root` is the 32-byte BLAKE3 hash of the concatenation, for each transaction of the body, of the length
 > of its encoding and then the encoding itself:
@@ -251,7 +265,7 @@ Code: `crates/mbongo-core/src/state.rs`, `account.rs`. Vectors: `state-root-v1` 
 
 ### 6. Storage
 
-**To be locked: schema 5,** which `dev` has written since #303 (`5eec67bf`). Ten column families: the default one, and
+**Locked: schema 5,** which `dev` has written since #303 (`5eec67bf`). Ten column families: the default one, and
 `accounts`, `blocks`, `transactions`, `meta`, `height_index`, `tx_seq_index`, `receipts`, `tasks` and `tx_locations`.
 - `tx_locations` maps a transaction hash to 12 bytes: the height (`u64`, big-endian), then the position in the body
   (`u32`, big-endian). There is one entry for each applied transaction, written in the batch of its block, and never
@@ -270,7 +284,7 @@ It is the only external schema-4 database that the project undertakes to keep an
 ([decision of 2026-12-31](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8247497589)).
 - That decision sets what is maintained. It authorizes no migration and no deletion of data: each needs its own
   authorization.
-- This lock's storage section will not describe that network. The lock moves nothing there.
+- This lock's storage section does not describe that network. The lock moves nothing there.
 - No binary built from `dev` since `5eec67bf` may be run on its directories. It would refuse them and leave them
   unchanged.
 - Moving it to schema 5 later is a separate decision. RFC 0007 defines no approved migration (M2 is only a sketch).
@@ -313,7 +327,7 @@ the gap recorded in v0.4 §9 is closed.
 
 ### 9. RPC
 
-The contract is [`rpc_v0.4.md`](rpc_v0.4.md), also a candidate: eight methods, of which `get_chain_info` and
+The contract is [`rpc_v0.4.md`](rpc_v0.4.md): eight methods, of which `get_chain_info` and
 `get_transaction_location` are new.
 
 ### 10. Activation
@@ -324,8 +338,9 @@ before any lock, on storage schema 4 (section 6).
 
 ### 11. Vectors
 
-The v0.4 fixtures stay as records, and so does `ed25519-strict-v1`. The set to lock is 15 files: #373 added two, and changed
-none of the 13 others. The hashes are the first eight characters of the Git blob at `108b2ec7`.
+The v0.4 fixtures stay as records, and so does `ed25519-strict-v1`. The locked set is 15 files: #373 added two, and changed
+none of the 13 others. The hashes are the first eight characters of the Git blob at `108b2ec7`. At the locked
+commit they are the same.
 
 | Fixture in `test-vectors/` | Blob | Section | Rust | TypeScript |
 |---|---|---|---|---|

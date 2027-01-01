@@ -29,7 +29,7 @@ re-check the linked documentation before relying on it.
 | Package | `@mbongo/sdk`, version `0.2.0`, Apache-2.0, ESM only — **published** (registry `latest` = `0.2.0`, `dist.integrity` equal to the release run's `CANONICAL_TARBALL_SRI`, provenance attestation present) |
 | Registry | none declared; the public npm registry by default |
 | `publishConfig` | `{"access": "public"}` |
-| Git tags | `v0.2-devnet-stable`, `v0.3-devnet-stable`, `v0.4-devnet-stable` — devnet milestones; `sdk-typescript-v0.1.0`, `sdk-typescript-v0.2.0` — the SDK releases |
+| Git tags | `v0.2-devnet-stable`, `v0.3-devnet-stable`, `v0.4-devnet-stable`, `v0.5-devnet-stable` — devnet milestones; `mvp-v0.1.0` — the first MVP; `sdk-typescript-v0.1.0`, `sdk-typescript-v0.2.0` — the SDK releases |
 | GitHub releases | none |
 | GitHub environments | `npm-production`, one required reviewer |
 | Repository secrets | none |
@@ -101,9 +101,9 @@ reverse.
 **[decision]** Release tags are `sdk-typescript-v<semver>`, for example
 `sdk-typescript-v0.1.0`.
 
-**[repo]** `sdk-typescript-v0.1.0` exists and names the release commit. The
-two other tags use a `v<version>-devnet-stable` form for devnet milestones and
-are not affected.
+**[repo]** `sdk-typescript-v0.1.0` exists and names the release commit. Tags
+of the form `v<version>-devnet-stable` mark devnet milestones. They start no
+release, and are not affected.
 
 **Immutability.** A release tag becomes **immutable the moment its npm version
 exists**, and must never afterwards be moved, deleted or recreated: the

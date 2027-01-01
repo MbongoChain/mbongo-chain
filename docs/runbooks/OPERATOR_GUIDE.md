@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **DRAFT.** It describes `dev` at ``66d0b6bd``, which includes forwarding between machines (section 11). It is not yet the guide of a release: MVP v0.2 has no release, no locked protocol v0.5 and no published binaries |
+| **Status** | **DRAFT.** It describes `dev` at ``66d0b6bd``, which includes forwarding between machines (section 11). Protocol v0.5 has been locked since 2027-01-01, but this is not yet the guide of a release: MVP v0.2 has no release and no published binaries |
 | **For** | Someone who runs nodes of a **private test network**: a producer and followers, operated by people who know each other |
 | **Not for** | A public network, real funds, or keys that matter |
 | **Related** | [`DEVNET_V0.4_OPERATIONS.md`](DEVNET_V0.4_OPERATIONS.md), the Compute vertical on protocol v0.4 |
