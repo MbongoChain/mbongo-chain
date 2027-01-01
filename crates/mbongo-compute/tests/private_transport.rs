@@ -8,6 +8,7 @@
 //! control, over a connection that is not private, where it must find it.
 
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -162,6 +163,49 @@ async fn pump(
         }
     }
     let _ = to.shutdown().await;
+}
+
+/// A relay to a plain port, where nothing protects the bytes. It keeps them
+/// all, and changes one bit of the byte it is told, in each new connection.
+async fn plain_relay(
+    to: SocketAddr,
+    change: Arc<Mutex<Option<usize>>>,
+    kept: Arc<Mutex<Vec<u8>>>,
+) -> String {
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", relay.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((c, _)) = relay.accept().await {
+            let u = TcpStream::connect(to).await.unwrap();
+            let ((cr, cw), (ur, uw)) = (c.into_split(), u.into_split());
+            let (a, b) = (Arc::clone(&kept), Arc::clone(&kept));
+            let at = *change.lock().unwrap();
+            tokio::spawn(pump(cr, uw, at, move |x| {
+                a.lock().unwrap().extend_from_slice(x)
+            }));
+            tokio::spawn(pump(ur, cw, None, move |x| {
+                b.lock().unwrap().extend_from_slice(x)
+            }));
+        }
+    });
+    url
+}
+
+/// Where the first request is, in what a consumer sent through a tunnel: its
+/// second encrypted TLS record. The first one ends the handshake. After it may
+/// come another request, or the goodbye of a connection that closes.
+fn first_request(sent: &[u8]) -> Range<usize> {
+    const ENCRYPTED: u8 = 23;
+    let (mut at, mut encrypted) = (0, Vec::new());
+    while let Some(head) = sent.get(at..at + 5) {
+        let end = at + 5 + usize::from(u16::from_be_bytes([head[3], head[4]]));
+        if head[0] == ENCRYPTED && end <= sent.len() {
+            encrypted.push(at..end);
+        }
+        at = end;
+    }
+    assert!(encrypted.len() > 1, "no request in {} bytes", sent.len());
+    encrypted.swap_remove(1)
 }
 
 impl Evil {
@@ -564,23 +608,8 @@ async fn a_job_and_its_verification_pass_through_a_gateway_that_reads_nothing() 
     assert_eq!(found(&seen, &marks), Vec::<&str>::new());
 
     // The control: the same search, over the plain port, finds what there is.
-    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", relay.local_addr().unwrap());
     let plain: Arc<Mutex<Vec<u8>>> = Arc::default();
-    let (keep, to) = (Arc::clone(&plain), s.provider_plain);
-    tokio::spawn(async move {
-        while let Ok((c, _)) = relay.accept().await {
-            let u = TcpStream::connect(to).await.unwrap();
-            let ((cr, cw), (ur, uw)) = (c.into_split(), u.into_split());
-            let (a, b) = (Arc::clone(&keep), Arc::clone(&keep));
-            tokio::spawn(pump(cr, uw, None, move |x| {
-                a.lock().unwrap().extend_from_slice(x)
-            }));
-            tokio::spawn(pump(ur, cw, None, move |x| {
-                b.lock().unwrap().extend_from_slice(x)
-            }));
-        }
-    });
+    let url = plain_relay(s.provider_plain, Arc::default(), Arc::clone(&plain)).await;
     let open = ProviderClient::new(&url, LocalKey::from_seed(&CONSUMER), address(PROVIDER));
     let report = s.job(&open.unwrap()).await.unwrap();
     let there = found(&plain.lock().unwrap(), &self::marks(&report));
@@ -638,12 +667,35 @@ async fn a_changed_bit_is_never_read_as_something_else() {
         "{refused} of {tried} were refused"
     );
 
-    // A whole job, changed within its first request: nothing is submitted.
-    let served = s.served();
-    set(Attack::ChangeSent(sent - 10));
+    // A whole job, changed within its first request: nothing is submitted. The
+    // place is that of the request itself. The end of what was sent is not: the
+    // goodbye of the closed connection is there or not yet, and as far into a
+    // job comes its second request, when the first was rightly served.
+    let place = first_request(&s.evil.up.lock().unwrap()[0]).end - 10;
+    let (served, tunnels) = (s.served(), s.evil.up.lock().unwrap().len());
+    set(Attack::ChangeSent(place));
     let job = s.job(&s.client().await.unwrap()).await;
     assert!(job.is_err(), "{job:?}");
     assert_eq!((s.served(), s.tasks_on_chain().await), (served, 0));
+    // The change was made, once, and in that request.
+    let changed = s.evil.up.lock().unwrap()[tunnels..].to_vec();
+    assert_eq!(changed.len(), 1);
+    assert!(first_request(&changed[0]).contains(&place));
+
+    // The control: where nothing protects the bytes, a request with a bit
+    // changed is served, and the same count shows it.
+    let change: Arc<Mutex<Option<usize>>> = Arc::default();
+    let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let url = plain_relay(s.provider_plain, Arc::clone(&change), Arc::clone(&kept)).await;
+    let open = || ProviderClient::new(&url, LocalKey::from_seed(&CONSUMER), address(PROVIDER));
+    assert_eq!(open().unwrap().capabilities().await.unwrap(), real);
+    let end = kept.lock().unwrap().windows(4).position(|w| w == b"\r\n\r\n");
+    // The last character of its last header.
+    *change.lock().unwrap() = Some(end.unwrap() - 1);
+    let served = s.served();
+    assert_eq!(open().unwrap().capabilities().await.unwrap(), real);
+    assert_eq!(s.served(), served + 1, "a changed request that was served");
+
     // Without the change, the same gateway lets the same consumer through.
     set(Attack::None);
     assert_eq!(
