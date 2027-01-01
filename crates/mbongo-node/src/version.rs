@@ -9,17 +9,17 @@
 //!
 //! The announcement follows the status of two documents:
 //! `docs/specs/PROTOCOL_LOCK_v0.5.md` and `docs/specs/rpc_v0.4.md`. While they
-//! are drafts, the node says so. The commit that makes them `CANDIDATE` must
-//! also set [`PROTOCOL_AUTHORITY`] to `PROTOCOL_LOCK_v0.5` and
-//! [`RPC_AUTHORITY`] to `rpc_v0.4`: the tests below refuse one without the
-//! other. The commit that is qualified then already holds the final names, and
-//! the lock takes effect with its tag, with no code change in between.
+//! were drafts, the node said so. They are `CANDIDATE`, so it gives their final
+//! names: the tests below refuse one without the other. The commit that is
+//! qualified then already holds these names, and the lock takes effect with its
+//! tag, with no code change in between. Until then the names say what this
+//! source implements, not that the lock is in force.
 
-/// The protocol this source implements. No lock describes it yet: RFC 0006
-/// changed what `PROTOCOL_LOCK_v0.4` freezes, and v0.5 is not locked.
-pub const PROTOCOL_AUTHORITY: &str = "v0.5 draft, not locked";
+/// The protocol this source implements. The document says whether it is in
+/// force.
+pub const PROTOCOL_AUTHORITY: &str = "PROTOCOL_LOCK_v0.5";
 /// The RPC contract this source serves.
-pub const RPC_AUTHORITY: &str = "rpc_v0.4 draft";
+pub const RPC_AUTHORITY: &str = "rpc_v0.4";
 /// The on-disk schema this source writes. The storage layer is the authority
 /// and stamps it itself.
 pub const STORAGE_SCHEMA: u32 = 5;

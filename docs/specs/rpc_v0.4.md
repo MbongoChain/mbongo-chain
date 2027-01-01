@@ -1,12 +1,12 @@
 # Mbongo Chain RPC Specification v0.4
 
-> **DRAFT. NOT IN FORCE.** [`rpc_v0.3.md`](rpc_v0.3.md) stays the current contract document. This draft describes what
-> `dev` serves at `54e1a737`. It becomes final with [`PROTOCOL_LOCK_v0.5.md`](PROTOCOL_LOCK_v0.5.md), also a draft, and
-> not before.
+> **CANDIDATE. NOT IN FORCE.** [`rpc_v0.3.md`](rpc_v0.3.md) stays the current contract document. This document describes
+> what this commit serves. It takes effect with [`PROTOCOL_LOCK_v0.5.md`](PROTOCOL_LOCK_v0.5.md), also a candidate, and not
+> before.
 
 | | |
 |---|---|
-| **Status** | DRAFT (2026-12-31) |
+| **Status** | CANDIDATE (2027-01-01) |
 | **Authority** | [RFC 0006 §7](../rfcs/0006-chain-identity-authenticated-blocks.md) for sections 3 to 5. [RFC 0007](../rfcs/0007-transaction-location-index.md) §4 and §5, as amended by 0007-A1, for section 1. The maintainer's two decisions of 2026-12-31 for sections 4.1 and 4.3 |
 | **Version** | The maintainer selected `rpc_v0.4` for `get_transaction_location` on 2026-12-29 (RFC 0007 §5.1 and Q1, first row: this contract was not final) |
 
@@ -273,4 +273,4 @@ Verification is strict (RFC 0006 §3).
 - The two new methods cannot be discovered. A node of an earlier version answers `-32601`.
 - A transaction signed the v0.4 way is refused, because its signature covers other bytes.
 
-`@mbongo/sdk` 0.2.0 is for v0.4 only. The repository's SDK, 0.3.0, follows this draft and is not published.
+`@mbongo/sdk` 0.2.0 is for v0.4 only. The repository's SDK, 0.3.0, follows this document and is not published.

@@ -1568,7 +1568,7 @@ async fn the_forwarding_header_selects_the_one_hop_path() {
     assert_eq!(*backend.forwarded.lock().unwrap(), [false, true, true]);
 }
 
-// ── get_transaction_location (rpc_v0.4 draft; RFC 0007 §5, EXP-4B2) ─────
+// ── get_transaction_location (rpc_v0.4 §1; RFC 0007 §5, EXP-4B2) ────────
 //
 // The router's half, against test-vectors/rpc/transaction-location-v1.json:
 // which requests reach the backend, and how each answer is written. The
