@@ -49,8 +49,9 @@
 //!
 //! A schema-4 directory is refused unchanged (RFC 0007 §6, M1). The binary
 //! is not to be run against an existing schema-4 directory whose data must be
-//! kept: that activation waits for the owner's decision on external schema-4
-//! data.
+//! kept. The owner decided on 2026-12-31 that `mbongo-private-1` is the only
+//! external one the project keeps. It stays on schema 4, on its own branch
+//! (`docs/architecture/storage_invariants.md`).
 //!
 //! After the read-write open, which takes RocksDB's exclusive `LOCK`, the same
 //! classification runs again on the locked database, and the open is refused

@@ -309,6 +309,50 @@ async fn a_trusted_certificate_that_is_not_listed_is_not_authorized() {
     assert_eq!(s.producer.submissions(), 0);
 }
 
+/// The listener refuses a node before it reads the method. So the network
+/// check, `get_chain_info`, gets both answers of the access control, and a
+/// follower sends no transaction after either (rpc_v0.4 §4.3).
+#[tokio::test]
+async fn a_network_check_gets_the_refusals_of_the_access_control() {
+    let limits = Limits {
+        per_follower: 1,
+        ..Limits::default()
+    };
+    let s = setup(&["follower-a"], limits).await;
+    let ask = |name: &str| {
+        let check = request("get_chain_info", &Value::Null);
+        let post = s.http(name).post(s.url()).json(&check);
+        async move { post.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // Trusted, and not on the list.
+    let answer = ask("follower-b").await;
+    assert_eq!(answer["error"]["code"], json!(-32603), "{answer}");
+    assert_eq!(answer["error"]["data"], json!({"kind": "not_authorized"}));
+    let (kind, message) = failure(&s.follower("follower-b"), &transfer(1, 0)).await;
+    assert_eq!(kind, SubmitFailure::NotAuthorized, "{message}");
+    assert_eq!(s.producer.submissions(), 0);
+
+    // On the list, and another connection holds its one place.
+    let mut held = s.open(raw_tls(&s.files, Some("follower-a"), "producer", TLS13)).await;
+    let answer = send_on(&mut held, &transfer(1, 0)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let answer = ask("follower-a").await;
+    assert_eq!(answer["error"]["code"], json!(-32603), "{answer}");
+    assert_eq!(answer["error"]["data"], json!({"kind": "producer_error"}));
+    let (kind, message) = failure(&s.follower("follower-a"), &transfer(1, 1)).await;
+    assert_eq!(kind, SubmitFailure::NotDelivered, "{message}");
+    assert!(message.contains("too many connections"), "{message}");
+    assert_eq!(s.producer.submissions(), 1);
+
+    // The place is free again: the same check is answered.
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answer = ask("follower-a").await;
+    let chain = format!("0x{}", Genesis::dev().chain_id);
+    assert_eq!(answer["result"]["chain_id"], json!(chain), "{answer}");
+}
+
 /// T4, the follower's side. Each certificate is even on the list, so the
 /// handshake alone refuses it. Nothing was sent, and the class says so.
 #[tokio::test]

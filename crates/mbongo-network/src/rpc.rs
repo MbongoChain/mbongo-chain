@@ -218,7 +218,9 @@ pub enum SubmitFailure {
     OutcomeUnknown,
     /// The producer refused it.
     Rejected,
-    /// The producer holds this exact transaction in a block.
+    /// This exact transaction is in a block: the node that gives this answer,
+    /// the producer or a follower, found it in its own store. A follower that
+    /// does not have it yet passes on the producer's answer.
     AlreadyIncluded,
     /// The producer failed. The transaction was not admitted.
     ProducerError,

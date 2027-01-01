@@ -138,11 +138,14 @@ this section; it summarizes what EXP-4B1 and EXP-4B2 implement.
   schema-5 creation interrupted before its stamp; they are stamped 5. Stamp 5
   with nothing else is resumed at the genesis.
 - **activation:** a schema-5 binary must not be run against an existing
-  schema-4 directory whose data must be kept. The owner has decided for one
-  network: `mbongo-private-1` stays on schema 4, and its binaries come only
-  from the branch `maintenance/mbongo-private-1-schema4`. Schema 5 is not
-  activated in any environment until the owner decides on any other external
-  schema-4 data (`SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`, RFC 0007 §6).
+  schema-4 directory whose data must be kept. The owner decided on 2026-12-31
+  that `mbongo-private-1` is the only external schema-4 database that the
+  project undertakes to keep and maintain for the MVP. It stays on schema 4,
+  and its binaries come only from the branch
+  `maintenance/mbongo-private-1-schema4`. This answers the activation
+  condition of RFC 0007 §6 (`SCHEMA_4_EXTERNAL_RETENTION_UNCONFIRMED`). It
+  authorizes no migration and no deletion of data: each needs its own
+  authorization.
 - **downgrade:** not supported. A schema-4 binary refuses a schema-5
   directory (unknown column family `tx_locations`). Rolling back the binary
   means a new data directory.

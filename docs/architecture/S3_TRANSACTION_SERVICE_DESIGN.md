@@ -117,7 +117,7 @@ minor revision of `rpc_v0.4` under `RFC_PROCESS.md`.
 | `not_delivered` | Connection refused or timed out, DNS failure, or 32 forwards in flight | No | Retry |
 | `outcome_unknown` | Timeout or reset after the request was sent | Unknown | Read the status, then resubmit the same bytes if it is not included |
 | `rejected` | The producer refused the transaction | Yes, refused | Read the message. For `invalid nonce`, it names the expected nonce |
-| `already_included` | The producer holds this exact transaction in storage, and refuses it as a duplicate | Yes, included earlier | None: it succeeded |
+| `already_included` | This exact transaction is in a block, and is refused as a duplicate. The node that establishes it found it in its own store: the producer, or a follower that has the block | Included earlier. This time, only if the follower's own store does not have it | None: it succeeded |
 | `producer_error` | The producer failed, for example on storage | Yes, not admitted | Retry |
 | `misrouted` | The target is not a producer | No admission | Operator fixes the URL |
 | `not_authorized` | The producer's forward listener knows the follower's certificate, and does not accept the node (§14) | Yes, not admitted | Operators act. A retry changes nothing |
@@ -129,8 +129,9 @@ with no `kind` is treated as `rejected`.
 **No automatic retry.** Retrying is safe for a pending transaction, whose byte-identical
 resubmission returns its hash. It is not uniform once included: an included plain
 transaction returns its hash, while an included `AnchorReceipt` or `ComputeTask` is refused
-as a duplicate. A lagging follower cannot tell the client that it succeeded, so that case
-returns `already_included` rather than `rejected`.
+as a duplicate. That case returns `already_included` rather than `rejected`, so the client
+learns that it succeeded. A follower that has the block answers so from its own store, without
+asking the producer. One that lags passes on the producer's answer.
 
 **Behaviour change, stated plainly:** a follower with no route accepts today and will
 refuse. Silent acceptance is the defect being removed, so no compatibility flag is
