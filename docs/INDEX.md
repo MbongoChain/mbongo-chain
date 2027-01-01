@@ -39,14 +39,15 @@ document disagrees with one of these, this table wins.
 | How Kaayu workloads are observed after release (POST-MVP-O1): scope and exclusions, real-data admission, batch plan, per-observation procedure, private evidence layout, observation record, business-quality rubric, failure taxonomy and stop rules, privacy checks, the post-batch decision rule | [`product/POST_MVP_KAAYU_OBSERVATION.md`](product/POST_MVP_KAAYU_OBSERVATION.md) | NORMATIVE PROCESS (observation only, non-consensus; ready, not started; record schema `product/o1/observation-record-v1.schema.json`; agent skill `.claude/skills/mbongochain-kaayu-observation/`) |
 | How to integrate with MbongoChain from outside: quickstart on a local network, API and SDK, compute consumer and provider, AI inference, receipt verification, joining a private network as an operator, and an external application | [`integration/README.md`](integration/README.md), examples in [`integration/examples/`](integration/examples/) | INFORMATIVE (2026-12-16). Run as written on Windows. No public network; consumer and provider on two machines not shown |
 | Several inference providers and users: isolating the model server, joining as a provider, declared and measured capabilities, the order of work | [`architecture/SECURE_MULTI_PROVIDER_INFERENCE_PROPOSAL.md`](architecture/SECURE_MULTI_PROVIDER_INFERENCE_PROPOSAL.md) | Step 1 implemented (2026-12-16); steps 2 to 5 PROPOSED |
-| Frozen protocol surfaces, versioning | [`specs/PROTOCOL_LOCK_v0.4.md`](specs/PROTOCOL_LOCK_v0.4.md) | NORMATIVE (FROZEN; tag `v0.4-devnet-stable` @ `fcec8ddc`; SDK `@mbongo/sdk` 0.2.0) |
+| Frozen protocol surfaces, versioning, and the evidence for the lock | [`specs/PROTOCOL_LOCK_v0.5.md`](specs/PROTOCOL_LOCK_v0.5.md) | NORMATIVE (FROZEN, in force since 2027-01-01; tag `v0.5-devnet-stable` @ `53e5c499`). No published SDK targets it yet |
+| Protocol surfaces before RFC 0006 | [`specs/PROTOCOL_LOCK_v0.4.md`](specs/PROTOCOL_LOCK_v0.4.md) | SUPERSEDED (historical record; tag `v0.4-devnet-stable` @ `fcec8ddc`; SDK `@mbongo/sdk` 0.2.0) |
 | Protocol surfaces before RFC 0005 | [`specs/PROTOCOL_LOCK_v0.3.md`](specs/PROTOCOL_LOCK_v0.3.md) | SUPERSEDED (historical record, kept intact) |
-| JSON-RPC contract | [`specs/rpc_v0.3.md`](specs/rpc_v0.3.md) | NORMATIVE (FROZEN — v0.2 plus the `ComputeTask` payload variant; independently audited by the v0.4 lock gate) |
-| The next JSON-RPC contract: the RFC 0006 changes and `get_transaction_location` | [`specs/rpc_v0.4.md`](specs/rpc_v0.4.md) | CANDIDATE (2027-01-01). **Not in force** |
+| JSON-RPC contract | [`specs/rpc_v0.4.md`](specs/rpc_v0.4.md) | NORMATIVE (FROZEN, in force since 2027-01-01 — v0.3 plus the RFC 0006 changes and `get_transaction_location`; what it does not restate is in v0.3) |
+| JSON-RPC contract before RFC 0006, and what v0.4 carries over from it | [`specs/rpc_v0.3.md`](specs/rpc_v0.3.md) | SUPERSEDED (FROZEN, kept intact) |
 | JSON-RPC contract before RFC 0005 | [`specs/rpc_v0.2.md`](specs/rpc_v0.2.md) | SUPERSEDED (FROZEN, kept intact) |
 | Receipt v1 structure | [`specs/RECEIPT_SPEC_v0.1.md`](specs/RECEIPT_SPEC_v0.1.md) | NORMATIVE |
 | Receipt anchoring consensus rules | [`rfcs/0002-receipt-anchoring-v0.3.md`](rfcs/0002-receipt-anchoring-v0.3.md) | NORMATIVE (Accepted) |
-| Compute task commitment: envelope, `task_id`, rules (k)–(s), task storage | [`rfcs/0005-compute-task-commitment-v1.md`](rfcs/0005-compute-task-commitment-v1.md) | NORMATIVE (Accepted, implemented; locked by PROTOCOL_LOCK_v0.4) |
+| Compute task commitment: envelope, `task_id`, rules (k)–(s), task storage | [`rfcs/0005-compute-task-commitment-v1.md`](rfcs/0005-compute-task-commitment-v1.md) | NORMATIVE (Released; locked by PROTOCOL_LOCK_v0.4, carried into v0.5) |
 | How protocol changes are proposed and accepted | [`RFC_PROCESS.md`](RFC_PROCESS.md) | NORMATIVE |
 | Which changes need an RFC | [`CONTRIBUTION_TIERS.md`](CONTRIBUTION_TIERS.md) | NORMATIVE |
 | Contribution workflow | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | NORMATIVE |
@@ -68,9 +69,8 @@ document disagrees with one of these, this table wins.
 | Open P2P security items: what was observed, what is established, what would close each | [`architecture/p2p-security-backlog.md`](architecture/p2p-security-backlog.md) | CURRENT (a list, with no authority of its own) |
 | How RFC 0006 would be implemented: pull requests, dependencies, protected surfaces, tests (S1) | [`architecture/S1_IMPLEMENTATION_PLAN.md`](architecture/S1_IMPLEMENTATION_PLAN.md) | ACTIVE (revised 2026-11-21). Each PR needs maintainer approval; RFC 0006 is the authority |
 | What MVP v0.2 is meant to deliver: a private network with test MBO and verified compute, its stages and gates (wallets deferred 2026-12-11) | [`product/MVP_v0.2_NETWORK_READINESS.md`](product/MVP_v0.2_NETWORK_READINESS.md) | PROPOSED (overrides no normative document) |
-| Chain identifier, configurable genesis, signed blocks, state commitment, state-transition invariants (protocol v0.5) | [`rfcs/0006-chain-identity-authenticated-blocks.md`](rfcs/0006-chain-identity-authenticated-blocks.md) | NORMATIVE (Accepted 2026-11-21, sole-maintainer; implemented on `dev`, not locked. PROTOCOL_LOCK_v0.4 stays the current lock until PROTOCOL_LOCK_v0.5) |
-| What will be frozen as protocol v0.5, what must happen first, and the evidence for each condition | [`specs/PROTOCOL_LOCK_v0.5.md`](specs/PROTOCOL_LOCK_v0.5.md) | CANDIDATE (2027-01-01). **Not in force** |
-| Resolving a transaction hash to its block height and position: a location index written with each block, storage schema 5, and the read-only `get_transaction_location` method (EXP-4B) | [`rfcs/0007-transaction-location-index.md`](rfcs/0007-transaction-location-index.md) | NORMATIVE (Accepted 2026-12-08, sole-maintainer; the index, schema 5, the method, and its use by the SDK and the Explorer are implemented on `dev`; checked end to end on one real node, EXP-4B4, 2026-12-30) |
+| Chain identifier, configurable genesis, signed blocks, state commitment, state-transition invariants (protocol v0.5) | [`rfcs/0006-chain-identity-authenticated-blocks.md`](rfcs/0006-chain-identity-authenticated-blocks.md) | NORMATIVE (Accepted 2026-11-21, sole-maintainer; Released 2027-01-01 with PROTOCOL_LOCK_v0.5) |
+| Resolving a transaction hash to its block height and position: a location index written with each block, storage schema 5, and the read-only `get_transaction_location` method (EXP-4B) | [`rfcs/0007-transaction-location-index.md`](rfcs/0007-transaction-location-index.md) | NORMATIVE (Accepted 2026-12-08, sole-maintainer; Released 2027-01-01 with PROTOCOL_LOCK_v0.5; the index, schema 5, the method, and its use by the SDK and the Explorer are implemented on `dev`; checked end to end on one real node, EXP-4B4, 2026-12-30) |
 | What was built and verified from PR #181 to #203, what is experimental, what is deferred | [`DEVELOPMENT_HISTORY.md`](DEVELOPMENT_HISTORY.md) | CURRENT (a record, with no authority of its own) |
 | How a confidential input is released to an execution environment: attestation challenge, evidence envelope, verifier boundary, trust and measurement policy, conversion into J evidence, release authorization, conditional fetch capability and content-key release (`confidential-auth-v1`, `attestation-envelope-v1`) | [`architecture/compute-confidential-attestation-key-release.md`](architecture/compute-confidential-attestation-key-release.md) | NORMATIVE (architecture, non-consensus — RFC 0005 wins on protocol; reference path in `crates/mbongo-compute/src/confidential/` is REFERENCE_ATTESTED, test only, not hardware attestation) |
 | The first hardware-backed attestation adapter: AMD SEV-SNP evidence, the pinned AMD root chain, `REPORT_DATA` binding of challenge / session / executor / task / purpose / environment key, platform and TCB policy, normalization into K, the live-guest test and the exact confidentiality claim (`hardware-attestation-v1`, `snp-adapter-v1`) | [`architecture/compute-hardware-attestation-adapter.md`](architecture/compute-hardware-attestation-adapter.md) | NORMATIVE (architecture, non-consensus — RFC 0005 wins on protocol; adapter in `crates/mbongo-compute/src/confidential/snp.rs`; live SEV-SNP end-to-end run **not yet performed** — see §16 and #144) |
@@ -147,7 +147,7 @@ validator, guardian and verification guides, the whitepaper, `vision.md` and
 `roadmap.md`. **No consensus mechanism, validator set, staking, slashing, finality rule,
 block-time or epoch figure anywhere in `docs/` is implemented or adopted**, banner or
 not. The runtime has one producer and no consensus protocol; the protocol is defined by
-[`specs/PROTOCOL_LOCK_v0.4.md`](specs/PROTOCOL_LOCK_v0.4.md).
+[`specs/PROTOCOL_LOCK_v0.5.md`](specs/PROTOCOL_LOCK_v0.5.md).
 
 ---
 
@@ -452,10 +452,15 @@ authoritative; the authority map above is the only source of that.
 
 ### 7.2 APIs
 ```
-├── specs/rpc_v0.3.md [L2] [PRIMARY]
-│   └── The JSON-RPC contract the node actually serves: v0.2 plus the
-│       ComputeTask payload variant (RFC 0005). Six methods, no
-│       subscriptions. FROZEN by the v0.4 lock gate's audit.
+├── specs/rpc_v0.4.md [L2] [PRIMARY]
+│   └── The JSON-RPC contract the node actually serves: v0.3 plus
+│       get_chain_info, get_transaction_location and the changes of
+│       RFC 0006. Eight methods, no subscriptions. FROZEN with
+│       protocol v0.5.
+├── specs/rpc_v0.3.md [L2] [SUPERSEDED]
+│   └── The contract before RFC 0006: v0.2 plus the ComputeTask payload
+│       variant (RFC 0005). FROZEN and kept intact. v0.4 restates only
+│       what it changes.
 ├── specs/rpc_v0.2.md [L2] [SUPERSEDED]
 │   └── The contract before RFC 0005. FROZEN and kept intact.
 ├── rpc_overview.md [L2] [ASPIRATIONAL]
@@ -584,8 +589,8 @@ describe the running system.
 ```
 1. ../README.md                            what runs today, how to start it
 2. VISION_v2.md                            scope, and what is excluded
-3. specs/PROTOCOL_LOCK_v0.4.md             which surfaces are frozen
-4. specs/rpc_v0.3.md                       the RPC contract
+3. specs/PROTOCOL_LOCK_v0.5.md             which surfaces are frozen
+4. specs/rpc_v0.4.md                       the RPC contract
 5. architecture/compute-receipts.md        receipts on chain
 6. ../sdk/typescript/README.md             the shipped SDK
 7. RFC_PROCESS.md                          how any of it changes

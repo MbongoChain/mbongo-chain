@@ -16,7 +16,7 @@
 >   withdrawn by [`VISION_v2.md`](../VISION_v2.md) P1, and consensus outcomes must be
 >   deterministic (P3).
 > - **What is current:** the authority map, [`INDEX.md`](../INDEX.md), and the protocol
->   lock, [`specs/PROTOCOL_LOCK_v0.4.md`](../specs/PROTOCOL_LOCK_v0.4.md). Any change to
+>   lock, [`specs/PROTOCOL_LOCK_v0.5.md`](../specs/PROTOCOL_LOCK_v0.5.md). Any change to
 >   block production or validation needs an accepted RFC under [`RFC_PROCESS.md`](../RFC_PROCESS.md).
 
 This document provides a comprehensive technical specification of the consensus validation mechanisms in Mbongo Chain, covering the hybrid PoS + PoUW architecture, block validation pipeline, fork-choice rules, and security model.

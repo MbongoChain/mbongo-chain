@@ -1,12 +1,11 @@
 # Mbongo Chain RPC Specification v0.4
 
-> **CANDIDATE. NOT IN FORCE.** [`rpc_v0.3.md`](rpc_v0.3.md) stays the current contract document. This document describes
-> what this commit serves. It takes effect with [`PROTOCOL_LOCK_v0.5.md`](PROTOCOL_LOCK_v0.5.md), also a candidate, and not
-> before.
+> **FROZEN. IN FORCE since 2027-01-01,** with [`PROTOCOL_LOCK_v0.5.md`](PROTOCOL_LOCK_v0.5.md) and its tag
+> `v0.5-devnet-stable`. It supersedes [`rpc_v0.3.md`](rpc_v0.3.md), which is kept intact.
 
 | | |
 |---|---|
-| **Status** | CANDIDATE (2027-01-01) |
+| **Status** | FROZEN (2027-01-01), at `53e5c499f848fadd42935b08379eb153a8f2e279` |
 | **Authority** | [RFC 0006 §7](../rfcs/0006-chain-identity-authenticated-blocks.md) for sections 3 to 5. [RFC 0007](../rfcs/0007-transaction-location-index.md) §4 and §5, as amended by 0007-A1, for section 1. The maintainer's two decisions of 2026-12-31 for sections 4.1 and 4.3 |
 | **Version** | The maintainer selected `rpc_v0.4` for `get_transaction_location` on 2026-12-29 (RFC 0007 §5.1 and Q1, first row: this contract was not final) |
 
@@ -157,7 +156,7 @@ where.
 
 **Contract.** The maintainer adopted these ten values on 2026-12-31 ([record](https://github.com/MbongoChain/mbongo-chain/pull/336#issuecomment-8263167918)): their spelling and their meaning.
 The text of `error.message` is informative. The conditions below were read in the code of `dev` at `e763c79f`. The table is
-complete, and takes effect with the lock.
+complete, and took effect with the lock.
 
 "The node" is the one the client called. "Admitted" is about this submission, and says nothing of an earlier one.
 

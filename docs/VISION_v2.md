@@ -10,7 +10,7 @@
 
 This document states **what Mbongo is for and what it will never be**. It does
 not restate protocol facts; those live in
-[`specs/PROTOCOL_LOCK_v0.4.md`](specs/PROTOCOL_LOCK_v0.4.md), RFC 0005 and the
+[`specs/PROTOCOL_LOCK_v0.5.md`](specs/PROTOCOL_LOCK_v0.5.md), RFC 0005 and the
 other authorities listed in [`INDEX.md`](INDEX.md).
 
 ---

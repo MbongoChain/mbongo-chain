@@ -1,8 +1,10 @@
 # RFC 0006 — Chain Identity, Authenticated Blocks and State Commitment
 
-**Status:** Accepted — sole-maintainer
+**Status:** Released — sole-maintainer
 **Governance mode:** SINGLE_MAINTAINER
 **Accepted:** 2026-11-21
+**Implemented:** 2026-12-11 — state transitions #263; nonce bound #264, strict signatures #266, genesis #269 and #270, transaction signing #271, state commitment #272, authenticated blocks #274, P2P identifiers #277, storage schema 4 #278, producer obligations #279, `get_chain_info` #280; the two S3 items of *Rollout* 4: reconnection #230, submission failure #307. Independent vectors: #373, 2026-12-30
+**Released:** 2027-01-01 — [PROTOCOL_LOCK_v0.5.md](../specs/PROTOCOL_LOCK_v0.5.md) (FROZEN); git tag `v0.5-devnet-stable` on `53e5c499`
 **Accepted by:** @gkalombo21 (author)
 **Independent Core Maintainer review:** unavailable — `E(R) = 0` at acceptance
 **Tracking:** #205, under #209

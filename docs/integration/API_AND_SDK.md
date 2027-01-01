@@ -28,7 +28,7 @@ Your project must use ES modules (`"type": "module"`) and Node.js 20.19 or later
 
 | Needed | State |
 |---|---|
-| The surface it targets, protocol v0.5, is settled | Not locked yet. Whether to publish before the lock is the owner's decision |
+| The surface it targets, protocol v0.5, is settled | Done: locked on 2027-01-01 ([lock](../specs/PROTOCOL_LOCK_v0.5.md)). Publishing is the owner's decision |
 | The gates of the [release runbook](../runbooks/RELEASE.md), section 7, on the commit to release | To run at that time. The package's own tests and its consumer test already run in CI |
 | The runbook is up to date | Its version examples still name earlier releases |
 | A `sdk-typescript-v0.3.0` tag, then the approval of the `npm-production` environment | Not created. **Pushing that tag starts the release** |
@@ -48,16 +48,17 @@ Heights, amounts and nonces are `bigint`. Working code: [`examples/01-read-netwo
 
 ## JSON-RPC
 
-Seven methods: `ping`, `get_block_height`, `get_latest_block_hash`, `get_block_by_height`, `get_chain_info`,
-`submit_transaction` and `produce_block`. The last is for a producer's operator, not for clients.
+Eight methods: `ping`, `get_block_height`, `get_latest_block_hash`, `get_block_by_height`, `get_chain_info`,
+`get_transaction_location`, `submit_transaction` and `produce_block`. The last is for a producer's operator, not for
+clients.
 
 ```bash
 curl -s -H 'content-type: application/json' http://127.0.0.1:9944/rpc \
   -d '{"jsonrpc":"2.0","id":1,"method":"get_block_by_height","params":{"height":1}}'
 ```
 
-Contract: [`rpc_v0.3.md`](../specs/rpc_v0.3.md), plus `get_chain_info` and the producer fields of
-[RFC 0006 §7](../rfcs/0006-chain-identity-authenticated-blocks.md). A hash returned by `submit_transaction` means
+Contract: [`rpc_v0.4.md`](../specs/rpc_v0.4.md), which restates only what changed since
+[`rpc_v0.3.md`](../specs/rpc_v0.3.md). A hash returned by `submit_transaction` means
 accepted, not included.
 
 ## REST
@@ -78,5 +79,5 @@ A node speaks for itself only. A follower can be behind, and `unknown` does not 
 ## Not available
 
 - **Transfers from the SDK.** No public function signs one. The wallet is deferred.
-- **Finding a block by task id or transaction hash.** Record the height when you submit.
+- **Finding a block by task id.** Record the height when you submit. By transaction hash, use `getTransactionLocation`.
 - **Subscriptions.** Poll, at most once per block.

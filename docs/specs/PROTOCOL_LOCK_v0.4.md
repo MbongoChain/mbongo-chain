@@ -1,11 +1,11 @@
 # PROTOCOL LOCK v0.4 — Compute Task Commitment Devnet Stable
 
-**Status:** FROZEN
+**Status:** SUPERSEDED by [PROTOCOL_LOCK_v0.5.md](./PROTOCOL_LOCK_v0.5.md) — kept as the historical record of the v0.4 surfaces
 **Git tag:** `v0.4-devnet-stable` @ `fcec8ddc7b06247460e04db987de08232992e2fc` (the release commit; see [Release](#release))
 **Supersedes:** [PROTOCOL_LOCK_v0.3.md](./PROTOCOL_LOCK_v0.3.md)
 **Authorizing RFC:** [RFC 0005 — Compute Task Commitment](../rfcs/0005-compute-task-commitment-v1.md)
 **Locked at:** `26beb2d872cd95de6777d9dd00222b98b7f1f968` (`dev`, 2026-09-07)
-**Last updated:** 2026-09-07
+**Last updated:** 2026-09-07 (superseded 2027-01-01)
 
 ---
 

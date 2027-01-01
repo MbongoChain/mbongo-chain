@@ -42,7 +42,7 @@ functionality.
 **Unstable, pre-1.0.** Breaking changes are allowed until v1.0. The SDK
 carries its own version and does not track the node or protocol version.
 
-Aligned with the `rpc_v0.4` transition that RFC 0006 section 7 defines: the
+Aligned with `rpc_v0.4`, in force since 2027-01-01 with protocol v0.5: the
 six methods of
 [`docs/specs/rpc_v0.3.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.3.md)
 (the frozen `rpc_v0.2.md` methods, with the transaction payload union widened
@@ -50,9 +50,7 @@ by the `ComputeTask` variant of RFC 0005), block results with the two
 producer fields, the new `get_chain_info`, and the new
 `get_transaction_location` (RFC 0007 section 5).
 [`rpc_v0.4.md`](https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/specs/rpc_v0.4.md)
-is a draft that becomes final with the v0.5 protocol lock (gate G4); until then
-RFC 0006, RFC 0007 and the shared vectors under `test-vectors/rpc/` are the
-contract.
+is the contract.
 `rpc_v0.3.md` stays the record of the v0.4 surface.
 
 Earlier versions of this package targeted `docs/specs/jsonrpc_v0.1.md`, an

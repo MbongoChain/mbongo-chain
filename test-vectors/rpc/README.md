@@ -147,10 +147,9 @@ tests (`compute-task.test.mjs`, `bound-receipt.test.mjs`,
 
 Authority: RFC 0006 §7 (`get_chain_info`, and the rule that a client takes
 `chain_id` from its own configuration), §1 (exactly one authority in
-`mbongo-genesis:v1`) and `rpc_v0.3` §1 (`0x` and lowercase hex). The final
-`rpc_v0.4.md` document is a G4 deliverable. Until then, this file and the PR
-that added it pin the result. `rpc_v0.3.md` stays the historical v0.4
-contract.
+`mbongo-genesis:v1`) and `rpc_v0.3` §1 (`0x` and lowercase hex). The contract
+is [`rpc_v0.4.md`](../../docs/specs/rpc_v0.4.md) §3, in force since 2027-01-01.
+`rpc_v0.3.md` stays the historical v0.4 contract.
 
 It pins:
 
@@ -194,7 +193,7 @@ Each consumer also checks that the values agree with
 
 ## `transaction-location-v1.json`: where a transaction is (RFC 0007 section 5, EXP-4B2)
 
-Authority: RFC 0007 §4.1, §4.2 and §5, and the draft
+Authority: RFC 0007 §4.1, §4.2 and §5, and
 [`rpc_v0.4.md`](../../docs/specs/rpc_v0.4.md) §1.
 
 It pins, for the block of `compute-task-rpc-v3.json`:

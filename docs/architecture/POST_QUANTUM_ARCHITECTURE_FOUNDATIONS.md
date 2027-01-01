@@ -76,12 +76,10 @@ A block of many ML-DSA-65 transactions is about 50 times larger in signatures th
 7. **Genesis has one Ed25519 authority,** checked as an Ed25519 point.
 8. **Off-chain signatures reuse the chain key,** and are verified non-strictly.
 9. **Size limits** are set for 64-byte signatures (64 KiB forward requests).
-10. **Two documents are behind the code:**
-    - `docs/INDEX.md` still calls RFC 0006 "not implemented";
-    - the node's informational constant `PROTOCOL_AUTHORITY` still names `PROTOCOL_LOCK_v0.4`.
-
-    Both belong to the protocol v0.5 lock, which must exist before any post-quantum format change is
-    proposed against it.
+10. **The baseline must be locked first.** This no longer blocks: [`PROTOCOL_LOCK_v0.5.md`](../specs/PROTOCOL_LOCK_v0.5.md)
+    has been in force since 2027-01-01, and a post-quantum format change would be proposed against it.
+    `docs/INDEX.md` and the node's constant `PROTOCOL_AUTHORITY`, which were behind the code when this
+    was written, now name v0.5.
 
 ## 4. Constraints on any design
 
