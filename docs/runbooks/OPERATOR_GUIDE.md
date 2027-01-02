@@ -107,7 +107,8 @@ ss -ltn | grep -E ':(8080|8081|8082|9944|9945|9946|30333|30334|30335) '
 Get-NetTCPConnection -State Listen -LocalPort 8080, 8081, 8082, 9944, 9945, 9946, 30333, 30334, 30335 -ErrorAction SilentlyContinue
 ```
 
-**2. Start the three nodes.** They run in the background, and each writes its own log.
+**2. Start the three nodes.** They run in the background, and each writes its own log. Bash prints a job number and a process
+id for each.
 
 ```bash
 ./mbongo-node --dev --no-mdns --p2p-host 127.0.0.1 --producer --block-time 1 \
@@ -134,7 +135,7 @@ $followerB = Start-Process @start -RedirectStandardOutput follower-b.log -Redire
 ```
 
 **3. Wait until all three are ready,** at most a minute for each. Expected: `{"not_ready":[],"ready":true}`, three times. A
-follower is ready when it has a peer.
+follower is ready when it has a peer. Until a node answers, `curl` may print `Failed to connect`: it tries again by itself.
 
 ```bash
 for port in 8080 8081 8082; do
@@ -187,7 +188,7 @@ $hash = (Invoke-RestMethod http://127.0.0.1:8080/status).head_hash; Start-Sleep 
 foreach ($port in 8080, 8081, 8082) { (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/blocks/$hash").Content }
 ```
 
-**7. Stop.** Expected after the stop: no process and no port printed.
+**7. Stop.** Expected after the stop: no process and no port printed. Bash may print that its three jobs are done.
 
 ```bash
 kill "$PRODUCER" "$FOLLOWER_A" "$FOLLOWER_B"; wait "$PRODUCER" "$FOLLOWER_A" "$FOLLOWER_B"
