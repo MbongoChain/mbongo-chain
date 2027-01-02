@@ -1,7 +1,8 @@
 # Unpublished development binaries, protocol v0.4 (S3 C1).
 #
 # Manual dispatch only. It builds Linux x86_64 binaries in a container pinned
-# by digest, and a Windows x86_64 mbongo-node on a hosted Windows runner,
+# by digest, and Windows x86_64 ones (mbongo-node, provider_service and
+# job_client) on a hosted Windows runner,
 # writes build metadata and SHA256SUMS, and keeps each as a workflow artifact
 # for 7 days. It creates no release, tag, package, npm publication or
 # attestation, and it is not a required check.
@@ -77,9 +78,9 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # mbongo-node only: the node is what a Windows operator runs (OPERATOR_GUIDE
-  # section 3.5 covers its key files there). The C runtime is linked
-  # statically, so the machine needs no Visual C++ redistributable.
+  # The node, and the provider and its client for tests on Windows, where the
+  # provider runs without isolation. The C runtime is linked statically, so the
+  # machine needs no Visual C++ redistributable.
   windows-x86_64:
     name: Development binaries (Windows x86_64)
     runs-on: windows-2025
@@ -115,7 +116,7 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
 
       # No rust-cache step: a build that is handed out never reads a shared cache.
-      - name: Build mbongo-node
+      - name: Build the binaries
         shell: bash
         run: |
           export CARGO_INCREMENTAL=0
@@ -124,27 +125,35 @@ jobs:
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
           rustc -vV; cargo -V
           cargo build --locked --release --target "$TARGET" -p mbongo-node --bin mbongo-node
+          cargo build --locked --release --target "$TARGET" -p mbongo-compute --bin provider_service --bin job_client
 
-      - name: Collect the binary and check it starts
+      - name: Collect the binaries and check they start
         shell: pwsh
         run: |
-          $exe = "target\$env:TARGET\release\mbongo-node.exe"
-          [byte[]]$magic = Get-Content $exe -AsByteStream -TotalCount 2
-          if ([System.Text.Encoding]::ASCII.GetString($magic) -ne 'MZ') { throw "$exe is not a PE file" }
+          $names = 'mbongo-node.exe', 'provider_service.exe', 'job_client.exe'
           New-Item -ItemType Directory $env:OUT | Out-Null
-          Copy-Item $exe "$env:OUT\mbongo-node.exe"
+          foreach ($name in $names) {
+            $exe = "target\$env:TARGET\release\$name"
+            [byte[]]$magic = Get-Content $exe -AsByteStream -TotalCount 2
+            if ([System.Text.Encoding]::ASCII.GetString($magic) -ne 'MZ') { throw "$exe is not a PE file" }
+            Copy-Item $exe "$env:OUT\$name"
+            & "$env:OUT\$name" --help | Out-Null; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           & "$env:OUT\mbongo-node.exe" --version; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:OUT\mbongo-node.exe" --help | Out-Null; if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          # The DLLs it loads: Windows system libraries only, no C runtime.
+          # The DLLs they load: Windows system libraries only, no C runtime.
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
-          $deps = & $dumpbin.FullName /nologo /dependents "$env:OUT\mbongo-node.exe" | Where-Object { $_ -match '\.dll\s*$' } | ForEach-Object { $_.Trim() }
-          $deps
-          [System.IO.File]::WriteAllText("$PWD\$env:OUT\dependents.txt", (($deps | Sort-Object) -join "`n") + "`n")
-          if ($deps | Where-Object { $_ -match '^(vcruntime|msvcp|api-ms-win-crt|ucrtbase)' }) { throw "the C runtime is linked dynamically" }
+          $lines = foreach ($name in $names) {
+            $deps = @(& $dumpbin.FullName /nologo /dependents "$env:OUT\$name" | Where-Object { $_ -match '\.dll\s*$' } | ForEach-Object { $_.Trim() } | Sort-Object)
+            if (-not $deps.Count) { throw "no dependency read for $name" }
+            if ($deps | Where-Object { $_ -match '^(vcruntime|msvcp|api-ms-win-crt|ucrtbase)' }) { throw "$name links the C runtime dynamically" }
+            $deps | ForEach-Object { "$name $_" }
+          }
+          $lines
+          [System.IO.File]::WriteAllText("$PWD\$env:OUT\dependents.txt", ($lines -join "`n") + "`n")
 
-          # Start on the built-in dev genesis, read /status, stop.
+          # Start the node on the built-in dev genesis, read /status, stop.
           $data = Join-Path $env:RUNNER_TEMP 'node-smoke'
           $p = Start-Process "$env:OUT\mbongo-node.exe" -ArgumentList '--dev','--no-mdns','--data-dir',$data -PassThru -NoNewWindow
           try {
@@ -166,7 +175,7 @@ jobs:
             "schema": "mbongo-dev-binaries:v1",
             "published": false,
             "reproducible": "not established",
-            "protocol": "v0.4",
+            "node_version": "$("$OUT/mbongo-node.exe" --version | tr -d '\r' | head -n 1)",
             "source_commit": "$(git rev-parse HEAD)",
             "source_ref": "$GITHUB_REF",
             "workflow_commit": "$GITHUB_SHA",
@@ -184,11 +193,12 @@ jobs:
             "rustflags": "$rustflags",
             "source_date_epoch": $(git log -1 --format=%ct),
             "packages": {
-              "mbongo-node": ["mbongo-node"]
+              "mbongo-node": ["mbongo-node"],
+              "mbongo-compute": ["provider_service", "job_client"]
             }
           }
           EOF
-          ( cd "$OUT" && sha256sum mbongo-node.exe metadata.json dependents.txt | sed 's/ \*/  /' > SHA256SUMS && cat SHA256SUMS )
+          ( cd "$OUT" && sha256sum mbongo-node.exe provider_service.exe job_client.exe metadata.json dependents.txt | sed 's/ \*/  /' > SHA256SUMS && cat SHA256SUMS )
 
       - name: Keep the artifact for 7 days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
