@@ -4,8 +4,9 @@
 the release pipeline must satisfy. No pipeline exists yet; #101 slice D will
 implement one, and may only implement what §11 permits.
 
-Scope is the TypeScript SDK under `sdk/typescript/`. Node releases and
-protocol versioning are out of scope.
+Scope is the TypeScript SDK under `sdk/typescript/`. Protocol versioning is
+out of scope. So are node releases, except that §16 records the one that is
+planned, and what exists of it.
 
 Evidence rules referenced throughout come from
 [`../ENGINEERING_EVIDENCE.md`](../ENGINEERING_EVIDENCE.md), which is not
@@ -30,7 +31,7 @@ re-check the linked documentation before relying on it.
 | Registry | none declared; the public npm registry by default |
 | `publishConfig` | `{"access": "public"}` |
 | Git tags | `v0.2-devnet-stable`, `v0.3-devnet-stable`, `v0.4-devnet-stable`, `v0.5-devnet-stable` — devnet milestones; `mvp-v0.1.0` — the first MVP; `sdk-typescript-v0.1.0`, `sdk-typescript-v0.2.0` — the SDK releases |
-| GitHub releases | none |
+| GitHub releases | none published. One pre-release of the node is planned: §16 |
 | GitHub environments | `npm-production`, one required reviewer |
 | Repository secrets | none |
 | Release automation | this workflow, tag-triggered |
@@ -617,3 +618,36 @@ indistinguishable from a genuine outage.
 it, with no protection rules**. `environment:` is therefore not a fail-closed
 approval gate by itself, and the workflow checks that `npm-production`
 actually carries a required-reviewer rule before it will publish.
+
+---
+
+## 16. The node's pre-release: planned, not available
+
+This section is a record, not a pipeline. The rules above are for the SDK.
+
+| | |
+|---|---|
+| **Available now** | **Nothing to download.** There is no GitHub Release in this repository |
+| **Planned** | One GitHub pre-release on the existing tag `v0.5-devnet-stable`, which is not moved |
+| **Needs** | A decision of the maintainer. Neither this document nor the operator guide is that decision |
+| **For** | AC10 ([#208](https://github.com/MbongoChain/mbongo-chain/issues/208)): a clean devnet from published artifacts, with the guide alone. **AC10 is not met** |
+
+**Planned files, six and no more:**
+
+| File | SHA-256 |
+|---|---|
+| `mbongo-node` (Linux x86-64) | `0a7b6e30eedcfe7b892eab028ccb5bc89e3f00f935b61135d9379361150e1c32` |
+| `mbongo-node.exe` (Windows x86-64) | `a653f53de43a0ae9b85c8516f152fd519a96ac17cea0dee4b31e4add34753bc2` |
+| `PROVENANCE.json` | `2fd7e89dd2efdb237f60bdf2aea68ccba369e994f0840b84a6b498c83e757c72` |
+| `LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
+| `THIRD-PARTY-NOTICES.txt` | `f640e944ab5aca8e19cc3c129574417634bdced05ea4a4d9ad55a4104aa2f2ed` |
+| `SHA256SUMS` | covers the five files above |
+
+- Both executables come from one build of `53e5c499f848fadd42935b08379eb153a8f2e279`, run
+  [53250487596](https://github.com/MbongoChain/mbongo-chain/actions/runs/53250487596), attempt 1. They are published as
+  built, or not at all: a new build would have other checksums, because reproducibility is not established.
+- **They are not signed,** and carry no attestation.
+- `provider_service` and `job_client` are not in it: on Windows the provider runs without isolation.
+
+When the pre-release is published, this section must say so, with the date and the address. Until then, nothing may
+present it as available.

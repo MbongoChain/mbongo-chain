@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **DRAFT.** It describes `dev` at ``66d0b6bd``, which includes forwarding between machines (section 11). Protocol v0.5 has been locked since 2027-01-01, but this is not yet the guide of a release: MVP v0.2 has no release and no published binaries |
+| **Status** | **DRAFT.** It describes the node of the tag `v0.5-devnet-stable` (`53e5c499`), protocol v0.5. MVP v0.2 has no release. Section 2.1 names an unsigned pre-release of the node, and says how to see whether it is published |
 | **For** | Someone who runs nodes of a **private test network**: a producer and followers, operated by people who know each other |
 | **Not for** | A public network, real funds, or keys that matter |
 | **Related** | [`DEVNET_V0.4_OPERATIONS.md`](DEVNET_V0.4_OPERATIONS.md), the Compute vertical on protocol v0.4 |
@@ -20,18 +20,217 @@
 A follower never produces, and never admits a transaction itself. Every node verifies every block it imports:
 the authority's signature, the chain, the state.
 
-## 2. Install
+## 2. Install, and bring up a clean devnet
 
-There are no published binaries yet. Build from source:
+Two ways to get the node: the executables of the pre-release (2.1), or a build from source (2.3). Section 2.2 then
+starts a devnet of three nodes on one machine, with either.
+
+### 2.1 Download and verify
+
+**The pre-release is a page of this repository:
+[`v0.5-devnet-stable`](https://github.com/MbongoChain/mbongo-chain/releases/tag/v0.5-devnet-stable).** If that page does not
+exist, or a download below answers 404, it is not published yet: build from source (2.3).
+
+| File | For | SHA-256 |
+|---|---|---|
+| `mbongo-node` | Linux, x86-64 | `0a7b6e30eedcfe7b892eab028ccb5bc89e3f00f935b61135d9379361150e1c32` |
+| `mbongo-node.exe` | Windows, x86-64 | `a653f53de43a0ae9b85c8516f152fd519a96ac17cea0dee4b31e4add34753bc2` |
+
+Beside them: `SHA256SUMS`, `PROVENANCE.json` (commit, build run, toolchain, needs), `LICENSE` and
+`THIRD-PARTY-NOTICES.txt`.
+
+- **The executables are not signed.** A matching SHA-256 shows that the file is the one this guide describes. It does
+  not prove who published it. Windows may warn about an unknown publisher.
+- **Linux needs,** from the system: glibc 2.34 or later, libstdc++ of GCC 12 or later, and OpenSSL 3 (`libssl.so.3`,
+  `libcrypto.so.3`). Ubuntu 24.04 has them. The commands also use `curl` and `ss`.
+- **Windows needs** nothing more. The commands are for PowerShell 5.1 or later.
+- The compute provider is not part of the pre-release.
+
+Run the commands of 2.1 and 2.2 **in one terminal, in this order**: later ones use the directory and the variables of
+earlier ones.
+
+**Linux, Bash:**
+
+```bash
+mkdir mbongo-devnet && cd mbongo-devnet
+BASE=https://github.com/MbongoChain/mbongo-chain/releases/download/v0.5-devnet-stable
+for f in mbongo-node SHA256SUMS PROVENANCE.json LICENSE THIRD-PARTY-NOTICES.txt; do curl -fsSLO "$BASE/$f"; done
+```
+
+```bash
+echo "0a7b6e30eedcfe7b892eab028ccb5bc89e3f00f935b61135d9379361150e1c32  mbongo-node" | sha256sum -c -
+sha256sum -c --ignore-missing SHA256SUMS
+ldd ./mbongo-node | grep "not found"
+chmod +x mbongo-node
+```
+
+**Windows, PowerShell:**
+
+```powershell
+New-Item -ItemType Directory mbongo-devnet | Out-Null; Set-Location mbongo-devnet
+$ProgressPreference = 'SilentlyContinue'
+$base = 'https://github.com/MbongoChain/mbongo-chain/releases/download/v0.5-devnet-stable'
+foreach ($f in 'mbongo-node.exe', 'SHA256SUMS', 'PROVENANCE.json', 'LICENSE', 'THIRD-PARTY-NOTICES.txt') {
+  Invoke-WebRequest -UseBasicParsing "$base/$f" -OutFile $f
+}
+```
+
+```powershell
+(Get-FileHash mbongo-node.exe).Hash -eq 'a653f53de43a0ae9b85c8516f152fd519a96ac17cea0dee4b31e4add34753bc2'
+foreach ($line in Get-Content SHA256SUMS) {
+  $hash, $name = $line -split '  '
+  if (Test-Path $name) { "${name}: $((Get-FileHash $name).Hash -eq $hash)" }
+}
+```
+
+**Expected:** on Linux, `mbongo-node: OK`, then four files `OK`, and nothing from `ldd`. On Windows, `True`, then four files
+`True`. **With anything else, stop:** do not run the file.
+
+### 2.2 A producer and two followers on one machine
+
+This devnet uses `--dev`, the built-in test network, whose keys are public. Every node listens on `127.0.0.1` only.
+
+| Node | RPC | REST | P2P |
+|---|---|---|---|
+| Producer | 9944 | 8080 | 30333 |
+| Follower A | 9945 | 8081 | 30334 |
+| Follower B | 9946 | 8082 | 30335 |
+
+**1. Check that the nine ports are free.** Expected: nothing printed. If a port is listed, stop the program that uses it
+first.
+
+```bash
+ss -ltn | grep -E ':(8080|8081|8082|9944|9945|9946|30333|30334|30335) '
+```
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 8080, 8081, 8082, 9944, 9945, 9946, 30333, 30334, 30335 -ErrorAction SilentlyContinue
+```
+
+**2. Start the three nodes.** They run in the background, and each writes its own log.
+
+```bash
+./mbongo-node --dev --no-mdns --p2p-host 127.0.0.1 --producer --block-time 1 \
+  --data-dir producer > producer.log 2>&1 &
+PRODUCER=$!
+./mbongo-node --dev --no-mdns --p2p-host 127.0.0.1 --bootnodes /ip4/127.0.0.1/tcp/30333 \
+  --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9945 --rest-port 8081 --p2p-port 30334 \
+  --data-dir follower-a > follower-a.log 2>&1 &
+FOLLOWER_A=$!
+./mbongo-node --dev --no-mdns --p2p-host 127.0.0.1 --bootnodes /ip4/127.0.0.1/tcp/30333 \
+  --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9946 --rest-port 8082 --p2p-port 30335 \
+  --data-dir follower-b > follower-b.log 2>&1 &
+FOLLOWER_B=$!
+```
+
+```powershell
+$start = @{ FilePath = '.\mbongo-node.exe'; PassThru = $true; NoNewWindow = $true }
+$producer = Start-Process @start -RedirectStandardOutput producer.log -RedirectStandardError producer.err.log -ArgumentList `
+  '--dev --no-mdns --p2p-host 127.0.0.1 --producer --block-time 1 --data-dir producer'
+$followerA = Start-Process @start -RedirectStandardOutput follower-a.log -RedirectStandardError follower-a.err.log -ArgumentList `
+  '--dev --no-mdns --p2p-host 127.0.0.1 --bootnodes /ip4/127.0.0.1/tcp/30333 --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9945 --rest-port 8081 --p2p-port 30334 --data-dir follower-a'
+$followerB = Start-Process @start -RedirectStandardOutput follower-b.log -RedirectStandardError follower-b.err.log -ArgumentList `
+  '--dev --no-mdns --p2p-host 127.0.0.1 --bootnodes /ip4/127.0.0.1/tcp/30333 --producer-rpc-url http://127.0.0.1:9944/rpc --rpc-port 9946 --rest-port 8082 --p2p-port 30335 --data-dir follower-b'
+```
+
+**3. Wait until all three are ready,** at most a minute for each. Expected: `{"not_ready":[],"ready":true}`, three times. A
+follower is ready when it has a peer.
+
+```bash
+for port in 8080 8081 8082; do
+  curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "http://127.0.0.1:$port/ready"; echo
+done
+```
+
+```powershell
+foreach ($port in 8080, 8081, 8082) {
+  foreach ($try in 1..30) {
+    try { (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/ready").Content; break } catch { Start-Sleep 2 }
+  }
+}
+```
+
+**4. Check that they run the same network.** Expected: three lines, each with the chain id
+`2fd700acc09b3d1752ca6fe21e7d6f4844917c5a9fcd41a34fe1d13d7deed1a4`.
+
+```bash
+grep "Chain id:" producer.log follower-a.log follower-b.log
+```
+
+```powershell
+Select-String 'Chain id:' producer.log, follower-a.log, follower-b.log | ForEach-Object { $_.Line }
+```
+
+**5. Check that blocks are made and followed.** Expected: three heights, then, 30 seconds later, three heights that are each
+at least 20 higher.
+
+```bash
+heights() { for port in 8080 8081 8082; do curl -fsS "http://127.0.0.1:$port/status" | grep -o '"height":[0-9]*'; done; }
+heights; sleep 30; heights
+```
+
+```powershell
+function Get-Heights { foreach ($port in 8080, 8081, 8082) { (Invoke-RestMethod "http://127.0.0.1:$port/status").height } }
+Get-Heights; Start-Sleep 30; Get-Heights
+```
+
+**6. Check that all three hold the same block.** This takes the producer's last block, then asks each node for the block with
+that hash. Expected: three identical lines, with the same `hash` and `height`.
+
+```bash
+HASH=$(curl -fsS http://127.0.0.1:8080/status | sed 's/.*"head_hash":"\([^"]*\)".*/\1/'); sleep 2
+for port in 8080 8081 8082; do curl -fsS "http://127.0.0.1:$port/blocks/$HASH"; echo; done
+```
+
+```powershell
+$hash = (Invoke-RestMethod http://127.0.0.1:8080/status).head_hash; Start-Sleep 2
+foreach ($port in 8080, 8081, 8082) { (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/blocks/$hash").Content }
+```
+
+**7. Stop.** Expected after the stop: no process and no port printed.
+
+```bash
+kill "$PRODUCER" "$FOLLOWER_A" "$FOLLOWER_B"; wait "$PRODUCER" "$FOLLOWER_A" "$FOLLOWER_B"
+ps -o pid=,comm= -p "$PRODUCER,$FOLLOWER_A,$FOLLOWER_B"
+ss -ltn | grep -E ':(8080|8081|8082|9944|9945|9946|30333|30334|30335) '
+```
+
+```powershell
+$nodes = $producer, $followerA, $followerB
+$nodes | Stop-Process; $nodes | Wait-Process -ErrorAction SilentlyContinue
+Get-Process -Id $nodes.Id -ErrorAction SilentlyContinue
+Get-NetTCPConnection -State Listen -LocalPort 8080, 8081, 8082, 9944, 9945, 9946, 30333, 30334, 30335 -ErrorAction SilentlyContinue
+```
+
+On Windows this ends the processes at once. That is safe for the data: see section 4.
+
+**8. Clean up.** This deletes the directory, with the chain, the logs and the executable.
+
+```bash
+cd .. && rm -r mbongo-devnet
+```
+
+```powershell
+Set-Location ..; Remove-Item -Recurse mbongo-devnet
+```
+
+If a step prints something else, read the three logs: section 9 lists the usual causes.
+
+### 2.3 Build from source
 
 ```bash
 git clone https://github.com/MbongoChain/mbongo-chain && cd mbongo-chain
-git checkout dev
+git checkout v0.5-devnet-stable
 cargo build --release -p mbongo-node      # Rust 1.85 or later
 ./target/release/mbongo-node --version
 ```
 
-CI tests the node on Linux. It builds and runs on Windows, where CI tests only the compute crate. The node needs no other service: storage is RocksDB, in its data directory.
+RocksDB also needs a C++ compiler and `libclang`. To run 2.2 with this build, copy the executable into a new directory
+`mbongo-devnet` and start from that directory.
+
+CI tests the node on Linux. It builds and runs on Windows, where CI tests only the compute crate. The node needs no
+other service: storage is RocksDB, in its data directory. `--version` prints `0.1.0` for every build so far: identify an
+executable by its SHA-256, and the protocol by the `Protocol:` line at start.
 
 ## 3. Configure
 
@@ -66,7 +265,7 @@ mbongo-node --genesis network.json --producer --producer-key-file authority.key 
 ### 3.3 Follower
 
 ```bash
-mbongo-node --genesis network.json --bootnodes /ip4/127.0.0.1/tcp/30333 \
+mbongo-node --genesis network.json --no-mdns --bootnodes /ip4/127.0.0.1/tcp/30333 \
   --rpc-port 9945 --rest-port 8081 --p2p-port 30334 \
   --producer-rpc-url http://127.0.0.1:9944/rpc --data-dir follower-data
 ```
@@ -95,8 +294,9 @@ requests from any web origin, so a page open in a browser on that machine can ca
 where nobody browses. Outside `--dev`, a producer refuses an `--rpc-host` that is not a loopback address; with
 `--dev`, nothing stops you.
 
-- mDNS discovery is on by default and advertises the node on every interface. On a network you do not fully
-  control, pass `--no-mdns` and use `--bootnodes`.
+- mDNS discovery is on by default and advertises the node on every interface. **Pass `--no-mdns` to every node** and use
+  `--bootnodes`: the mDNS library has known vulnerabilities, open to any host of the local network
+  ([register](../development/rust-advisories.md)).
 - A firewall should let in, on the P2P port, the other nodes of the network and nothing else.
 
 ### 3.5 Windows: file permissions are required, and yours to check
@@ -230,16 +430,18 @@ restarts described here.
 - **No wallet, keystore or faucet:** deferred (AC2 and AC3 are not met). Transactions are signed with development
   identities.
 - **No authentication on RPC or REST,** and no limit on their requests.
-- **Forwarding between machines** (section 11) has been tested on isolated networks on one machine only.
-- **Multi-host operation has not been validated on separate machines.** That is part of S4.
+- **Operation on separate machines** has been accepted in two scopes only, on two Windows machines: a transfer with the
+  producer stopped ([AC4](https://github.com/MbongoChain/mbongo-chain/issues/208#issuecomment-8299051243)) and four
+  restarts ([AC9](https://github.com/MbongoChain/mbongo-chain/issues/208#issuecomment-8300703364)). A restart of a machine,
+  a power cut and a network cut were not tested. The rest of S4 is open.
 - Pending transactions, and what a node remembers of others, are lost on restart.
 - No fees: the mempool's limits are the only defence against a flood of valid transactions.
 - **Nothing here is quantum-resistant.** See section 10.1 of `S3_AUTHENTICATED_FORWARDING_PROPOSAL.md`.
 
 ## 11. Forwarding between machines (private experimental MVP)
 
-> **On `dev` since #320 (`66d0b6bd`), for a private experimental network only.** It has been tested on isolated
-> networks on one machine, not yet on separate machines: that is S4. It has had an independent AI technical review
+> **For a private experimental network only.** It has been measured on isolated networks on one machine. On separate
+> machines it has run in the scopes that section 10 names, and under no hostile traffic. It has had an independent AI technical review
 > and **no human security audit**. The owner allowed it for the private experimental MVP under the restrictions
 > below; a human audit remains required before any public or real-financial use.
 
