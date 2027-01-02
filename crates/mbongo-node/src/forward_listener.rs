@@ -36,6 +36,14 @@
 //!   request that crosses that closing is reported as of unknown outcome, never
 //!   as refused.
 //!
+//! **Refusals are paced** (#359). A refusal at step 1 comes after the kernel's
+//! handshake and after the accept, so counting it saves nothing on that
+//! connection. After [`Limits::refusals`] of them the listener stops accepting
+//! for [`Limits::refusal_pause`]. The connections that follow wait in the
+//! kernel's queue, where they cost this process nothing, and past that queue
+//! the kernel drops them. A node that is connecting waits in the same queue.
+//! Connections already open are not touched, and neither is the list.
+//!
 //! It opens no other way in. The ordinary RPC keeps its own address.
 
 use std::collections::HashMap;
@@ -78,6 +86,12 @@ pub struct Limits {
     pub per_follower: usize,
     /// New connections, before any cryptography.
     pub rate: InboundRateConfig,
+    /// Connections refused before any cryptography between two pauses of
+    /// [`Limits::refusal_pause`].
+    pub refusals: u32,
+    /// How long the listener then stops accepting. With [`Limits::refusals`],
+    /// it bounds the work that refusing can cost, whatever arrives.
+    pub refusal_pause: Duration,
     /// Longest time from acceptance to the first byte of the handshake. It
     /// ends no later than [`Limits::handshake`].
     pub hello: Duration,
@@ -129,6 +143,11 @@ impl Default for Limits {
                 source_burst: 128,
                 ..InboundRateConfig::default()
             },
+            // At most 6,400 a second. A full queue, 4,096 on Linux, is then
+            // gone through in about a second, and a follower waits 2 s for its
+            // connection.
+            refusals: 32,
+            refusal_pause: Duration::from_millis(5),
             hello: Duration::from_secs(1),
             handshake: Duration::from_secs(3),
             request: Duration::from_secs(15),
@@ -276,7 +295,12 @@ pub async fn run<B: RpcBackend>(
         notes: Notes::default(),
     });
     tokio::spawn(report_pending(Arc::downgrade(&shared.longest_pending)));
+    let mut refused = 0;
     loop {
+        if refused >= limits.refusals {
+            refused = 0;
+            sleep(limits.refusal_pause).await;
+        }
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
@@ -294,6 +318,7 @@ pub async fn run<B: RpcBackend>(
                 "forwarding: too many new connections",
                 &format!("from {from}"),
             );
+            refused += 1;
             continue;
         }
         let source = source_key(from, limits.rate.ipv6_prefix);
@@ -304,6 +329,7 @@ pub async fn run<B: RpcBackend>(
                 "forwarding: too many connections waiting for a handshake",
                 &format!("from {from}"),
             );
+            refused += 1;
             continue;
         };
         let pending = PendingPlace {
