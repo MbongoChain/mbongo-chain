@@ -22,6 +22,9 @@ export const GITHUB = {
   contributing:
     "https://github.com/MbongoChain/mbongo-chain/blob/main/CONTRIBUTING.md",
   readme: "https://github.com/MbongoChain/mbongo-chain/blob/main/README.md",
+  /** The integration guides, at the approved version (#339). Change the commit to publish a newer one. */
+  integration:
+    "https://github.com/MbongoChain/mbongo-chain/blob/fade2b5c520b8e94ebd670bad2e0a0fa6d22d4f0/docs/integration",
   docs: {
     recruitment:
       "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/recruitment.md",
@@ -33,8 +36,6 @@ export const GITHUB = {
       "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/VISION_v2.md",
     index:
       "https://github.com/MbongoChain/mbongo-chain/blob/dev/docs/INDEX.md",
-    gettingStarted:
-      "https://github.com/MbongoChain/mbongo-chain/blob/main/docs/getting_started.md",
   },
 };
 
